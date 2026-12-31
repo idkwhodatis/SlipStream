@@ -295,7 +295,7 @@ private fun MappingEditor(editing: Editing, onSave: (Mapping) -> Unit, onDelete:
     val mapping = editing.mapping
     var name by remember { mutableStateOf(mapping.name) }
     var actions by remember {
-        mutableStateOf(mapOf(Press.SINGLE to mapping.actions, Press.DOUBLE to mapping.doublePress, Press.LONG to mapping.longPress))
+        mutableStateOf(mapOf(Press.SINGLE to Input.entries.associateWith(mapping::action), Press.DOUBLE to mapping.doublePress, Press.LONG to mapping.longPress))
     }
     var picking by remember { mutableStateOf<Pair<Press, Input>?>(null) }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -310,6 +310,8 @@ private fun MappingEditor(editing: Editing, onSave: (Mapping) -> Unit, onDelete:
                 Heading(press.title)
                 SegmentedList {
                     for (input in Input.entries) {
+                        // Wheel steps and gesture pulses have no independent hold or second press.
+                        if (press != Press.SINGLE && input.pulse != null) continue
                         ListItem(
                             onClick = { picking = press to input },
                             leadingContent = { GlyphBadge(UiR.drawable.ic_sl_remote) },

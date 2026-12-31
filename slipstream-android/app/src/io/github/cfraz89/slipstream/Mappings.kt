@@ -7,7 +7,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 /** Key codes as the core reports them. */
-enum class Input(val code: Int, val title: String) {
+enum class Input(val code: Int, val title: String, val pulse: Action? = null) {
     UP(19, "Up"),
     DOWN(20, "Down"),
     LEFT(21, "Left"),
@@ -15,7 +15,14 @@ enum class Input(val code: Int, val title: String) {
     SELECT(23, "Select"),
     BACK(4, "Back"),
     HOME(3, "Home"),
-    VOICE(231, "Voice");
+    VOICE(231, "Voice"),
+    // Private codes from libslipstream/hid.rs, converted to actions before entering AAP.
+    DIAL_LEFT(65536, "Rotate counterclockwise", Action.PREVIOUS),
+    DIAL_RIGHT(65537, "Rotate clockwise", Action.NEXT),
+    SWIPE_UP(65538, "Swipe up", Action.UP),
+    SWIPE_DOWN(65539, "Swipe down", Action.DOWN),
+    SWIPE_LEFT(65540, "Swipe left", Action.LEFT),
+    SWIPE_RIGHT(65541, "Swipe right", Action.RIGHT);
 
     companion object {
         fun of(code: Int) = entries.firstOrNull { it.code == code }
@@ -63,7 +70,7 @@ data class Mapping(
     val longPress: Map<Input, Action> = emptyMap(),
     val pad: Pad = Pad.STANDARD,
 ) {
-    fun action(input: Input) = actions[input] ?: Action.NONE
+    fun action(input: Input) = actions[input] ?: input.pulse ?: Action.NONE
 }
 
 /** As the device identified itself. */

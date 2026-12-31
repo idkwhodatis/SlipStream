@@ -22,11 +22,10 @@ import android.view.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.Mappings
-import io.github.cfraz89.slipstream.Presses
+import io.github.cfraz89.slipstream.Session
 import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.R
 import io.github.cfraz89.slipstream.ScreenStream
@@ -57,6 +56,8 @@ object AndroidAuto {
     val active get() = projection != null
 
     fun needsResolution(choice: AaResolution) = projection?.needsResolution(choice) == true
+
+    fun needsControls(mode: AaControls) = projection?.let { it.controls != mode } == true
 
     /** Showing Android Auto rather than a notice. */
     val streaming get() = session?.handshook == true
@@ -105,7 +106,10 @@ object AndroidAuto {
         val choice = DevicePrefs.aaResolution(context)
         val app = context.applicationContext
         projection?.let { close(app, it) }
-        val owner = AaProjection(width, height, choice, ScreenStream.density(context))
+        val detected = Session.current?.hasRotary == true
+        val controls = DevicePrefs.aaControls(context).resolve(detected)
+        AaLog.i("Controls=$controls rotaryDetected=$detected")
+        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls)
         val g = owner.geometry
         val picture = g.picture
         wakeLock = app.getSystemService(PowerManager::class.java)
@@ -326,7 +330,7 @@ object AndroidAuto {
         val g = owner.geometry
         val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
-        started = AaSession(AapLink(socket, context), decoder, g, { emit ->
+        started = AaSession(AapLink(socket, context), decoder, g, owner.controls, keys, { emit ->
             AaNight.subscribe(context, keys) { night ->
                 if (session === started) emit(night)
             }
@@ -350,6 +354,7 @@ object AndroidAuto {
     /** Android Auto takes touches relative to the content, excluding margins. False without a session. */
     fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int): Boolean {
         val s = session ?: return false
+        if (!s.controls.touch) return false
         val picture = s.geometry.picture
         val x = picture.touchX(panelX - viewX, viewWidth)
         val y = picture.touchY(panelY - viewY, viewHeight)
@@ -358,45 +363,29 @@ object AndroidAuto {
         return true
     }
 
-    /** Serialises keys for [presses], and touches. */
+    /** Serialises keys, delayed press actions, night changes and touches. */
     private val keys = Handler(HandlerThread("slipstream-aa-keys").apply { start() }.looper)
-    private val presses = Presses(keys) { action, down -> perform(action, down) }
 
     fun key(context: Context, code: Int, down: Boolean) {
+        val owner = session ?: return
         keys.post {
+            if (session !== owner) return@post
             val input = Input.of(code)
             if (input == null) {
-                session?.key(code, down)
+                owner.key(if (code == KeyEvent.KEYCODE_ASSIST) KeyEvent.KEYCODE_SEARCH else code, down)
             } else {
-                presses.press(Mappings.active(context), input, down)
+                owner.presses.press(Mappings.active(context), input, down)
             }
         }
     }
 
     /** Always [Mappings.direct]. */
     fun remote(code: Int, down: Boolean) {
+        val owner = session ?: return
         keys.post {
+            if (session !== owner) return@post
             val input = Input.of(code)
-            if (input == null) session?.key(code, down) else perform(Mappings.direct.action(input), down)
+            if (input == null) owner.key(code, down) else owner.perform(Mappings.direct.action(input), down)
         }
-    }
-
-    private fun perform(action: Action, down: Boolean) {
-        val s = session ?: return
-        val mapped = when (action) {
-            // Not rotary: declaring one moves Android Auto's rail to the bottom.
-            Action.NEXT -> KeyEvent.KEYCODE_DPAD_DOWN
-            Action.PREVIOUS -> KeyEvent.KEYCODE_DPAD_UP
-            Action.UP -> KeyEvent.KEYCODE_DPAD_UP
-            Action.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
-            Action.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
-            Action.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
-            Action.SELECT -> KeyEvent.KEYCODE_DPAD_CENTER
-            Action.BACK -> KeyEvent.KEYCODE_BACK
-            Action.HOME -> KeyEvent.KEYCODE_HOME
-            Action.VOICE -> KeyEvent.KEYCODE_SEARCH
-            Action.NAVBAR, Action.NONE -> return
-        }
-        s.key(mapped, down)
     }
 }

@@ -6,6 +6,7 @@ internal class AaProjection(
     private val height: Int,
     choice: AaResolution,
     density: Int,
+    val controls: AaControls = AaControls.TOUCH,
 ) {
     val geometry = AaPicture.of(width, height, choice).let { AaGeometry(it, it.density(density)) }
     @Volatile var session: AaSession? = null

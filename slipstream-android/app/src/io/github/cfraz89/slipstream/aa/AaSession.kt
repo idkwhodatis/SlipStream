@@ -2,7 +2,10 @@
 // aap/AapMessageHandlerType.kt, protocol/messages/ServiceDiscoveryResponse.kt, aa/AaInput.kt.
 package io.github.cfraz89.slipstream.aa
 
+import android.os.Handler
 import android.os.SystemClock
+import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.Presses
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
 import io.github.cfraz89.slipstream.aa.proto.Control
@@ -30,16 +33,16 @@ class AaSession(
     private val link: AapLink,
     private val decoder: VideoDecoder,
     val geometry: AaGeometry,
+    val controls: AaControls,
+    keyHandler: Handler,
     private val watchNight: ((Boolean) -> Unit) -> Runnable,
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
     /** Whether the handshake completed. */
     private val onEnded: (handshook: Boolean) -> Unit,
 ) {
-    companion object {
-        /** Android Auto takes Android keycodes. */
-        val KEYCODES = intArrayOf(3, 4, 19, 20, 21, 22, 23, 84, 85, 87, 88, 126, 127)
-    }
+    // Delayed taps and holds must not leak across reconnects.
+    val presses = Presses(keyHandler, ::perform)
 
     private val sessionIds = SparseIntArray()
     private var stopNight: Runnable? = null
@@ -149,6 +152,10 @@ class AaSession(
             Channel.CONTROL -> control(message)
             Channel.SENSOR -> sensor(message)
             Channel.INPUT -> if (type == Input.MsgType.BINDINGREQUEST_VALUE) {
+                val requested = runCatching { message.parse(Input.KeyBindingRequest.newBuilder()).build().keycodesList }.getOrNull()
+                if (requested != null) {
+                    AaLog.i("Input binding rotary=${AaInputs.ROTARY in requested} back=${4 in requested} arrows=${(19..23).all { it in requested }}")
+                }
                 send(
                     AapMessage(
                         message.channel, Input.MsgType.BINDINGRESPONSE_VALUE,
@@ -293,12 +300,7 @@ class AaSession(
                     ),
             ).build(),
             Control.Service.newBuilder().setId(Channel.INPUT).setInputSourceService(
-                Control.Service.InputSourceService.newBuilder()
-                    .addAllKeycodesSupported(KEYCODES.toList())
-                    .setTouchscreen(
-                        Control.Service.InputSourceService.TouchConfig.newBuilder()
-                            .setWidth(geometry.frameWidth).setHeight(geometry.frameHeight),
-                    ),
+                AaInputs.source(controls, geometry),
             ).build(),
             // Android Auto drops a head unit with no audio sink or microphone.
             Control.Service.newBuilder().setId(Channel.AUDIO2).setMediaSinkService(
@@ -337,16 +339,19 @@ class AaSession(
     }
 
     fun key(code: Int, down: Boolean) {
-        if (!handshook || code !in KEYCODES) return
-        val keys = Input.KeyEvent.newBuilder()
-            .addKeys(Input.Key.newBuilder().setKeycode(code).setDown(down).setMetastate(0).setLongpress(false))
-        send(input(Input.InputReport.newBuilder().setKeyEvent(keys)))
+        if (!running || !handshook) return
+        AaInputs.button(code, down)?.let { send(input(it)) }
+    }
+
+    fun perform(action: Action, down: Boolean) {
+        if (!running || !handshook) return
+        AaInputs.report(controls, action, down)?.let { send(input(it)) }
     }
 
     /** In content pixels, excluding the margins. Every event carries all pointers, so Maps can pinch. */
     @Synchronized
     fun touch(action: Int, pointer: Int, x: Int, y: Int) {
-        if (!running || !handshook) return
+        if (!running || !handshook || !controls.touch) return
         val pointerAction = when (action) {
             io.github.cfraz89.slipstream.Touch.DOWN, io.github.cfraz89.slipstream.Touch.MOVE -> {
                 val isNew = !pointers.containsKey(pointer)

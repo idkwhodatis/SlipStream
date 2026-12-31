@@ -207,6 +207,14 @@ class Session(
 
     override fun playMedia(play: Boolean) = playback.press(play)
 
+    @Volatile var hasRotary = false
+        private set
+
+    override fun rotaryController(detected: Boolean) {
+        hasRotary = detected
+        Log.i(TAG, "Accessory rotary controller detected=$detected")
+    }
+
     override fun nightMode(night: Boolean) {
         // The initial callback precedes startVideo on this handler.
         handler.post {
@@ -303,11 +311,14 @@ class Session(
     }
 
     /** Queued choices can be superseded while a previous connection is closing. */
-    fun aaResolutionChanged(address: String) {
+    fun aaSettingsChanged(address: String) {
         handler.post {
             if (current !== this || !address.equals(socket.remoteDevice.address, ignoreCase = true)) return@post
             if (SlipstreamMode.isOn(context)) return@post
-            if (AndroidAuto.needsResolution(DevicePrefs.aaResolution(context, address))) stream?.reopen()
+            val mode = DevicePrefs.aaControls(context, address).resolve(hasRotary)
+            if (AndroidAuto.needsResolution(DevicePrefs.aaResolution(context, address)) || AndroidAuto.needsControls(mode)) {
+                stream?.reopen()
+            }
         }
     }
 

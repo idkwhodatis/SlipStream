@@ -1,0 +1,94 @@
+package io.github.cfraz89.slipstream.aa
+
+import android.app.Application
+import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.DevicePrefs
+import io.github.cfraz89.slipstream.Input
+import io.github.cfraz89.slipstream.Mappings
+import io.github.cfraz89.slipstream.aa.proto.Input as Wire
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], application = Application::class)
+class AaControlsTest {
+    private val geometry = AaGeometry(AaPicture.of(1920, 720), 200)
+
+    @Test
+    fun autoKeepsTouchAndOnlyAnnouncesRotaryOnAnEquippedCar() {
+        val detected = AaInputs.source(AaControls.AUTO.resolve(true), geometry)
+        val legacy = AaInputs.source(AaControls.AUTO.resolve(false), geometry)
+        assertTrue(detected.hasTouchscreen() && legacy.hasTouchscreen())
+        assertEquals(1920, detected.touchscreen.width)
+        assertEquals(1080, detected.touchscreen.height)
+        assertTrue(65536 in detected.keycodesSupportedList)
+        assertFalse(65536 in legacy.keycodesSupportedList)
+        assertFalse(detected.hasTouchpad())
+        assertTrue(listOf(4, 19, 20, 21, 22, 23).all { it in detected.keycodesSupportedList })
+        val dial = AaInputs.source(AaControls.ROTARY.resolve(false), geometry)
+        assertFalse(dial.hasTouchscreen())
+        assertTrue(65536 in dial.keycodesSupportedList)
+    }
+
+    private fun wire(code: Int, down: Boolean, mode: AaControls = AaControls.HYBRID): Wire.InputReport? {
+        val action = Mappings.direct.action(requireNotNull(Input.of(code)))
+        val event = AaInputs.report(mode, action, down) ?: return null
+        val msg = AapMessage(Channel.INPUT, Wire.MsgType.EVENT_VALUE, event.setTimestamp(1L).build())
+        return msg.parse(Wire.InputReport.newBuilder()).build()
+    }
+
+    @Test
+    fun aDetentProducesOneSignedRelativeEventAndNoKeyUp() {
+        for ((code, expected) in listOf(65536 to -1, 65537 to 1)) {
+            val report = requireNotNull(wire(code, true))
+            assertFalse(report.hasKeyEvent())
+            val delta = report.relativeEvent.dataList.single()
+            assertEquals(65536, delta.keycode)
+            assertEquals(expected, delta.delta)
+            assertNull(wire(code, false))
+            val fallback = requireNotNull(wire(code, true, AaControls.TOUCH))
+            assertEquals(if (expected < 0) 19 else 20, fallback.keyEvent.keysList.single().keycode)
+        }
+    }
+
+    @Test
+    fun backSelectNudgesAndSwipesStayIndependentOfScroll() {
+        val codes = listOf(4, 19, 20, 21, 22, 23)
+        for ((code, expected) in codes.map { it to it } + (65538..65541).zip(19..22)) {
+            for (down in listOf(true, false)) {
+                val event = requireNotNull(wire(code, down))
+                assertFalse(event.hasRelativeEvent())
+                val key = event.keyEvent.keysList.single()
+                assertEquals(expected, key.keycode)
+                assertEquals(down, key.down)
+            }
+        }
+        assertNull(AaInputs.button(65536, true))
+        assertNull(AaInputs.button(65541, true))
+    }
+
+    @Test
+    fun overridesArePerDeviceAndSwipeRemappingDoesNotChangeTiltOrBack() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "aa:bb:cc:10:00:01"
+        DevicePrefs.setAaControls(app, address, AaControls.ROTARY)
+        assertEquals(AaControls.ROTARY, DevicePrefs.aaControls(app, address.uppercase()))
+        assertEquals(AaControls.AUTO, DevicePrefs.aaControls(app, "aa:bb:cc:10:00:02"))
+        assertEquals(AaControls.AUTO, AaControls.fromPreference("unknown"))
+        val custom = Mappings.copyOf(Mappings.direct)
+        Mappings.save(app, custom.copy(actions = custom.actions + (Input.SWIPE_LEFT to Action.BACK)))
+        val saved = Mappings.custom(app).single { it.id == custom.id }
+        assertEquals(Action.BACK, saved.action(Input.SWIPE_LEFT))
+        assertEquals(Action.LEFT, saved.action(Input.LEFT))
+        assertEquals(Action.BACK, saved.action(Input.BACK))
+        assertEquals(Action.NEXT, saved.action(Input.DIAL_RIGHT))
+        Mappings.delete(app, saved.id)
+    }
+}

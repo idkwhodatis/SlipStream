@@ -67,7 +67,7 @@ jobs:
           mkdir -p ~/.gradle ~/.cargo out
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/src" -w /src/slipstream-android -e GITHUB_SHA \
-            -e SLIPSTREAM_VERSION=autokit-20261230 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
+            -e SLIPSTREAM_VERSION=autokit-controls-20261230 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
             -v ~/.gradle:/gradle -e GRADLE_USER_HOME=/gradle -e ANDROID_USER_HOME=/gradle/android \
             -v ~/.cargo:/cargo -e CARGO_HOME=/cargo \
             slipstream-android-build bash -ec '
@@ -75,7 +75,7 @@ jobs:
               apk=/src/target/gradle/slipstream/outputs/apk/debug/slipstream-debug.apk
               "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
               "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" > /src/target/autokit-badging.txt
-              cp "$apk" /src/out/Slipstream-AutoKit-arm64.apk
+              cp "$apk" /src/out/Slipstream-AutoKit-controls-arm64.apk
             '
           grep -F "package: name='io.github.cfraz89.slipstream.autokit.p1'" target/autokit-badging.txt
           git diff --exit-code -- Cargo.lock
@@ -83,14 +83,14 @@ jobs:
           from pathlib import Path
           from xml.etree import ElementTree as ET
           suites = [ET.parse(p).getroot() for p in Path("target/gradle/slipstream/test-results/testDebugUnitTest").glob("TEST-*.xml")]
-          expected = {"AaPictureTest", "AaProjectionTest", "AaResolutionPrefsTest", "UpdatesInstallTest", "AaNightTest", "ShizukuAccessTest"}
+          expected = {"AaPictureTest", "AaProjectionTest", "AaResolutionPrefsTest", "UpdatesInstallTest", "AaControlsTest", "AaNightTest", "ShizukuAccessTest"}
           assert expected <= {s.get("name").split(".")[-1] for s in suites if int(s.get("tests")) > int(s.get("skipped", 0))}
           print("JVM tests:", sum(int(s.get("tests")) for s in suites), "Skipped:", sum(int(s.get("skipped",0)) for s in suites))
           PYTEST
           cd out
           python3 - <<'PY'
           from zipfile import ZipFile
-          with ZipFile("Slipstream-AutoKit-arm64.apk") as apk:
+          with ZipFile("Slipstream-AutoKit-controls-arm64.apk") as apk:
               manifest = apk.read("AndroidManifest.xml")
               app_id = "io.github.cfraz89.slipstream.autokit.p1"
               for marker in (app_id + ".logs", app_id + ".server", app_id + ".shizuku", "Slipstream AutoKit"):
@@ -98,10 +98,10 @@ jobs:
               native = [n for n in apk.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
               assert any(b"SETUP_RX" in apk.read(n) for n in native), "missing ARM64 diagnostics"
           PY
-          sha256sum Slipstream-AutoKit-arm64.apk | tee SHA256SUMS
+          sha256sum Slipstream-AutoKit-controls-arm64.apk | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: Slipstream-AutoKit-arm64
+          name: Slipstream-AutoKit-controls-arm64
           path: out/
           if-no-files-found: error
           retention-days: 14

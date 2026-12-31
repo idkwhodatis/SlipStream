@@ -38,12 +38,15 @@ object Native {
         /** The accessory's initial reading, if supplied, then changes while streaming. */
         fun nightMode(night: Boolean)
 
+        /** Reported before startVideo, for the Android Auto service announcement. */
+        fun rotaryController(detected: Boolean)
+
         fun requestKeyframe()
 
         /** [action]: 0 down, 1 up, 2 move. Panel pixels. */
         fun touch(action: Int, pointer: Int, x: Float, y: Float)
 
-        /** Android key code. */
+        /** Android key or internal dial/swipe code as defined in Input. */
         fun key(code: Int, down: Boolean)
 
         /** The device couldn't prove itself a CarPlay accessory. Called just before [ended]. */

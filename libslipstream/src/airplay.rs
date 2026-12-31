@@ -91,6 +91,11 @@ pub struct AirPlayConnection {
 }
 
 impl AirPlayConnection {
+    pub fn has_rotary(&self) -> bool {
+        self.tx.info_cached().hid_devices.iter()
+            .any(|d| crate::hid::has_rotary(d.hid_descriptor.as_ref()))
+    }
+
     /// The accessory's /info value, then setNightMode commands. None leaves the choice to the phone.
     pub fn night_mode(&self) -> watch::Receiver<Option<bool>> {
         self.night.subscribe()
@@ -712,7 +717,11 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
-    let mut touching = [false; 2];
+    let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
+        .filter(|d| crate::hid::is_touchscreen(d.hid_descriptor.as_ref()))
+        .map(|d| (d.uuid.to_ascii_lowercase(), [false; 2]))
+        .collect();
+    let mut navigation_logs = 24;
     let mut voice_down = false;
     let mut voice_screen_taken = false;
     let mut switchgear = crate::hid::devices(
@@ -726,7 +735,7 @@ async fn handle_accessory_commands(
         tracing::info!(
             uuid = %d.uuid,
             name = %d.name,
-            switchgear = switchgear.contains_key(&d.uuid),
+            switchgear = switchgear.contains_key(&d.uuid.to_ascii_lowercase()),
             descriptor = %hex(d.hid_descriptor.as_ref()),
             "Accessory HID device"
         );
@@ -743,7 +752,9 @@ async fn handle_accessory_commands(
                 continue;
             }
         };
-        tracing::debug!("Accessory command: {:?}", cmd.command().get_type());
+        if !matches!(cmd.command(), Command::HidSendReport(_)) {
+            tracing::debug!("Accessory command: {:?}", cmd.command().get_type());
+        }
         match cmd.command() {
             Command::ChangeModes(change) => {
                 let before = modes.main_audio.state();
@@ -767,40 +778,37 @@ async fn handle_accessory_commands(
                 let _ = keyframe_tx.try_send(());
                 cmd.respond_ok();
             }
-            Command::HidSendReport(r) if switchgear.contains_key(&r.uuid) => {
-                let report = r.hid_report.as_ref();
-                let device = switchgear.get_mut(&r.uuid).expect("checked above");
-                let keys = device.decode(report);
-                tracing::info!(name = %device.name, report = ?report, ?keys, "Switchgear");
-                if let Some(key_tx) = &key_tx {
-                    for key in keys {
-                        let _ = key_tx.try_send(key);
-                    }
-                }
-                cmd.respond_ok();
-            }
             Command::HidSendReport(r) => {
+                let id = r.uuid.to_ascii_lowercase();
                 let report = r.hid_report.as_ref();
-                let events = parse_touch_report(report, &mut touching);
-                for event in &events {
-                    // Panel coordinates, which are also the compositor's.
-                    tracing::debug!(
-                        "touch {:?} slot={} panel=({},{}) report={report:02x?}",
-                        event.event_type,
-                        event.slot,
-                        event.x,
-                        event.y,
-                    );
-                    if touch_tx.try_send(event.clone()).is_err() {
-                        // A dropped Down loses the whole gesture.
-                        tracing::warn!("touch queue full, dropped a report");
+                if let Some(device) = switchgear.get_mut(&id) {
+                    let keys = device.decode(report);
+                    if navigation_logs > 0 && !keys.is_empty()
+                        && let Some(source) = device.navigation_source()
+                    {
+                        navigation_logs -= 1;
+                        tracing::info!(source, bytes = report.len(), ?keys, "HID navigation");
                     }
-                }
-                if events.is_empty() && matches!(report.len(), 5 | 12) {
-                    // Also what a missed Down looks like.
-                    tracing::trace!("touch idle report={report:02x?}");
-                } else if events.is_empty() {
-                    tracing::info!(uuid = %r.uuid, report = %hex(report), "Unrecognised HID report");
+                    if let Some(key_tx) = &key_tx
+                        && !keys.is_empty()
+                    {
+                        // Enqueue a complete set of taps so congestion cannot split a down/up pair.
+                        if let Ok(slots) = key_tx.try_reserve_many(keys.len()) {
+                            for (slot, key) in slots.zip(keys) {
+                                slot.send(key);
+                            }
+                        } else if navigation_logs > 0 {
+                            navigation_logs -= 1;
+                            tracing::warn!("Switchgear queue full, dropped a report");
+                        }
+                    }
+                } else if let Some(touching) = screens.get_mut(&id) {
+                    for event in parse_touch_report(report, touching) {
+                        if touch_tx.try_send(event).is_err() && navigation_logs > 0 {
+                            navigation_logs -= 1;
+                            tracing::warn!("Touch queue full, dropped a report");
+                        }
+                    }
                 }
                 cmd.respond_ok();
             }

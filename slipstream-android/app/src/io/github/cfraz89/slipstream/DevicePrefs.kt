@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import android.content.Context
+import io.github.cfraz89.slipstream.aa.AaControls
 import io.github.cfraz89.slipstream.aa.AaResolution
 import org.json.JSONObject
 
@@ -24,6 +25,13 @@ object DevicePrefs {
     }
 
     private const val AA_RESOLUTION = "aa_resolution"
+    private const val AA_CONTROLS = "aa_controls"
+
+    fun aaControls(context: Context, address: String? = current(context)): AaControls =
+        AaControls.fromPreference(get(context, address, AA_CONTROLS, ""))
+
+    fun setAaControls(context: Context, address: String, controls: AaControls) =
+        put(context, address, AA_CONTROLS, controls.name)
 
     fun aaResolution(context: Context, address: String? = current(context)): AaResolution =
         AaResolution.fromPreference(get(context, address, AA_RESOLUTION, ""))

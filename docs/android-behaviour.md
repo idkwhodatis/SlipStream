@@ -11,6 +11,13 @@ a disposable Google APIs image and reinstall Slipstream.
 
 ## AutoKit diagnostics
 
+- [x] A rotary controller with X/Y tilt enables hybrid mode by default. Wheel events, key
+  releases, swipes and per-device overrides stay independent. [AaControlsTest]
+- [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
+  buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
+  Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.
+  For a missing input compare the HID navigation and AA input binding lines in a private log bundle.
+
 - [x] Android Auto receives the vehicle night mode on subscription and on changes.
   Without a vehicle reading it follows the phone configuration. [AaNightTest]
 - [x] Choosing Shizuku preserves the built-in pairing and prevents automatic ADB startup.
@@ -359,6 +366,7 @@ The process restart check does not exercise a phone reboot.
 [HomeLayoutTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeLayoutTest.kt
 [HomeNavigationTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeNavigationTest.kt
 [HomeStateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeStateTest.kt
+[AaControlsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaControlsTest.kt
 [AaNightTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaNightTest.kt
 [ShizukuAccessTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ShizukuAccessTest.kt
 [AaResolutionPrefsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaResolutionPrefsTest.kt

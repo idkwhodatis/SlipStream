@@ -62,10 +62,11 @@ pub trait Platform: Send + Sync + 'static {
     fn play_media(&self, play: bool);
     /// Start encoding at the accessory's size, feeding [`SessionCtl::push_frame`].
     fn start_video(&self, video: &VideoConfig);
+    fn rotary_controller(&self, detected: bool);
     fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
     fn touch(&self, event: &TouchEvent);
-    /// A key from the accessory's switchgear, as an Android key code going down or up.
+    /// Accessory key or internal dial/swipe code going down or up.
     fn key(&self, event: libslipstream::hid::KeyEvent);
 }
 
@@ -492,6 +493,7 @@ pub async fn run(
     if let Some(value) = initial {
         platform.night_mode(value);
     }
+    platform.rotary_controller(conn.has_rotary());
     platform.start_video(&video);
 
     let _keyframes = AbortOnDropHandle::new(tokio::spawn({

@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import io.github.cfraz89.slipstream.aa.AaControls
 import io.github.cfraz89.slipstream.aa.AaPicture
 import io.github.cfraz89.slipstream.aa.AaResolution
 import io.github.cfraz89.slipstream.ui.R as UiR
@@ -99,7 +100,16 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
         if (choice != resolution) {
             resolution = choice
             DevicePrefs.setAaResolution(context, address, choice)
-            Session.current?.aaResolutionChanged(address)
+            Session.current?.aaSettingsChanged(address)
+        }
+    }
+
+    var controls by remember(address) { mutableStateOf(DevicePrefs.aaControls(context, address)) }
+    ControlsRow(controls) { choice ->
+        if (controls != choice) {
+            controls = choice
+            DevicePrefs.setAaControls(context, address, choice)
+            Session.current?.aaSettingsChanged(address)
         }
     }
 
@@ -116,6 +126,27 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
     }
 
     VideoInsetsRow(address) {}
+}
+
+@Composable
+private fun ControlsRow(selected: AaControls, onSelect: (AaControls) -> Unit) {
+    val title = "Android Auto controls"
+    var choosing by remember { mutableStateOf(false) }
+    ListItem(
+        onClick = { choosing = true },
+        leadingContent = { GlyphBadge(R.drawable.ic_sl_dial) },
+        supportingContent = { Text(selected.detail + " Reconnects Android Auto when the input mode changes.") },
+        trailingContent = { Text(selected.label, style = MaterialTheme.typography.bodyMedium) },
+        shapes = ListItemDefaults.segmentShapes(),
+        colors = ListItemDefaults.segmentColors(),
+    ) { Text(title) }
+    if (choosing) {
+        val choices = AaControls.entries
+        ChoiceDialog(title, choices.map { it.label + " · " + it.detail }, choices.indexOf(selected), { choosing = false }) {
+            choosing = false
+            onSelect(choices[it])
+        }
+    }
 }
 
 @Composable

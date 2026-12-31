@@ -149,6 +149,10 @@ impl Platform for JavaPlatform {
         );
     }
 
+    fn rotary_controller(&self, detected: bool) {
+        self.call("rotaryController", "(Z)V", &[JValue::Bool(detected as jboolean)]);
+    }
+
     fn night_mode(&self, night: bool) {
         self.call("nightMode", "(Z)V", &[JValue::Bool(night as jboolean)]);
     }
