@@ -44,6 +44,22 @@ object SetupActions {
     fun steps(activity: Activity): Loadable<List<SetupStep>> = SetupIssue.of(activity).map { issues -> issues.map { step(activity, it) } }
 
     private fun step(activity: Activity, issue: SetupIssue): SetupStep = when (issue) {
+        SetupIssue.SHIZUKU -> {
+            val state = ShizukuAccess.state
+            val action = when (state) {
+                ShizukuAccess.State.DENIED -> "Allow"
+                ShizukuAccess.State.STOPPED, ShizukuAccess.State.UNSUPPORTED -> "Open"
+                else -> "Retry"
+            }
+            val help = Help(
+                "Use Shizuku", state.summary,
+                listOf(
+                    "Start Shizuku 13 or later using ADB, then allow Slipstream AutoKit.",
+                    "To use built-in ADB instead, turn off Use Shizuku under Settings → General.",
+                ),
+            )
+            SetupStep(issue, action, help, busy = state == ShizukuAccess.State.BINDING) { ShizukuAccess.retry(activity) }
+        }
         SetupIssue.DEVELOPER_OPTIONS -> SetupStep(issue, "Open", SetupHelp.developerOptions) {
             open(activity, Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
         }

@@ -101,6 +101,7 @@ object LogBundle {
             .append(", Android ").append(Build.VERSION.RELEASE)
             .append(" (").append(Build.DISPLAY).append(")\n")
             .append("Shell server: ").append(if (Shell.available()) "yes" else "no")
+            .append(", Shizuku: ").append(ShizukuAccess.state.name)
             .append(", paired: ").append(ServerStarter.paired(context)).append('\n')
             .append("Secure settings: ").append(ServerStarter.describeSettings(context)).append('\n')
             .append("Android Auto: ").append(AndroidAutoBlocker.describe(context)).append("\n\n")

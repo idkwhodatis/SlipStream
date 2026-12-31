@@ -40,7 +40,7 @@ object ServerStarter {
     @Volatile var starting = false
         private set
 
-    fun paired(context: Context) = context.getSharedPreferences(PREFS, 0).getBoolean(PAIRED, false)
+    fun paired(context: Context) = !ShizukuAccess.selected && context.getSharedPreferences(PREFS, 0).getBoolean(PAIRED, false)
 
     fun setPaired(context: Context, paired: Boolean) {
         context.getSharedPreferences(PREFS, 0).edit().putBoolean(PAIRED, paired).apply()
@@ -51,7 +51,7 @@ object ServerStarter {
      * false where it can't be written.
      */
     fun keepAdb(context: Context): Boolean {
-        if (!canWriteSettings(context)) return false
+        if (ShizukuAccess.selected || !canWriteSettings(context)) return false
         return try {
             Settings.Global.putInt(context.contentResolver, Settings.Global.ADB_ENABLED, 1)
             // A trusted key otherwise lapses after a week without connecting.
@@ -100,7 +100,7 @@ object ServerStarter {
         context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
 
     /** Developer options and wireless debugging, where [canWriteSettings]. */
-    fun enableDebugging(context: Context): Boolean = try {
+    fun enableDebugging(context: Context): Boolean = if (ShizukuAccess.selected) false else try {
         Settings.Global.putInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 1)
         Settings.Global.putInt(context.contentResolver, ADB_WIFI, 1)
         true
@@ -134,6 +134,7 @@ object ServerStarter {
     /** Blocks for up to several seconds. */
     @Synchronized
     fun start(context: Context): Boolean {
+        if (ShizukuAccess.selected) return ShizukuAccess.current() != null
         starting = true
         try {
             return startNow(context)

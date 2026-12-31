@@ -65,12 +65,16 @@ object Server {
     /** Off the binder thread, for each server that arrives. */
     var onConnected: (() -> Unit)? = null
 
+    internal fun connected() {
+        onConnected?.let { Thread(it, "slipstream-server-connected").start() }
+    }
+
     fun received(binder: IBinder) {
         val known = service?.asBinder() == binder
         service = IDisplayService.Stub.asInterface(binder)
         Log.i(TAG, "Server connected")
         arrived.countDown()
-        onConnected?.let { Thread(it, "slipstream-server-connected").start() }
+        if (!ShizukuAccess.selected) connected()
         if (!known) watch(binder)
         SetupNews.changed()
     }
@@ -88,6 +92,7 @@ object Server {
 
     /** Without blocking; asks for it in the background where there's none. */
     fun current(): IDisplayService? {
+        if (ShizukuAccess.selected) return ShizukuAccess.current()
         service?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
         val now = System.currentTimeMillis()
         if (now - askedAt > ASK_EVERY_MS) {
@@ -100,12 +105,13 @@ object Server {
     /** Blocks a few seconds at most; null where no server is running. */
     @Synchronized
     fun get(): IDisplayService? {
+        if (ShizukuAccess.selected) return ShizukuAccess.current()
         service?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
         service = null
         arrived = CountDownLatch(1)
         if (!knock()) return null
         arrived.await(WAIT_S, TimeUnit.SECONDS)
-        return service
+        return if (ShizukuAccess.selected) ShizukuAccess.current() else service
     }
 
     /** True where a server answered. */

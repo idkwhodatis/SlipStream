@@ -17,8 +17,8 @@ use catplay_carplay::modes::{
     ResourceTransferPriority,
 };
 use catplay_carplay::msg::{
-    AudioFormat, AudioFormatStruct, AudioType, Command, CommandDisableBluetooth, SiriAction,
-    StreamType,
+    AudioFormat, AudioFormatStruct, AudioType, Command, CommandDisableBluetooth, CommandSetNightMode,
+    SiriAction, StreamType,
 };
 use catplay_carplay::rtsp_frame::{HttpStatus, RtspResult};
 use catplay_carplay::screen::tx::{ScreenTransmitError, ScreenTransmitSink};
@@ -27,7 +27,7 @@ use catplay_carplay::video::{
 };
 use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
 use eyre::{eyre, Result};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -77,6 +77,7 @@ pub fn expects_hevc(hevc_info: bool, multi_codec: bool, source_version: &str) ->
 
 pub struct AirPlayConnection {
     tx: AirPlayTransmitterProxyRef,
+    night: watch::Sender<Option<bool>>,
     pub width: u32,
     pub height: u32,
     pub max_fps: u32,
@@ -87,6 +88,24 @@ pub struct AirPlayConnection {
     pub dpi: Option<f32>,
     /// Our Bluetooth address.
     bluetooth_id: String,
+}
+
+impl AirPlayConnection {
+    /// The accessory's /info value, then setNightMode commands. None leaves the choice to the phone.
+    pub fn night_mode(&self) -> watch::Receiver<Option<bool>> {
+        self.night.subscribe()
+    }
+}
+
+fn accessory_night(info: &catplay_carplay::msg::InfoMessageResponse) -> watch::Sender<Option<bool>> {
+    watch::Sender::new(info.night_mode.as_ref().map(|value| value.to_bool()))
+}
+
+fn update_night(night: &watch::Sender<Option<bool>>, mode: &CommandSetNightMode) {
+    let value = mode.night_mode;
+    if night.send_if_modified(|current| current.replace(value) != Some(value)) {
+        tracing::info!(night = value, "Accessory setNightMode");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +276,7 @@ pub async fn connect_airplay(
     );
 
     Ok(AirPlayConnection {
+        night: accessory_night(info),
         tx,
         width,
         height,
@@ -310,6 +330,7 @@ pub async fn run_video_stream(
 ) -> Result<()> {
     let AirPlayConnection {
         tx,
+        night,
         width,
         height,
         max_fps,
@@ -345,6 +366,7 @@ pub async fn run_video_stream(
         touch_tx,
         key_tx,
         keyframe_tx.clone(),
+        night,
         tunnel,
         handover,
     )));
@@ -686,6 +708,7 @@ async fn handle_accessory_commands(
     touch_tx: mpsc::Sender<TouchEvent>,
     key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
     keyframe_tx: mpsc::Sender<()>,
+    night: watch::Sender<Option<bool>>,
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
@@ -734,6 +757,10 @@ async fn handle_accessory_commands(
                     }
                     let _ = interruptions.send(i);
                 }
+            }
+            Command::SetNightMode(mode) => {
+                update_night(&night, mode);
+                cmd.respond_ok();
             }
             Command::ForceKeyFrame(_) => {
                 tracing::debug!("Accessory requested a keyframe");
@@ -1010,6 +1037,49 @@ mod tests {
             .expect("sink remained open");
         assert_eq!(samples, [11, -7, 24]);
         recorder.stop(false);
+    }
+
+    fn night_command(night: bool) -> CommandSetNightMode {
+        use catplay_plist::{Dictionary, to_writer_binary};
+        let mut params = Dictionary::new();
+        params.insert("nightMode".into(), night.into());
+        let mut command = Dictionary::new();
+        command.insert("type".into(), "setNightMode".into());
+        command.insert("params".into(), params.into());
+        let mut payload = Vec::new();
+        to_writer_binary(&mut payload, &command).unwrap();
+        let Command::SetNightMode(mode) = Command::deserialize(&payload).unwrap() else {
+            panic!("Expected setNightMode")
+        };
+        mode
+    }
+
+    #[test]
+    fn night_mode_starts_with_info_and_follows_the_accessory() {
+        let info = catplay_carplay::msg::InfoMessageResponse {
+            night_mode: Some(catplay_plist::FlexBool::Str("1".into())),
+            ..Default::default()
+        };
+        let night = accessory_night(&info);
+        let mut observed = night.subscribe();
+        assert_eq!(*observed.borrow_and_update(), Some(true));
+        update_night(&night, &night_command(true));
+        assert!(!observed.has_changed().unwrap());
+        update_night(&night, &night_command(false));
+        assert!(observed.has_changed().unwrap());
+        assert_eq!(*observed.borrow_and_update(), Some(false));
+        assert_eq!(*night.subscribe().borrow(), Some(false));
+    }
+
+    #[test]
+    fn missing_night_mode_is_distinct_from_an_explicit_day() {
+        let night = accessory_night(&Default::default());
+        let mut observed = night.subscribe();
+        assert_eq!(*observed.borrow_and_update(), None);
+        update_night(&night, &night_command(false));
+        assert!(observed.has_changed().unwrap());
+        assert_eq!(*observed.borrow_and_update(), Some(false));
+        assert_eq!(*accessory_night(&Default::default()).borrow(), None);
     }
 
     #[test]

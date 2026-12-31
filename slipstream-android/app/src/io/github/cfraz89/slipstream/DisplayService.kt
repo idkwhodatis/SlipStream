@@ -51,6 +51,9 @@ import java.util.concurrent.TimeUnit
 
 /** Run as shell by [ShellServer]: creates the trusted display and injects input. */
 class DisplayService(private val context: Context?) : IDisplayService.Stub() {
+    /** Shizuku versions without a Context constructor use the legacy entry point. */
+    constructor() : this(null)
+
 
     private companion object {
         const val TAG = "slipstream"

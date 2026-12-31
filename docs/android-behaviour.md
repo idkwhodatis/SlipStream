@@ -11,6 +11,15 @@ a disposable Google APIs image and reinstall Slipstream.
 
 ## AutoKit diagnostics
 
+- [x] Android Auto receives the vehicle night mode on subscription and on changes.
+  Without a vehicle reading it follows the phone configuration. [AaNightTest]
+- [x] Choosing Shizuku preserves the built-in pairing and prevents automatic ADB startup.
+  A missing service leaves setup blocked. [ShizukuAccessTest]
+- [ ] **Phone** Start Shizuku in ADB mode and grant access from General. Check the service
+  across a Wi-Fi change, a permission denial, a restart and a switch back to built-in ADB.
+- [ ] **Vehicle** While parked, toggle the lights, reconnect and check the NIGHT events.
+  For a disconnect record elapsed time, Wi-Fi state and any RTSP or keep-alive errors.
+
 - [x] This separate package offers no stock updates or upstream crash reporting. The update
   checks below describe the stock package. [UpdatesInstallTest]
 - [ ] **Phone** Check the diagnostic build label, then open Report an issue. Share ZIP opens
@@ -350,6 +359,8 @@ The process restart check does not exercise a phone reboot.
 [HomeLayoutTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeLayoutTest.kt
 [HomeNavigationTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeNavigationTest.kt
 [HomeStateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeStateTest.kt
+[AaNightTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaNightTest.kt
+[ShizukuAccessTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ShizukuAccessTest.kt
 [AaResolutionPrefsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaResolutionPrefsTest.kt
 [AaProjectionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaProjectionTest.kt
 [AaPictureTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaPictureTest.kt

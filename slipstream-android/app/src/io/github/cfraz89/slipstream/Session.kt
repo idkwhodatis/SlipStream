@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import io.github.cfraz89.slipstream.aa.AaNight
 import io.github.cfraz89.slipstream.aa.AndroidAuto
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -52,6 +53,7 @@ class Session(
     @Volatile private var handle = 0L
     private var joining: AccessoryWifi.Result? = null
     private var video: Video? = null
+    private var vehicleNight: Boolean? = null
     /** [video] as the stream was opened, after [VideoInsets]. */
     private var opened: Video? = null
     private var layout: Navbar.Layout? = null
@@ -205,6 +207,14 @@ class Session(
 
     override fun playMedia(play: Boolean) = playback.press(play)
 
+    override fun nightMode(night: Boolean) {
+        // The initial callback precedes startVideo on this handler.
+        handler.post {
+            vehicleNight = night
+            if (current === this) AaNight.vehicle(night)
+        }
+    }
+
     override fun startVideo(
         width: Int, height: Int, fps: Int, viewX: Int, viewY: Int, viewWidth: Int,
         viewHeight: Int, hevc: Boolean, dpi: Float,
@@ -229,6 +239,7 @@ class Session(
         handler.post {
             video = v
             current = this
+            AaNight.vehicle(vehicleNight)
             playback.start()
             open(v)
         }
@@ -367,7 +378,11 @@ class Session(
         unauthenticated = true
     }
 
+    private val startedAt = SystemClock.elapsedRealtime()
+
     override fun ended(error: String?) {
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        Log.i(TAG, "AutoKit elapsedMs=$elapsed streamed=$streamed wifiConnected=${wifi.connected} shizuku=${ShizukuAccess.state}")
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
         this.error = error
         streaming(false)
@@ -377,12 +392,15 @@ class Session(
             playback.stop()
             audioCapture?.stop()
             audioCapture = null
-            if (current === this) current = null
             handler.removeCallbacks(still)
             video = null
             opened = null
             stream?.stop()
             stream = null
+            if (current === this) {
+                current = null
+                AaNight.vehicle(null)
+            }
             touch = null
             closedByDevice = error == SOCKET_CLOSED && wifi.connected
             joining?.let(wifi::leave)

@@ -15,6 +15,7 @@ class SlipstreamApplication : Application() {
             LogFiles.applySystem(this)
             AndroidAutoBlocker.serverConnected(this)
         }
+        ShizukuAccess.initialize(this)
         Wallpapers.phoneFramed = Shell::framedWallpaper
         AppRepository.bringOver = Shell::bringOver
         // The launcher isn't a ProfileEditor, so a preview passes its profile explicitly.

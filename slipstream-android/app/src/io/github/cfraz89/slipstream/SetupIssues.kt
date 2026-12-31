@@ -11,6 +11,7 @@ import io.github.cfraz89.slipstream.aa.AndroidAuto
 
 /** Problems that prevent a session, or where it doesn't [block], are only warned about. [SetupWatch] hears of an [announced] one's fix. */
 enum class SetupIssue(val text: String, val blocks: Boolean = true, private val announced: Boolean = true) {
+    SHIZUKU("Check Shizuku", announced = false),
     DEVELOPER_OPTIONS("Developer options off", announced = false),
     WIRELESS_DEBUGGING("Wireless debugging off", announced = false),
     NOT_PAIRED("Not paired with wireless debugging", announced = false),
@@ -40,7 +41,9 @@ enum class SetupIssue(val text: String, val blocks: Boolean = true, private val 
         /** Blocks briefly; loading until wireless debugging is known, where that decides an issue. */
         fun of(context: Context): Loadable<List<SetupIssue>> {
             val served = Shell.available()
-            val server = if (served) {
+            val server = if (ShizukuAccess.selected) {
+                Loadable.Loaded(SHIZUKU.takeUnless { served })
+            } else if (served) {
                 Loadable.Loaded(USB_DEBUGGING.takeIf { ServerStarter.usbDebuggingOff(context) == true })
             } else {
                 // The server starts through wireless debugging, in Developer options.
@@ -64,7 +67,7 @@ enum class SetupIssue(val text: String, val blocks: Boolean = true, private val 
         private fun others(context: Context, served: Boolean): List<SetupIssue> {
             val issues = mutableListOf<SetupIssue>()
             val pm = context.packageManager
-            if (served && ServerStarter.settingsRefused(context)) issues += SETTINGS_REFUSED
+            if (served && !ShizukuAccess.selected && ServerStarter.settingsRefused(context)) issues += SETTINGS_REFUSED
             if (SlipstreamMode.isOn(context)) {
                 if (served && Shell.inputBlocked()) issues += INPUT_BLOCKED
                 // What a device takes can't be read with Bluetooth off.

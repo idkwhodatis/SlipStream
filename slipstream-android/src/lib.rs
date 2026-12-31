@@ -149,6 +149,10 @@ impl Platform for JavaPlatform {
         );
     }
 
+    fn night_mode(&self, night: bool) {
+        self.call("nightMode", "(Z)V", &[JValue::Bool(night as jboolean)]);
+    }
+
     fn request_keyframe(&self) {
         self.call("requestKeyframe", "()V", &[]);
     }

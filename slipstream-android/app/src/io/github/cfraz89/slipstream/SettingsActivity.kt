@@ -254,6 +254,7 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
 
     override fun onResume() {
         super.onResume()
+        ShizukuAccess.refresh()
         refresh()
         SlipstreamMode.listen(this)
         Thread { BluetoothAddress.read(this) }.start()
@@ -431,6 +432,7 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
                     if (block == AndroidAutoBlock.DISABLE && AndroidAuto.installed(this@SettingsActivity)) {
                         DisableAndroidAutoRow(this@SettingsActivity)
                     }
+                    ShizukuRow()
                     UpdatesRow()
                 }
                 Spacer(Modifier.height(24.dp))
@@ -723,6 +725,26 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
     private fun previewPhone(id: String, from: Thumbnail) {
         val intent = PhoneRemoteActivity.previewIntent(ProfileContext(this, id))
         lifecycleScope.launch { from.open(this@SettingsActivity, intent) }
+    }
+
+    @Composable
+    private fun ShizukuRow() {
+        val selected = ShizukuAccess.selected
+        ListItem(
+            checked = selected,
+            onCheckedChange = {
+                if (PhoneRemoteActivity.connected || Session.current != null) {
+                    notify("Disconnect the device before changing the shell service")
+                } else {
+                    ShizukuAccess.choose(this@SettingsActivity, it)
+                }
+            },
+            leadingContent = { GlyphBadge(R.drawable.ic_sl_shield) },
+            supportingContent = { Text(ShizukuAccess.state.summary) },
+            trailingContent = { RowSwitch(selected) },
+            shapes = ListItemDefaults.segmentShapes(),
+            colors = ListItemDefaults.segmentColors(),
+        ) { Text("Use Shizuku") }
     }
 
     @Composable

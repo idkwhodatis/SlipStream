@@ -43,6 +43,7 @@
 
     <!-- The apps the device can be given, for the picker and the launcher; and the home app. -->
     <queries>
+        <package android:name="moe.shizuku.privileged.api" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -59,7 +60,7 @@
     <application
         android:name=".SlipstreamApplication"
         android:enableOnBackInvokedCallback="true"
-        android:label="Slipstream AutoKit P1.1"
+        android:label="Slipstream AutoKit"
         android:theme="@style/SlipstreamApp"
         android:icon="@mipmap/ic_sl_launcher"
         android:roundIcon="@mipmap/ic_sl_launcher"
@@ -160,7 +161,7 @@
         <service
             android:name=".SlipstreamTile"
             android:exported="true"
-            android:label="Slipstream AutoKit P1.1"
+            android:label="Slipstream AutoKit"
             android:icon="@drawable/ic_sl_notify"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -223,5 +224,12 @@
         <provider
             android:name="io.sentry.android.core.SentryPerformanceProvider"
             tools:node="remove" />
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 </manifest>

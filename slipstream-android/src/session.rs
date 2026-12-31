@@ -62,6 +62,7 @@ pub trait Platform: Send + Sync + 'static {
     fn play_media(&self, play: bool);
     /// Start encoding at the accessory's size, feeding [`SessionCtl::push_frame`].
     fn start_video(&self, video: &VideoConfig);
+    fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
     fn touch(&self, event: &TouchEvent);
     /// A key from the accessory's switchgear, as an Android key code going down or up.
@@ -484,6 +485,13 @@ pub async fn run(
         answer_with_config: answer_with_config.clone(),
         parameter_sets: Vec::new(),
     });
+    // Deliver /info before Android Auto can subscribe to its NIGHT sensor.
+    let mut night = conn.night_mode();
+    let initial = *night.borrow_and_update();
+    tracing::info!(night = ?initial, "Accessory /info nightMode");
+    if let Some(value) = initial {
+        platform.night_mode(value);
+    }
     platform.start_video(&video);
 
     let _keyframes = AbortOnDropHandle::new(tokio::spawn({
@@ -537,6 +545,12 @@ pub async fn run(
                     Ok(Ok(())) => tracing::info!("CarPlay (Bluetooth) session ended"),
                     Ok(Err(e)) => tracing::info!("CarPlay (Bluetooth) session ended: {e}"),
                     Err(e) => tracing::warn!("CarPlay task panicked: {e}"),
+                }
+            }
+            Ok(()) = night.changed() => {
+                let latest = *night.borrow_and_update();
+                if let Some(value) = latest {
+                    platform.night_mode(value);
                 }
             }
             result = &mut stream => break result,

@@ -30,6 +30,7 @@ class AaSession(
     private val link: AapLink,
     private val decoder: VideoDecoder,
     val geometry: AaGeometry,
+    private val watchNight: ((Boolean) -> Unit) -> Runnable,
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
     /** Whether the handshake completed. */
@@ -38,10 +39,10 @@ class AaSession(
     companion object {
         /** Android Auto takes Android keycodes. */
         val KEYCODES = intArrayOf(3, 4, 19, 20, 21, 22, 23, 84, 85, 87, 88, 126, 127)
-        private const val SENSOR_NIGHT = 10
     }
 
     private val sessionIds = SparseIntArray()
+    private var stopNight: Runnable? = null
     @Volatile private var running = false
     @Volatile var handshook = false
         private set
@@ -97,6 +98,8 @@ class AaSession(
     private fun end() {
         if (!running) return
         running = false
+        stopNight?.run()
+        stopNight = null
         handshake.countDown()
         link.close()
         decoder.stop()
@@ -211,8 +214,9 @@ class AaSession(
         }
     }
 
+    @Synchronized
     private fun sensor(message: AapMessage) {
-        if (message.type != Sensors.SensorsMsgType.SENSOR_STARTREQUEST_VALUE) return
+        if (!running || message.type != Sensors.SensorsMsgType.SENSOR_STARTREQUEST_VALUE) return
         val request = message.parse(Sensors.SensorRequest.newBuilder()).build()
         send(
             AapMessage(
@@ -220,7 +224,13 @@ class AaSession(
                 Sensors.SensorResponse.newBuilder().setStatus(Common.MessageStatus.STATUS_SUCCESS).build(),
             ),
         )
-        if (request.type.number == SENSOR_NIGHT) send(nightMode(false))
+        if (request.type == Sensors.SensorType.NIGHT) {
+            stopNight?.run()
+            stopNight = watchNight { night ->
+                AaLog.i("Night mode: $night")
+                send(nightMode(night))
+            }
+        }
     }
 
     private fun media(message: AapMessage) {

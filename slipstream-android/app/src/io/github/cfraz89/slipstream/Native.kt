@@ -35,6 +35,9 @@ object Native {
             viewHeight: Int, hevc: Boolean, dpi: Float,
         )
 
+        /** The accessory's initial reading, if supplied, then changes while streaming. */
+        fun nightMode(night: Boolean)
+
         fun requestKeyframe()
 
         /** [action]: 0 down, 1 up, 2 move. Panel pixels. */

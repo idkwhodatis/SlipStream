@@ -326,7 +326,11 @@ object AndroidAuto {
         val g = owner.geometry
         val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
-        started = AaSession(AapLink(socket, context), decoder, g, { silentMs ->
+        started = AaSession(AapLink(socket, context), decoder, g, { emit ->
+            AaNight.subscribe(context, keys) { night ->
+                if (session === started) emit(night)
+            }
+        }, { silentMs ->
             owner.whileOpen { silent(context, silentMs) }
             // A closing session can still finish the handshake within its grace period.
             true
