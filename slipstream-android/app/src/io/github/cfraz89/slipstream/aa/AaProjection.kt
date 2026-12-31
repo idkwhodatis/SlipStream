@@ -12,6 +12,7 @@ internal class AaProjection(
     val geometry = AaPicture.of(width, height, choice).let { AaGeometry(it, it.density(density)) }
     @Volatile var session: AaSession? = null
     private var cancelled = false
+    val startup = AaStartup()
 
     fun needsResolution(choice: AaResolution) = geometry.picture != AaPicture.of(width, height, choice)
 
@@ -29,5 +30,36 @@ internal class AaProjection(
     @Synchronized
     fun cancel() {
         cancelled = true
+    }
+}
+
+/** Keep the version exchange alive while Android Auto may be waiting for approval. */
+internal class AaStartup {
+    enum class Action { WAIT, CHECK_PHONE, REDIAL, CHECK_SERVER }
+
+    private var retried = false
+    private var prompted = false
+    private var lastBlockedMs = 0L
+
+    fun connected() {
+        prompted = false
+        lastBlockedMs = 0L
+    }
+
+    fun reset() {
+        retried = false
+        connected()
+    }
+
+    fun silence(ms: Long, blocked: Boolean): Action {
+        if (blocked) lastBlockedMs = ms
+        if (ms < 12_000L) return Action.WAIT
+        if (!prompted) {
+            prompted = true
+            return if (retried && !blocked) Action.CHECK_SERVER else Action.CHECK_PHONE
+        }
+        if (retried || ms - lastBlockedMs < 30_000L) return Action.WAIT
+        retried = true
+        return Action.REDIAL
     }
 }

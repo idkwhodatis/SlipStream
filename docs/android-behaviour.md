@@ -11,6 +11,13 @@ a disposable Google APIs image and reinstall Slipstream.
 
 ## AutoKit diagnostics
 
+- [x] Slow AA version replies keep the socket open while the phone is locked. After 30
+  seconds of unanswered requests with the phone awake and unlocked, retry the socket
+  once. Keep waiting on the next connection until a reply or disconnect. [AaProjectionTest]
+- [ ] **Phone** With the head unit server running, connect while locked, then unlock
+  and complete any AA prompt. Check that the server stays up, that an absent server
+  is shown separately and that starting it resumes connection without toggling CarPlay.
+
 - [x] A rotary controller with X/Y tilt enables hybrid mode by default. With Direct,
   a swipe up or left produces one counterclockwise step, down or right one clockwise
   step. Tilting the knob still sends an arrow key. [AaControlsTest]

@@ -1,5 +1,6 @@
 package io.github.cfraz89.slipstream.aa
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -164,24 +165,40 @@ object AndroidAuto {
     /** The head unit server takes connections but never answers; for the phone remote. */
     var stuck by shared { mutableStateOf(false) }
         private set
-    /** Unanswered this long, the server is stuck. */
-    private const val STUCK_MS = 10_000L
     private const val CHANNEL = "androidauto"
     private const val STUCK_ID = 7
-    private const val START_SERVER = "In Android Auto's settings on the phone: ⋮ → Start head unit server."
 
-    /** Restarts a stuck server's app once, leaving the server for the user to start. */
-    private fun silent(context: Context, silentMs: Long) {
-        if (silentMs < STUCK_MS || stuck) return
-        stuck = true
-        AaLog.w("Android Auto's head unit server isn't answering; restarting Android Auto")
-        if (Shell.forceStop(PACKAGE)) {
-            notice("Android Auto was stuck", "It's been restarted. $START_SERVER")
-            notifyStuck(context, "Start its head unit server")
-        } else {
-            notice("Android Auto is stuck", "In Android Auto's settings on the phone: ⋮ → Stop head unit server, then ⋮ → Start head unit server.")
-            notifyStuck(context, "Stop and start its head unit server")
+    private fun clearWait(context: Context) {
+        if (!stuck) return
+        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
+        stuck = false
+    }
+
+    private fun silent(context: Context, owner: AaProjection, silentMs: Long): Boolean {
+        val blocked = context.getSystemService(KeyguardManager::class.java).isDeviceLocked ||
+            !context.getSystemService(PowerManager::class.java).isInteractive
+        val action = owner.startup.silence(silentMs, blocked)
+        if (action == AaStartup.Action.WAIT) return true
+        AaLog.w("Waiting for AA version reply after ${silentMs}ms blocked=$blocked action=$action")
+        when (action) {
+            AaStartup.Action.CHECK_PHONE -> {
+                stuck = true
+                notice("Waiting for Android Auto", "When parked, unlock the phone and check for an Android Auto prompt.")
+                notifyStuck(context, "Check the phone for an Android Auto prompt")
+            }
+            AaStartup.Action.REDIAL -> {
+                clearWait(context)
+                notice("Retrying Android Auto", "Reconnecting to the head unit server")
+                return false
+            }
+            AaStartup.Action.CHECK_SERVER -> {
+                stuck = true
+                notice("Still waiting for Android Auto", "When parked, check the phone. If needed, stop and start the head unit server.")
+                notifyStuck(context, "Check the phone or restart the head unit server")
+            }
+            AaStartup.Action.WAIT -> Unit
         }
+        return true
     }
 
     private fun dial(context: Context, owner: AaProjection, crop: (Float, Float) -> Unit) {
@@ -194,7 +211,11 @@ object AndroidAuto {
                         socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
                     } catch (e: IOException) {
                         socket.close()
-                        if (!owner.whileOpen { unavailable(context, tries++) }) return
+                        val retry = owner.whileOpen {
+                            clearWait(context)
+                            unavailable(context, tries++)
+                        }
+                        if (!retry) return
                         Thread.sleep(RETRY_MS)
                         continue
                     }
@@ -205,6 +226,8 @@ object AndroidAuto {
                             tries = 0
                             found(context, true)
                             missing = false
+                            clearWait(context)
+                            owner.startup.connected()
                             start(context, socket, owner, crop)
                         }
                         if (!accepted) {
@@ -217,8 +240,7 @@ object AndroidAuto {
                     }
                 } else if (stuck && owner.session?.handshook == true) {
                     owner.whileOpen {
-                        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
-                        stuck = false
+                        clearWait(context)
                     }
                 }
                 Thread.sleep(RETRY_MS)
@@ -230,7 +252,7 @@ object AndroidAuto {
     private fun unavailable(context: Context, tries: Int) {
         found(context, false)
         missing = true
-        if (stuck) notice("Android Auto was stuck", "It's been restarted. $START_SERVER") else notice(
+        notice(
             "Android Auto isn't ready",
             "Start Android Auto's head unit server on the phone: in Android Auto's settings, tap " +
                 "Version 10 times, then ⋮ → Start head unit server.\n\nOr switch Slipstream to Slipstream mode.",
@@ -277,7 +299,7 @@ object AndroidAuto {
             STUCK_ID,
             Notification.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_sl_notify)
-                .setContentTitle("Android Auto is stuck")
+                .setContentTitle("Waiting for Android Auto")
                 .setContentText(text)
                 .setContentIntent(open)
                 .setAutoCancel(true)
@@ -340,11 +362,18 @@ object AndroidAuto {
                 if (session === started) emit(night)
             }
         }, { silentMs ->
-            owner.whileOpen { silent(context, silentMs) }
-            // A closing session can still finish the handshake within its grace period.
-            true
-        }) {
-            if (owner.session === started) owner.session = null
+            var wait = true
+            owner.whileOpen {
+                if (owner.session === started) wait = silent(context, owner, silentMs)
+            }
+            wait
+        }) { handshook ->
+            owner.whileOpen {
+                if (owner.session === started) {
+                    if (handshook) owner.startup.reset()
+                    owner.session = null
+                }
+            }
         }
         crop(g.picture.width.toFloat() / g.frameWidth, g.picture.height.toFloat() / g.frameHeight)
         owner.session = started

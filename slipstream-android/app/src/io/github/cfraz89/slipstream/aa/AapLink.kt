@@ -57,7 +57,7 @@ class AapLink(private val socket: Socket, context: Context) {
 
     /** Version exchange, TLS, auth complete; waits on the version reply while [waiting]. */
     fun handshake(waiting: () -> Boolean): Boolean {
-        send(AapMessage.VERSION_REQUEST, AapMessage.VERSION_REQUEST.size)
+        if (!send(AapMessage.VERSION_REQUEST, AapMessage.VERSION_REQUEST.size)) return false
         if (!awaitReply(waiting)) return false
         val response = readPlain() ?: return false
         if (response.first != TYPE_VERSION_RESPONSE) {
@@ -83,7 +83,7 @@ class AapLink(private val socket: Socket, context: Context) {
                     netBuffer.flip()
                     netBuffer.get(out)
                     val message = AapMessage.raw(0, 3, TYPE_ENCAPSULATED_SSL, out)
-                    send(message, message.size)
+                    if (!send(message, message.size)) return false
                 }
                 HandshakeStatus.NEED_UNWRAP -> {
                     if (pending.isEmpty()) pending = readPlain()?.second ?: return false
@@ -107,7 +107,7 @@ class AapLink(private val socket: Socket, context: Context) {
                 }
             }
         }
-        send(AapMessage.AUTH_COMPLETE, AapMessage.AUTH_COMPLETE.size)
+        if (!send(AapMessage.AUTH_COMPLETE, AapMessage.AUTH_COMPLETE.size)) return false
         AaLog.i("Handshake done")
         return true
     }

@@ -12,6 +12,29 @@ import kotlin.concurrent.thread
 
 class AaProjectionTest {
     @Test
+    fun slowVersionExchangeGetsOnlyOneFreshSocket() {
+        val startup = AaStartup()
+        assertEquals(AaStartup.Action.WAIT, startup.silence(9_000, false))
+        assertEquals(AaStartup.Action.CHECK_PHONE, startup.silence(12_068, false))
+        assertEquals(AaStartup.Action.WAIT, startup.silence(29_999, false))
+        assertEquals(AaStartup.Action.REDIAL, startup.silence(30_000, false))
+        startup.connected()
+        assertEquals(AaStartup.Action.CHECK_SERVER, startup.silence(12_000, false))
+        assertEquals(AaStartup.Action.WAIT, startup.silence(120_000, false))
+        startup.reset()
+        assertEquals(AaStartup.Action.CHECK_PHONE, startup.silence(12_000, false))
+    }
+
+    @Test
+    fun lockedPhonePreservesThePendingExchange() {
+        val startup = AaStartup()
+        assertEquals(AaStartup.Action.CHECK_PHONE, startup.silence(12_000, true))
+        assertEquals(AaStartup.Action.WAIT, startup.silence(60_000, true))
+        assertEquals(AaStartup.Action.WAIT, startup.silence(80_000, false))
+        assertEquals(AaStartup.Action.REDIAL, startup.silence(90_000, false))
+    }
+
+    @Test
     fun reopensOnlyWhenTheFrameChanges() {
         val wide = AaProjection(1920, 720, AaResolution.AUTO, DENSITY)
         assertFalse(wide.needsResolution(AaResolution.FULL_HD))

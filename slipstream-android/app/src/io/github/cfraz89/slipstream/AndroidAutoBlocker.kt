@@ -65,7 +65,7 @@ object AndroidAutoBlocker {
         val app = context.applicationContext
         worker.execute {
             apply(app)
-            stop("taking the device back")
+            stop(app, "taking the device back")
         }
     }
 
@@ -162,10 +162,14 @@ object AndroidAutoBlocker {
     /** Android Auto dials a device as it links or as it starts itself. */
     private fun handOver(context: Context) {
         val turn = Bluetooth.turn
-        if (turn is Turn.AndroidAuto && turn.linked && !Bluetooth.projecting(context)) stop("so it finds ${turn.address}")
+        if (turn is Turn.AndroidAuto && turn.linked && !Bluetooth.projecting(context)) stop(context, "so it finds ${turn.address}")
     }
 
-    private fun stop(why: String) {
+    private fun stop(context: Context, why: String) {
+        if (!SlipstreamMode.isOn(context) || AndroidAuto.active) {
+            Log.i(TAG, "Keeping the Android Auto head unit server running")
+            return
+        }
         Log.i(TAG, "Restarting Android Auto, $why: ${Shell.forceStop(AndroidAuto.PACKAGE)}")
         // Killed, it can't broadcast that it stopped projecting.
         SetupNews.changed()

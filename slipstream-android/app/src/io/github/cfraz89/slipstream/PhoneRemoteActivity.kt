@@ -605,7 +605,7 @@ open class PhoneRemoteActivity : ComponentActivity(), ProfileEditor {
         )
         val aaProblem = when {
             preview -> null
-            AndroidAuto.stuck -> "Android Auto was stuck and has been restarted. Start its head unit server."
+            AndroidAuto.stuck -> "Waiting for Android Auto. Check the phone for a prompt or restart the head unit server."
             AndroidAuto.missing -> "Android Auto's head unit server isn't running. Start it from its settings."
             else -> null
         }
