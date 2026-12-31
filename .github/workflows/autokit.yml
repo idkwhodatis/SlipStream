@@ -67,15 +67,17 @@ jobs:
           mkdir -p ~/.gradle ~/.cargo out
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/src" -w /src/slipstream-android -e GITHUB_SHA \
-            -e SLIPSTREAM_VERSION=autokit-p1.1 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
+            -e SLIPSTREAM_VERSION=autokit-p1.1-r2 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
             -v ~/.gradle:/gradle -e GRADLE_USER_HOME=/gradle -e ANDROID_USER_HOME=/gradle/android \
             -v ~/.cargo:/cargo -e CARGO_HOME=/cargo \
             slipstream-android-build bash -ec '
               gradle --no-daemon :slipstream:assembleDebug :slipstream:testDebugUnitTest
               apk=/src/target/gradle/slipstream/outputs/apk/debug/slipstream-debug.apk
               "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
-              cp "$apk" /src/out/Slipstream-AutoKit-P1.1.apk
+              "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" > /src/target/autokit-badging.txt
+              cp "$apk" /src/out/Slipstream-AutoKit-P1.1-r2.apk
             '
+          grep -F "package: name='io.github.cfraz89.slipstream.autokit.p1'" target/autokit-badging.txt
           git diff --exit-code -- Cargo.lock
           python3 - <<'PYTEST'
           from pathlib import Path
@@ -88,17 +90,18 @@ jobs:
           cd out
           python3 - <<'PY'
           from zipfile import ZipFile
-          with ZipFile("Slipstream-AutoKit-P1.1.apk") as apk:
+          with ZipFile("Slipstream-AutoKit-P1.1-r2.apk") as apk:
               manifest = apk.read("AndroidManifest.xml")
-              for marker in ("io.github.cfraz89.slipstream.autokit.p11", "Slipstream AutoKit P1.1"):
+              app_id = "io.github.cfraz89.slipstream.autokit.p1"
+              for marker in (app_id + ".logs", app_id + ".server", "Slipstream AutoKit P1.1"):
                   assert marker.encode("utf-16-le") in manifest or marker.encode() in manifest, marker
               native = [n for n in apk.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
               assert any(b"SETUP_RX" in apk.read(n) for n in native), "missing ARM64 diagnostics"
           PY
-          sha256sum Slipstream-AutoKit-P1.1.apk | tee SHA256SUMS
+          sha256sum Slipstream-AutoKit-P1.1-r2.apk | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: Slipstream-AutoKit-P1.1-arm64
+          name: Slipstream-AutoKit-P1.1-r2-arm64
           path: out/
           if-no-files-found: error
           retention-days: 14

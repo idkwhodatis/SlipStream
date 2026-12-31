@@ -23,7 +23,7 @@ import java.util.concurrent.Executors
  */
 object ShellServer {
     private const val TAG = "slipstream"
-    const val PORT = 47234
+    const val PORT = 47233
     const val AUTHORITY = "$APP_ID.server"
     const val METHOD = "binder"
     const val EXTRA_BINDER = "binder"
