@@ -14,14 +14,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** The coded frame requested from Android Auto; the picture is its centre inside the margins. */
-class AaGeometry(
-    val resolution: VideoConfiguration.VideoCodecResolutionType,
-    val frameWidth: Int,
-    val frameHeight: Int,
-    val marginWidth: Int,
-    val marginHeight: Int,
-    val density: Int,
-)
+class AaGeometry(val picture: AaPicture, val density: Int) {
+    val resolution get() = picture.codecResolution
+    val frameWidth get() = picture.frameWidth
+    val frameHeight get() = picture.frameHeight
+    val marginWidth get() = frameWidth - picture.width
+    val marginHeight get() = frameHeight - picture.height
+}
 
 /**
  * One Android Auto connection with Slipstream as the head unit. Offers audio and a microphone,
@@ -30,7 +29,7 @@ class AaGeometry(
 class AaSession(
     private val link: AapLink,
     private val decoder: VideoDecoder,
-    private val geometry: AaGeometry,
+    val geometry: AaGeometry,
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
     /** Whether the handshake completed. */
@@ -332,7 +331,7 @@ class AaSession(
         send(input(Input.InputReport.newBuilder().setKeyEvent(keys)))
     }
 
-    /** In coded frame pixels. Every event carries all pointers, so Maps can pinch. */
+    /** In content pixels, excluding the margins. Every event carries all pointers, so Maps can pinch. */
     @Synchronized
     fun touch(action: Int, pointer: Int, x: Int, y: Int) {
         val pointerAction = when (action) {

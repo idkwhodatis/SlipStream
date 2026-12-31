@@ -268,6 +268,13 @@ The process restart check does not exercise a phone reboot.
 - [x] An app that won't take its bounds is asked 8 times in a row, then every 5 s. [AttemptsTest]
 - [x] Every 5 s a session logs frame rates, touches lost or slow, task resizes, heat and free
   memory, to Sentry too where reports are on. [StreamStatsTest], [ServerStatsTest]
+- [x] Android Auto resolution defaults to Auto per device. The user can select 720p or 1080p
+  under Display. [AaResolutionPrefsTest]
+- [x] Auto fits the usable viewport with the smallest 720p or 1080p frame that covers both
+  dimensions, capped at 1080p. A 1920 × 720 viewport uses 360 pixels of vertical margins
+  in a 1920 × 1080 frame. Input is relative to the visible picture. [AaPictureTest]
+- [ ] On a live Android Auto connection switch resolution, check the new frame and margins,
+  and tap the four corners. Reconnect and check that the device retains its selection.
 - [x] At scale 1 Android Auto has a keyboard on any device. [AaPictureTest]
 - [ ] **Android Auto keyboard** Tap Search in Maps at scale 1. The keyboard opens on the device.
   Repeat in the preview, where touches land where they're drawn. Raise the scale until it's too
@@ -330,6 +337,7 @@ The process restart check does not exercise a phone reboot.
 [HomeLayoutTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeLayoutTest.kt
 [HomeNavigationTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeNavigationTest.kt
 [HomeStateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeStateTest.kt
+[AaResolutionPrefsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaResolutionPrefsTest.kt
 [AaPictureTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaPictureTest.kt
 [LoadableTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/LoadableTest.kt
 [MediaPlaybackTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/MediaPlaybackTest.kt

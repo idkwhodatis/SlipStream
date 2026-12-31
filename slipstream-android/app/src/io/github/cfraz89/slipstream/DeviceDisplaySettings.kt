@@ -36,6 +36,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import io.github.cfraz89.slipstream.aa.AaPicture
+import io.github.cfraz89.slipstream.aa.AaResolution
 import io.github.cfraz89.slipstream.ui.R as UiR
 import androidx.compose.ui.text.style.TextAlign
 import kotlin.coroutines.resume
@@ -86,9 +87,20 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
         colors = ListItemDefaults.segmentColors(),
     ) { Text("Scale") }
 
+    var resolution by remember(address) { mutableStateOf(DevicePrefs.aaResolution(context, address)) }
+    val picture = device.screen?.let { (w, h) -> AaPicture.of(w, h, resolution) }
+    ResolutionRow(resolution, picture) { choice ->
+        if (choice != resolution) {
+            resolution = choice
+            DevicePrefs.setAaResolution(context, address, choice)
+            if (address.equals(Profiles.activeDeviceAddress(), ignoreCase = true) && !SlipstreamMode.isOn(profile)) {
+                Session.current?.layoutChanged()
+            }
+        }
+    }
+
     val density = ScreenStream.density(context, address, scale)
-    val noKeyboard = !SlipstreamMode.isOn(profile) &&
-        device.screen?.let { (width, height) -> !AaPicture.of(width, height).hasKeyboard(density) } == true
+    val noKeyboard = !SlipstreamMode.isOn(profile) && picture?.hasKeyboard(density) == false
     if (noKeyboard) {
         ListItem(
             leadingContent = {
@@ -100,6 +112,32 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
     }
 
     VideoInsetsRow(address) {}
+}
+
+@Composable
+private fun ResolutionRow(selected: AaResolution, picture: AaPicture?, onSelect: (AaResolution) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    val title = "Android Auto resolution"
+    ListItem(
+        onClick = { choosing = true },
+        leadingContent = { GlyphBadge(UiR.drawable.ic_sl_screen) },
+        supportingContent = {
+            Text(
+                if (picture == null) "Auto fits the display up to 1080p"
+                else "${picture.frameWidth} × ${picture.frameHeight} frame · ${picture.width} × ${picture.height} visible",
+            )
+        },
+        trailingContent = { Text(selected.label, style = MaterialTheme.typography.bodyMedium) },
+        shapes = ListItemDefaults.segmentShapes(),
+        colors = ListItemDefaults.segmentColors(),
+    ) { Text(title) }
+    if (choosing) {
+        val choices = AaResolution.entries
+        ChoiceDialog(title, choices.map { it.label }, choices.indexOf(selected), { choosing = false }) {
+            choosing = false
+            onSelect(choices[it])
+        }
+    }
 }
 
 /** Taken at [scale] off the device; from its stream while it's [live]. */

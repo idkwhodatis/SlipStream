@@ -23,8 +23,8 @@ import java.util.concurrent.Executors
  */
 object ShellServer {
     private const val TAG = "slipstream"
-    const val PORT = 47232
-    const val AUTHORITY = "io.github.cfraz89.slipstream.autokit.server"
+    const val PORT = 47233
+    const val AUTHORITY = "io.github.cfraz89.slipstream.autokit.p1.server"
     const val METHOD = "binder"
     const val EXTRA_BINDER = "binder"
     const val EXTRA_TOKEN = "token"

@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import android.content.Context
+import io.github.cfraz89.slipstream.aa.AaResolution
 import org.json.JSONObject
 
 /** Settings of a device's screen, by its address. */
@@ -21,6 +22,14 @@ object DevicePrefs {
         val stored = address?.let { read(context).optJSONObject(it.uppercase())?.optString(key)?.ifEmpty { null } }
         return stored ?: Profiles.setting(context, key, fallback)
     }
+
+    private const val AA_RESOLUTION = "aa_resolution"
+
+    fun aaResolution(context: Context, address: String? = current(context)): AaResolution =
+        AaResolution.fromPreference(get(context, address, AA_RESOLUTION, ""))
+
+    fun setAaResolution(context: Context, address: String, resolution: AaResolution) =
+        put(context, address, AA_RESOLUTION, resolution.name)
 
     /** Null removes it. */
     @Synchronized

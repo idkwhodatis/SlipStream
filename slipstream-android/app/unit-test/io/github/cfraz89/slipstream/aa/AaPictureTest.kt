@@ -1,13 +1,65 @@
 package io.github.cfraz89.slipstream.aa
 
 import io.github.cfraz89.slipstream.ScreenStream.Companion.DENSITY
+import io.github.cfraz89.slipstream.aa.proto.Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType as CodecResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AaPictureTest {
-    private val bike = AaPicture.of(800, 1056)
+    private val bike = AaPicture.of(800, 1056, AaResolution.HD)
+
+    @Test
+    fun wideAutoKitUsesTheEntireDisplayWithoutUpscaling() {
+        val picture = AaPicture.of(1920, 720)
+        assertEquals(AaPicture(1920, 1080, 1920, 720, 1920), picture)
+        val g = AaGeometry(picture, picture.density(DENSITY))
+        assertEquals(CodecResolution._1920x1080, g.resolution)
+        assertEquals(0, g.marginWidth)
+        assertEquals(360, g.marginHeight)
+        assertEquals(200, g.density)
+        assertEquals(960, picture.touchX(960f, 1920))
+        assertEquals(360, picture.touchY(360f, 720))
+        assertEquals(0, picture.touchX(-1f, 1920))
+        assertEquals(719, picture.touchY(720f, 720))
+    }
+
+    @Test
+    fun manualChoicesOverrideTheViewportAndKeepContentCoordinates() {
+        val hd = AaPicture.of(1920, 720, AaResolution.HD)
+        assertEquals(AaPicture(1280, 720, 1280, 480, 1920), hd)
+        assertEquals(640, hd.touchX(960f, 1920))
+        assertEquals(240, hd.touchY(360f, 720))
+        assertEquals(CodecResolution._1280x720, hd.codecResolution)
+        val forced = AaPicture.of(1280, 720, AaResolution.FULL_HD)
+        assertEquals(CodecResolution._1920x1080, forced.codecResolution)
+        assertEquals(1920, forced.width)
+        assertEquals(1080, forced.height)
+    }
+
+    @Test
+    fun autoFitsBothAxesInEitherOrientationAndCapsAtFullHd() {
+        assertEquals(CodecResolution._1280x720, AaPicture.of(1280, 720).codecResolution)
+        assertEquals(CodecResolution._1920x1080, AaPicture.of(1280, 800).codecResolution)
+        assertEquals(CodecResolution._720x1280, AaPicture.of(720, 1280).codecResolution)
+        assertEquals(CodecResolution._1080x1920, AaPicture.of(800, 1280).codecResolution)
+        assertEquals(AaPicture(1920, 1080, 1920, 1080, 3840), AaPicture.of(3840, 2160))
+        assertEquals(CodecResolution._720x1280, AaPicture.of(1080, 1920, AaResolution.HD).codecResolution)
+        assertEquals(CodecResolution._1080x1920, AaPicture.of(600, 800, AaResolution.FULL_HD).codecResolution)
+    }
+
+    @Test
+    fun unknownSettingUsesAutoAndOddSizesHaveSymmetricMargins() {
+        assertEquals(AaResolution.AUTO, AaResolution.fromPreference(null))
+        assertEquals(AaResolution.AUTO, AaResolution.fromPreference("unknown"))
+        for (option in AaResolution.entries) {
+            assertEquals(option, AaResolution.fromPreference(option.name))
+            val g = AaGeometry(AaPicture.of(1365, 739, option), DENSITY)
+            assertEquals(0, g.marginWidth % 2)
+            assertEquals(0, g.marginHeight % 2)
+        }
+    }
 
     @Test
     fun aPictureFillsTheFrameInTheViewsShape() {
@@ -31,7 +83,7 @@ class AaPictureTest {
 
     @Test
     fun aLargeScreenHasRoomToScaleUp() {
-        val large = AaPicture.of(1920, 1080)
+        val large = AaPicture.of(1920, 1080, AaResolution.HD)
         assertEquals(133, large.density(DENSITY))
         assertTrue(large.hasKeyboard(DENSITY * 150 / 100))
         assertFalse(large.hasKeyboard(DENSITY * 200 / 100))

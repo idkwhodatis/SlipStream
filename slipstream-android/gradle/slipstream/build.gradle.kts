@@ -79,7 +79,7 @@ android {
     compileSdk { version = release(37) { minorApiLevel = 2 } }
     ndkVersion = "29.0.14206865"
     defaultConfig {
-        applicationId = "io.github.cfraz89.slipstream.autokit"
+        applicationId = "io.github.cfraz89.slipstream.autokit.p1"
         minSdk = 33
         targetSdk = 36
         versionCode = VERSION_CODE

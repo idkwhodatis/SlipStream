@@ -30,12 +30,11 @@ import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.R
 import io.github.cfraz89.slipstream.ScreenStream
 import io.github.cfraz89.slipstream.Shell
-import io.github.cfraz89.slipstream.aa.proto.Control.Service.MediaSinkService.VideoConfiguration
+import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.shared
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
-import kotlin.math.roundToInt
 
 /**
  * Acts as the car to Android Auto's head unit server, decoding its video into the stream and
@@ -54,9 +53,6 @@ object AndroidAuto {
     private var dialler: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var geometry: AaGeometry? = null
-    private var contentWidth = 0
-    private var contentHeight = 0
 
     val active get() = running
     /** Showing Android Auto rather than a notice. */
@@ -103,8 +99,9 @@ object AndroidAuto {
     /** Reconnects whenever its session ends, until the returned Runnable runs. [crop] gets the picture's share of the frame. */
     @Synchronized
     fun open(context: Context, width: Int, height: Int, target: Surface, crop: (Float, Float) -> Unit): Runnable {
-        val g = geometry(context, width, height)
-        geometry = g
+        val choice = DevicePrefs.aaResolution(context)
+        val picture = AaPicture.of(width, height, choice)
+        val g = AaGeometry(picture, picture.density(ScreenStream.density(context)))
         val app = context.applicationContext
         wakeLock = app.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "slipstream:androidauto").also { it.acquire() }
@@ -113,7 +110,10 @@ object AndroidAuto {
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
         running = true
         dialler = Thread({ dial(app, g, target, crop) }, "slipstream-aa-dial").apply { start() }
-        AaLog.i("Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi")
+        AaLog.i(
+            "Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi" +
+                " (${choice.label}, content ${picture.width}x${picture.height}, viewport ${width}x$height)",
+        )
         return Runnable { close() }
     }
 
@@ -316,30 +316,18 @@ object AndroidAuto {
             if (session === started) session = null
         }
         session = started
-        crop(contentWidth.toFloat() / g.frameWidth, contentHeight.toFloat() / g.frameHeight)
+        crop(g.picture.width.toFloat() / g.frameWidth, g.picture.height.toFloat() / g.frameHeight)
         started.start()
-    }
-
-    /** The coded frame, the margins that crop it to the view's shape, and the device's density in frame pixels. */
-    private fun geometry(context: Context, width: Int, height: Int): AaGeometry {
-        val picture = AaPicture.of(width, height)
-        contentWidth = picture.width
-        contentHeight = picture.height
-        return AaGeometry(
-            if (picture.portrait) VideoConfiguration.VideoCodecResolutionType._720x1280 else VideoConfiguration.VideoCodecResolutionType._1280x720,
-            picture.frameWidth, picture.frameHeight,
-            picture.frameWidth - picture.width, picture.frameHeight - picture.height,
-            picture.density(ScreenStream.density(context)),
-        )
     }
 
     /** Android Auto takes touches relative to the content, excluding margins. False without a session. */
     fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int): Boolean {
         val s = session ?: return false
-        val x = ((panelX - viewX) * contentWidth / viewWidth).roundToInt()
-        val y = ((panelY - viewY) * contentHeight / viewHeight).roundToInt()
+        val picture = s.geometry.picture
+        val x = picture.touchX(panelX - viewX, viewWidth)
+        val y = picture.touchY(panelY - viewY, viewHeight)
         // A preview's touches come on the main thread, which may not use the network.
-        keys.post { s.touch(action, pointer, x.coerceIn(0, contentWidth - 1), y.coerceIn(0, contentHeight - 1)) }
+        keys.post { s.touch(action, pointer, x, y) }
         return true
     }
 
