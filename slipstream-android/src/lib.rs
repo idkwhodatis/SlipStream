@@ -11,7 +11,7 @@ use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JShortArray, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JShortArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use libslipstream::airplay::{MediaAudioConfig, VideoCodec};
@@ -447,6 +447,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_nowPlaying(
     duration: jlong,
     elapsed: jlong,
     status: jint,
+    artwork: JByteArray,
 ) {
     let Some(ctl) = session(handle) else { return };
     if ctl.cancel.is_cancelled() || !ctl.settings.borrow().auto_kit {
@@ -462,6 +463,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_nowPlaying(
         duration_ms: duration.clamp(0, u32::MAX as i64) as u32,
         elapsed_ms: elapsed.clamp(0, u32::MAX as i64) as u32,
         status: status.clamp(0, 2) as u8,
+        artwork: env.convert_byte_array(&artwork).ok().filter(|a| !a.is_empty() && a.len() <= 128 * 1024).unwrap_or_default(),
     };
     ctl.now_playing.send_replace(Some(item));
 }

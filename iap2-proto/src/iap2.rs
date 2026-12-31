@@ -205,6 +205,14 @@ impl<S: Stream> Iap2<S> {
         self.transmit(control, session_id, payload).await
     }
 
+    /// The optional file stream must not queue ahead of ordinary control messages.
+    pub async fn can_send_now(&self) -> bool {
+        if self.link.lock().await.window_is_full() {
+            return false;
+        }
+        self.tx_queue.lock().await.is_empty()
+    }
+
     async fn transmit(
         &self,
         control: ControlByte,

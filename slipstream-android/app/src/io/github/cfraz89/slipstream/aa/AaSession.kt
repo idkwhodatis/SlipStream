@@ -375,10 +375,19 @@ class AaSession(
         AaInputs.report(controls, action, down)?.let { sendControl(it) }
     }
 
+    private var navDiagnostics = 100
+
     private fun sendControl(report: Input.InputReport.Builder) {
         val key = report.keyEvent.keysList.firstOrNull()
         if (key?.keycode == KeyEvent.KEYCODE_SEARCH && key.down) microphone.voiceKey()
         val sent = running && handshook && link.sendEncrypted(input(report))
+        val code = key?.keycode ?: -1
+        val navigation = report.hasRelativeEvent() || code in 19..23 || code in 85..88 || code in 126..127
+        if (navDiagnostics > 0 && navigation) {
+            navDiagnostics--
+            val relative = report.relativeEvent.dataList.firstOrNull()
+            AaLog.i("Control mode=$controls key=${key?.keycode} down=${key?.down} rotary=${relative?.delta} sent=$sent")
+        }
         if (key == null) return
         if (key.keycode == KeyEvent.KEYCODE_BACK || key.keycode == KeyEvent.KEYCODE_SEARCH) {
             AaLog.i("Control key=${key.keycode} down=${key.down} sent=$sent")

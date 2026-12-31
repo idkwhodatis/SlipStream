@@ -30,7 +30,7 @@ a disposable Google APIs image and reinstall Slipstream.
 - [ ] **Vehicle** On a subscribed AutoKit connection, play, pause, seek, switch apps
   and skip to a different track. Check the device's title, artist, album, player and
   progress. Verify stale fields clear on stop. The launcher media listener needs
-  notification access. Verify audio continues without it. Artwork is outside this test.
+  notification access. Verify audio continues without it.
 - [ ] **Vehicle** Reconnect an AutoKit that advertises reception of iAP2 0x5001 but
   omits StartNowPlayingUpdates on the AirPlay tunnel. With notification access,
   confirm a compatibility snapshot after 3 seconds and the native dashboard
@@ -38,6 +38,17 @@ a disposable Google APIs image and reinstall Slipstream.
   mask, and StopNowPlayingUpdates suppresses subsequent updates on that link.
   Non-AutoKit and accessories without the advertised capability must not use the
   compatibility path.
+- [ ] **Vehicle** With embedded MediaSession artwork, verify the native dashboard
+  renders a bounded JPEG from the negotiated iAP2 FileTransfer session. Skip
+  between different covers, then a track without artwork; verify no old cover
+  persists. Metadata and audio must continue if the accessory rejects a cover.
+- [ ] **Vehicle** Test the left steering-wheel pad's previous/next swipes. A
+  consumer-array Music Control HID report should send media key press/release
+  pairs without changing the knob or console-pad navigation.
+- [ ] **Vehicle** Compare Rotary only and Touch + arrows on the split dashboard.
+  Check rotary detents, nudges, select and Back separately. Android Auto owns
+  the focus groups; log actual transmitted relative/key events to identify
+  whether a failure is inside Android Auto or the bridge.
 - [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
   buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
   Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.

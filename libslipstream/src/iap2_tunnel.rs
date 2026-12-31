@@ -11,6 +11,9 @@ use iap2_proto::iap2::Iap2;
 use iap2_proto::ops::control::ControlMessageSet;
 use iap2_proto::packet::ControlByte;
 use crate::now_playing::{NowPlaying, Subscription};
+use crate::artwork::Artwork;
+use iap2_proto::stream::SessionType;
+use iap2_proto::packet::Packet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -124,14 +127,18 @@ pub(crate) async fn run_with_metadata<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let control = iap2.control_session_id().await.ok();
+    let file = iap2.session_table.lock().await.find_type(SessionType::FileTransfer)
+        .filter(|entry| matches!(entry.version, 1 | 2)).cloned();
+    let mut artwork = Artwork::default();
     let mut subscription = Subscription::default();
     let mut connected = true;
     let mut fallback_pending = allow_fallback;
     // Let an ordinary subscription arrive first; the captured AutoKit request was ~1s after SYN.
     let fallback_at = tokio::time::Instant::now() + Duration::from_secs(3);
-    tracing::info!(allow_fallback, ?control, "iAP2 Now Playing route ready");
+    tracing::info!(allow_fallback, ?control, file_session = ?file.as_ref().map(|f| f.id), "iAP2 Now Playing route ready");
     loop {
         let mut publish = false;
+        let mut file_reply = None;
         tokio::select! {
             biased;
             received = iap2.receive_packet() => match received {
@@ -148,6 +155,11 @@ pub(crate) async fn run_with_metadata<S>(
                                 "iAP2 tunnel: control message");
                             publish |= subscription.command(&msg);
                         }
+                    } else if file.as_ref().is_some_and(|entry| entry.id == packet.header.session_id) {
+                        let before = artwork.reference();
+                        tracing::debug!(opcode = ?packet.payload.get(1), "iAP2 artwork peer response");
+                        file_reply = artwork.response(&packet.payload, tokio::time::Instant::now());
+                        publish |= before != artwork.reference();
                     } else {
                         tracing::debug!(bytes = packet.payload.len(), "iAP2 tunnel: unhandled data");
                     }
@@ -169,30 +181,84 @@ pub(crate) async fn run_with_metadata<S>(
                 publish = connected;
             }
             // Transmitting must stay outside the select; it isn't cancellation-safe.
-            () = iap2.wait_for_link_work() => {}
+            () = iap2.wait_for_link_work() => {},
+            () = tokio::time::sleep(Duration::from_millis(20)), if artwork.sending() => {}
+        }
+        let now = tokio::time::Instant::now();
+        let timeout = artwork.expire(now);
+        publish |= timeout.is_some();
+        if let Some(entry) = &file {
+            for reply in [file_reply, timeout].into_iter().flatten() {
+                if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, reply).await {
+                    tracing::warn!(?e, "iAP2 artwork control failed");
+                    return;
+                }
+            }
+            if !subscription.wants_artwork() {
+                let (cancel, _) = artwork.replace(0, &[], false, entry.version, now);
+                if let Some(cancel) = cancel {
+                    if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await {
+                        tracing::warn!(?e, "iAP2 artwork cancellation failed");
+                        return;
+                    }
+                }
+            }
         }
         if publish && connected && let Some(sid) = control {
             let snapshot = playing.borrow_and_update().clone();
-            if let Some(item) = snapshot && let Some(update) = subscription.update(&item) {
-                match update.to_bytes() {
-                    Ok(bytes) => {
-                        let status = item.status;
-                        let groups = update.parameters.len();
-                        match iap2.send_packet(ControlByte::with_ack(), sid, bytes).await {
-                            Ok(()) => {
-                                tracing::info!(status, groups, has_title = !item.title.is_empty(), "iAP2 NowPlayingUpdate queued");
-                                subscription.sent(item);
-                            }
-                            Err(e) => tracing::warn!(?e, "iAP2 NowPlayingUpdate failed"),
+            if let Some(item) = snapshot {
+                let mut setup = None;
+                if let Some(entry) = &file {
+                    let (cancel, next) = artwork.replace(item.id(), &item.artwork,
+                        subscription.wants_artwork(), entry.version, now);
+                    setup = next;
+                    if let Some(cancel) = cancel {
+                        if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await {
+                            tracing::warn!(?e, "iAP2 artwork cancellation failed");
+                            return;
                         }
                     }
-                    Err(e) => tracing::warn!(?e, "Could not encode iAP2 NowPlayingUpdate"),
                 }
+                let reference = artwork.reference();
+                if let Some(update) = subscription.update_with_artwork(&item, reference) {
+                    match update.to_bytes() {
+                        Ok(bytes) => {
+                            let status = item.status;
+                            let groups = update.parameters.len();
+                            match iap2.send_packet(ControlByte::with_ack(), sid, bytes).await {
+                                Ok(()) => {
+                                    tracing::info!(status, groups, has_title = !item.title.is_empty(), "iAP2 NowPlayingUpdate queued");
+                                    subscription.sent_with_artwork(item, reference);
+                                    if let (Some(entry), Some(setup)) = (&file, setup) {
+                                        tracing::info!(version=entry.version, "iAP2 artwork setup");
+                                        if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, setup).await {
+                                            tracing::warn!(?e, "iAP2 artwork setup failed");
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(e) => tracing::warn!(?e, "iAP2 NowPlayingUpdate failed"),
+                            }
+                        }
+                        Err(e) => tracing::warn!(?e, "Could not encode iAP2 NowPlayingUpdate"),
+                    }
             }
+        }
         }
         if let Err(e) = iap2.maintain().await {
             tracing::warn!(?e, "iAP2 tunnel maintenance failed");
             return;
+        }
+        // One optional chunk per turn, never queued behind a full iAP2 send window.
+        if let Some(entry) = &file && artwork.sending() && iap2.can_send_now().await {
+            let max = iap2.link.lock().await.params.max_length as usize;
+            let capacity = max.saturating_sub(Packet::wire_len(2)).min(2000);
+            if let Some(payload) = artwork.chunk(capacity, tokio::time::Instant::now()) {
+                if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, payload).await {
+                    tracing::warn!(?e, "iAP2 artwork data failed");
+                    return;
+                }
+            }
         }
     }
 }
@@ -265,6 +331,74 @@ mod tests {
         } else {
             assert!(result.is_err(), "unknown accessory must not receive unsolicited metadata");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negotiated_file_session_pairs_metadata_id_with_artwork_data() {
+        use iap2_proto::stream::{SessionEntry, SynPayload};
+        let (ours, mut peer) = tokio::io::duplex(8192);
+        let image = vec![0xff, 0xd8, 1, 2, 0xff, 0xd9];
+        let (_sender, playing) = watch::channel(Some(NowPlaying {
+            title: "Test track".into(),
+            status: 1,
+            artwork: image.clone(),
+            ..NowPlaying::default()
+        }));
+        let worker = tokio::spawn(async move {
+            let link = Iap2::start(ours).await.unwrap();
+            run_with_metadata(link, playing, true).await;
+        });
+        let syn = SynPayload {
+            max_outstanding: 127,
+            max_length: 2048,
+            retx_timeout: 2000,
+            cumack_timeout: 256,
+            max_retx: 30,
+            max_cumack: 1,
+            sessions: vec![
+                SessionEntry { id: 1, session_type: SessionType::Control, version: 2 },
+                SessionEntry { id: 2, session_type: SessionType::FileTransfer, version: 1 },
+            ],
+            ..SynPayload::new()
+        };
+        let packet = Packet::new(ControlByte { syn: true, ..Default::default() }, 0xa8, 0, 0, syn.to_bytes());
+        peer.write_all(&Frame::Iap2(packet).to_bytes().unwrap()).await.unwrap();
+        let mut buffered = Vec::new();
+        let reply = tokio::time::timeout(Duration::from_secs(2), next_packet(&mut peer, &mut buffered)).await.unwrap();
+        assert!(reply.header.control.syn && reply.header.control.ack);
+        let ack = Packet::new(ControlByte::with_ack(), 0xa8, reply.header.seq, 0, vec![]);
+        peer.write_all(&Frame::Iap2(ack).to_bytes().unwrap()).await.unwrap();
+
+        let (reference, setup_seq) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut reference = None;
+            loop {
+                let packet = next_packet(&mut peer, &mut buffered).await;
+                if packet.header.session_id == 1 && !packet.payload.is_empty() {
+                    let (_, message) = ControlMessage::from_bytes((&packet.payload, 0)).unwrap();
+                    assert_eq!(message.message_id, ControlMessageId::NowPlayingUpdate);
+                    let media = message.parameters.get_param::<Vec<Parameter>>(ParameterId(0)).unwrap();
+                    reference = media.get_param::<u8>(ParameterId(26));
+                } else if packet.header.session_id == 2 && packet.payload.get(1) == Some(&4) {
+                    assert_eq!(packet.payload[0], reference.expect("metadata must reference the file first"));
+                    assert_eq!(packet.payload.len(), 10);
+                    assert_eq!(u64::from_be_bytes(packet.payload[2..10].try_into().unwrap()), image.len() as u64);
+                    return (packet.payload[0], packet.header.seq);
+                }
+            }
+        }).await.unwrap();
+        let start = Packet::new(ControlByte::with_ack(), 0xa9, setup_seq, 2, vec![reference, 1]);
+        peer.write_all(&Frame::Iap2(start).to_bytes().unwrap()).await.unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packet = next_packet(&mut peer, &mut buffered).await;
+                if packet.header.session_id == 2 && packet.payload.get(1) == Some(&0xc0) {
+                    return packet.payload;
+                }
+            }
+        }).await.unwrap();
+        worker.abort();
+        assert_eq!(data[..2], [reference, 0xc0]);
+        assert_eq!(data[2..], image);
     }
 
     #[tokio::test(start_paused = true)]

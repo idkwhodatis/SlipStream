@@ -86,6 +86,7 @@ struct Layout {
     application: Option<(u16, u16)>,
     fields: Vec<Field>,
     numbered: bool,
+    media_selector: Option<Vec<Option<u32>>>,
 }
 
 impl Layout {
@@ -144,6 +145,7 @@ enum Controls {
     Buttons,
     Rotary,
     Pad(Contact),
+    MediaSelector { codes: Vec<Option<u32>>, active: Option<u32> },
 }
 
 #[derive(Debug, Clone)]
@@ -168,7 +170,9 @@ impl Device {
             .into_iter()
             .filter(|f| key_for(f.page, f.usage).is_some() || is_dial(f) || (rotary && is_nudge(f)))
             .collect();
-        let controls = if pad {
+        let controls = if let Some(codes) = layout.media_selector {
+            Controls::MediaSelector { codes, active: None }
+        } else if pad {
             Controls::Pad(Contact::Idle)
         } else if rotary {
             Controls::Rotary
@@ -189,6 +193,7 @@ impl Device {
         match self.controls {
             Controls::Rotary => Some("knob"),
             Controls::Pad(_) => Some("pad"),
+            Controls::MediaSelector { .. } => Some("media"),
             Controls::Buttons => None,
         }
     }
@@ -198,6 +203,22 @@ impl Device {
     }
 
     pub(crate) fn decode_at(&mut self, report: &[u8], threshold: i32) -> Vec<KeyEvent> {
+        if let Controls::MediaSelector { codes, active } = &mut self.controls {
+            let [selector] = *report else { return vec![] };
+            let Some(&next) = codes.get(selector as usize) else { return vec![] };
+            if *active == next {
+                return vec![];
+            }
+            let mut events = Vec::new();
+            if let Some(code) = *active {
+                events.push(KeyEvent { code, down: false });
+            }
+            if let Some(code) = next {
+                events.push(KeyEvent { code, down: true });
+            }
+            *active = next;
+            return events;
+        }
         if let Controls::Pad(contact) = &mut self.controls {
             return swipe(contact, report, threshold);
         }
@@ -314,7 +335,7 @@ fn read(report: &[u8], field: &Field) -> i32 {
 /// Input fields in report order. Handles only the items buttons, consumer keys and dials use.
 fn parse_descriptor(descriptor: &[u8]) -> Layout {
     let mut layout = Layout::default();
-    let (mut page, mut logical_min, mut size, mut count) = (0u16, 0i32, 0usize, 0usize);
+    let (mut page, mut logical_min, mut logical_max, mut size, mut count) = (0u16, 0i32, 0u32, 0usize, 0usize);
     let mut usages: Vec<(u16, u16)> = Vec::new();
     let mut usage_range: Option<(u32, u32)> = None;
     let mut bit = 0usize;
@@ -337,6 +358,7 @@ fn parse_descriptor(descriptor: &[u8]) -> Layout {
         match (prefix >> 2 & 3, prefix >> 4) {
             (1, 0) => page = unsigned as u16,
             (1, 1) => logical_min = signed,
+            (1, 2) => logical_max = unsigned,
             (1, 7) => size = unsigned as usize,
             (1, 8) => layout.numbered = true,
             (1, 9) => count = unsigned as usize,
@@ -354,6 +376,24 @@ fn parse_descriptor(descriptor: &[u8]) -> Layout {
                 let relative = unsigned & 4 != 0;
                 if let Some((min, max)) = usage_range.take() {
                     usages.extend((min..=max).take(count).map(|u| (page, u as u16)));
+                }
+                // AutoKit Music Control is an eight-bit array selector, not a
+                // one-bit variable. Its value indexes the declared usage list.
+                if layout.application == Some((0x0c, 1))
+                    && !layout.numbered && unsigned & 7 == 0 && bit == 0
+                    && size == 8 && count == 1 && logical_min == 0
+                    && logical_max < 256 && usages.len() == logical_max as usize + 1
+                    && usages.iter().all(|(p, _)| *p == 0x0c)
+                {
+                    let codes: Vec<_> = usages.iter().map(|&(p, u)| key_for(p, u)).collect();
+                    let is_media = |c| matches!(c, key::MEDIA_PLAY_PAUSE | key::MEDIA_NEXT |
+                        key::MEDIA_PREVIOUS | key::MEDIA_PLAY | key::MEDIA_PAUSE);
+                    if codes.first() == Some(&None)
+                        && codes.iter().flatten().copied().any(is_media)
+                        && codes.iter().flatten().copied().all(is_media)
+                    {
+                        layout.media_selector = Some(codes);
+                    }
                 }
                 for n in 0..count {
                     if !constant {
@@ -384,6 +424,9 @@ fn parse_descriptor(descriptor: &[u8]) -> Layout {
             }
             _ => {}
         }
+    }
+    if layout.numbered || bit != 8 {
+        layout.media_selector = None;
     }
     layout
 }
@@ -477,6 +520,27 @@ mod tests {
         assert!(!has_rotary(KNOB));
         assert!(!has_rotary(AUTO_PAD));
         assert!(!has_rotary(AUTO_SCREEN));
+    }
+
+    #[test]
+    fn autokit_media_array_decodes_selector_edges_without_affecting_the_knob() {
+        let mut media = Device::new("Music Control", AUTO_MEDIA).unwrap();
+        assert_eq!(media.navigation_source(), Some("media"));
+        assert!(media.decode(&[0]).is_empty());
+        assert_eq!(media.decode(&[5]), [press(key::MEDIA_NEXT)]);
+        assert!(media.decode(&[5]).is_empty());
+        assert!(media.decode(&[]).is_empty());
+        assert!(media.decode(&[0, 0]).is_empty());
+        assert!(media.decode(&[7]).is_empty());
+        assert_eq!(media.decode(&[6]), [release(key::MEDIA_NEXT), press(key::MEDIA_PREVIOUS)]);
+        assert_eq!(media.decode(&[0]), [release(key::MEDIA_PREVIOUS)]);
+        for (selector, code) in [(2, key::MEDIA_PLAY), (3, key::MEDIA_PAUSE), (4, key::MEDIA_PLAY_PAUSE)] {
+            assert_eq!(media.decode(&[selector]), [press(code)]);
+            assert_eq!(media.decode(&[1]), [release(code)]);
+        }
+        assert!(Device::new("PhoneControl", AUTO_PHONE).is_none());
+        let mut knob = Device::new("My Knob", AUTO_KNOB).unwrap();
+        assert_eq!(knob.decode(&[0, 0, 0, 1]), [press(key::ROTARY_POSITIVE), release(key::ROTARY_POSITIVE)]);
     }
 
     #[test]

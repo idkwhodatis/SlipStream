@@ -2,6 +2,7 @@ package io.github.cfraz89.slipstream
 
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -9,6 +10,10 @@ import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.LinkedBlockingDeque
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 internal data class VehicleTrack(
     val title: String = "",
@@ -19,9 +24,10 @@ internal data class VehicleTrack(
     val durationMs: Long = 0,
     val elapsedMs: Long = 0,
     val status: Int = 0,
+    val artwork: ByteArray? = null,
 ) {
     fun publish(handle: Long) {
-        Native.nowPlaying(handle, title, artist, album, app, packageName, durationMs, elapsedMs, status)
+        Native.nowPlaying(handle, title, artist, album, app, packageName, durationMs, elapsedMs, status, artwork ?: ByteArray(0))
     }
 }
 
@@ -61,6 +67,12 @@ internal class VehicleNowPlaying(
     private val listener = ComponentName(context, "io.github.cfraz89.slipstream.launcher.MediaListener")
     private var active = false
     private var last: VehicleTrack? = null
+    private val encoder = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+        LinkedBlockingDeque<Runnable>(1), ThreadPoolExecutor.DiscardOldestPolicy())
+    private var artworkKey: Pair<List<String>, Int>? = null
+    private var artIdentity: List<String>? = null
+    private var art: ByteArray? = null
+    private var artRevision = 0L
     private val watched = mutableMapOf<android.media.session.MediaSession.Token, MediaController>()
     private val changed = MediaSessionManager.OnActiveSessionsChangedListener { schedule() }
     private val callback = object : MediaController.Callback() {
@@ -93,6 +105,11 @@ internal class VehicleNowPlaying(
         for (player in watched.values) runCatching { player.unregisterCallback(callback) }
         watched.clear()
         last = null
+        artworkKey = null
+        artIdentity = null
+        art = null
+        artRevision++
+        encoder.shutdownNow()
     }
 
     private fun schedule() {
@@ -128,21 +145,72 @@ internal class VehicleNowPlaying(
         val players = sessions.getActiveSessions(listener)
         val tokens = players.map { it.sessionToken }.toSet()
         for (obsolete in watched.keys - tokens) watched.remove(obsolete)?.unregisterCallback(callback)
-        val tracks = players.mapNotNull { candidate ->
+        val samples = players.mapNotNull { candidate ->
             val player = watched.getOrPut(candidate.sessionToken) {
                 candidate.registerCallback(callback, handler)
                 candidate
             }
-            trackFor(player)
+            val metadata = player.metadata ?: return@mapNotNull null
+            trackFor(player, metadata)?.let { it to metadata }
         }
-        return selectVehicleTrack(tracks)
+        val selected = selectVehicleTrack(samples.map { it.first })
+        val own = samples.firstOrNull { it.first === selected }?.second
+        fun bitmap(metadata: MediaMetadata?): Bitmap? = listOf(
+            MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
+            MediaMetadata.METADATA_KEY_DISPLAY_ICON,
+        ).firstNotNullOfOrNull { key -> runCatching { metadata?.getBitmap(key)?.takeUnless { it.isRecycled } }.getOrNull() }
+        val image = bitmap(own) ?: if (selected.title.isNotBlank() && selected.artist.isNotBlank()) {
+            samples.firstNotNullOfOrNull { (track, metadata) ->
+                bitmap(metadata).takeIf { track.title == selected.title && track.artist == selected.artist &&
+                    track.album == selected.album && track.packageName == "com.gululu.aamediamate" }
+            }
+        } else null
+        val identity = listOf(selected.packageName, selected.title, selected.artist, selected.album)
+        val key = image?.let { identity to it.generationId }
+        if (identity != artIdentity || key != artworkKey) {
+            // Keep the current track's cover while its bitmap is re-encoded, but
+            // never show an earlier track's cover on a different track.
+            if (identity != artIdentity) art = null
+            artIdentity = identity
+            artworkKey = key
+            val revision = ++artRevision
+            if (image == null) Log.i("slipstream", "Now Playing has no embedded artwork")
+            if (image != null) encoder.execute {
+                val bytes = runCatching {
+                    val factor = minOf(1.0, 256.0 / maxOf(image.width, image.height))
+                    val resized = Bitmap.createScaledBitmap(image,
+                        (image.width * factor).toInt().coerceAtLeast(1),
+                        (image.height * factor).toInt().coerceAtLeast(1), true)
+                    ByteArrayOutputStream().use { out ->
+                        if (!resized.compress(Bitmap.CompressFormat.JPEG, 82, out)) null
+                        else out.toByteArray().takeIf { it.size in 1..128 * 1024 }
+                    }
+                }.getOrNull()
+                handler.post {
+                    if (active && revision == artRevision) {
+                        val previous = art
+                        if (bytes != null && (previous == null || !bytes.contentEquals(previous))) art = bytes
+                        Log.i("slipstream", "Now Playing artwork available=" + (bytes != null))
+                        // Publish new bytes for the already-selected track directly.
+                        // Re-reading Binder metadata here can create a fresh bitmap
+                        // generation and re-trigger compression indefinitely.
+                        val snapshot = last
+                        if (snapshot != null && snapshot.artwork !== art) {
+                            val updated = snapshot.copy(artwork = art)
+                            last = updated
+                            publish(updated)
+                        }
+                    }
+                }
+            }
+        }
+        return selected.copy(artwork = art)
     }
 
-    private fun trackFor(player: MediaController): VehicleTrack? {
+    private fun trackFor(player: MediaController, metadata: MediaMetadata): VehicleTrack? {
         val state = player.playbackState ?: return null
         val status = vehicleStatus(state.state)
         if (status == 0) return null
-        val metadata = player.metadata ?: return null
         fun value(key: String) = metadata.getText(key)?.toString()?.trim().orEmpty().take(256)
         val title = value(MediaMetadata.METADATA_KEY_TITLE).ifBlank { value(MediaMetadata.METADATA_KEY_DISPLAY_TITLE) }
         if (title.isBlank()) return null

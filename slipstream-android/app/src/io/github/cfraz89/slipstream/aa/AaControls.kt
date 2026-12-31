@@ -8,7 +8,7 @@ import io.github.cfraz89.slipstream.aa.proto.Input
 /** AAP negotiates input capabilities on connection. Android Auto chooses the actual taskbar. */
 enum class AaControls(val label: String, val detail: String, val rotary: Boolean, val touch: Boolean) {
     AUTO("Auto", "Use rotary and touch when a knob is detected, otherwise touch and arrows", false, true),
-    HYBRID("Rotary + touch", "Keep touch and use the dial for focus. Android Auto may move the taskbar to the bottom.", true, true),
+    HYBRID("Rotary + touch", "Keep touch and use the dial for focus. If focus stays inside a split-screen card, try Rotary only.", true, true),
     ROTARY("Rotary only", "Prefer the controller layout. Touchscreen and phone touch input are disabled.", true, false),
     TOUCH("Touch + arrows", "Use the original layout with arrow keys for dial steps. The taskbar may stay on the side.", false, true);
 

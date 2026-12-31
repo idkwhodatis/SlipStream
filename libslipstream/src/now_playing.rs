@@ -13,10 +13,11 @@ pub struct NowPlaying {
     pub duration_ms: u32,
     pub elapsed_ms: u32,
     pub status: u8,
+    pub artwork: Vec<u8>,
 }
 
 impl NowPlaying {
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         if self.title.is_empty() {
             return 0;
         }
@@ -36,6 +37,7 @@ fn text(value: &str) -> &str {
 pub(crate) struct Subscription {
     fields: Option<[u32; 2]>,
     last: Option<NowPlaying>,
+    last_artwork: Option<u8>,
     explicit_control: bool,
 }
 
@@ -52,7 +54,7 @@ impl Subscription {
             return false;
         }
         self.fields = Some([
-            1 | (1 << 1) | (1 << 4) | (1 << 6) | (1 << 12),
+            1 | (1 << 1) | (1 << 4) | (1 << 6) | (1 << 12) | (1 << 26),
             1 | (1 << 1) | (1 << 7) | (1 << 13) | (1 << 16),
         ]);
         true
@@ -63,6 +65,7 @@ impl Subscription {
             ControlMessageId::StartNowPlayingUpdates => {
                 self.explicit_control = true;
                 self.last = None;
+                self.last_artwork = None;
                 self.fields = Some([0, 1].map(|group| {
                     message.parameters.get_param::<Vec<Parameter>>(ParameterId(group))
                         .unwrap_or_default().iter().fold(0u32, |mask, p| {
@@ -79,12 +82,21 @@ impl Subscription {
         }
     }
 
+    pub(crate) fn wants_artwork(&self) -> bool {
+        self.fields.is_some_and(|fields| fields[0] & (1 << 26) != 0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn update(&self, item: &NowPlaying) -> Option<ControlMessage> {
+        self.update_with_artwork(item, None)
+    }
+
+    pub(crate) fn update_with_artwork(&self, item: &NowPlaying, artwork: Option<u8>) -> Option<ControlMessage> {
         let [media, playback] = self.fields?;
         let mut groups = Vec::new();
         let mut track = Vec::new();
         let mut state = Vec::new();
-        let progress_only = self.last.as_ref().is_some_and(|last| {
+        let progress_only = self.last_artwork == artwork && self.last.as_ref().is_some_and(|last| {
             last.title == item.title && last.artist == item.artist && last.album == item.album
                 && last.duration_ms == item.duration_ms && last.status == item.status
                 && last.package == item.package && last.app == item.app
@@ -99,6 +111,7 @@ impl Subscription {
             if media & (1 << 4) != 0 { track.push(Parameter::new(ParameterId(4), item.duration_ms)); }
             if media & (1 << 6) != 0 { track.push(Parameter::new(ParameterId(6), text(&item.album))); }
             if media & (1 << 12) != 0 { track.push(Parameter::new(ParameterId(12), text(&item.artist))); }
+            if self.wants_artwork() && let Some(id) = artwork { track.push(Parameter::new(ParameterId(26), id)); }
             if playback & 1 != 0 { state.push(Parameter::new(ParameterId(0), item.status)); }
         }
         if playback & (1 << 1) != 0 {
@@ -114,7 +127,13 @@ impl Subscription {
         (!groups.is_empty()).then(|| ControlMessage::new(ControlMessageId::NowPlayingUpdate, groups))
     }
 
+    #[cfg(test)]
     pub(crate) fn sent(&mut self, item: NowPlaying) {
+        self.sent_with_artwork(item, None);
+    }
+
+    pub(crate) fn sent_with_artwork(&mut self, item: NowPlaying, artwork: Option<u8>) {
+        self.last_artwork = artwork;
         self.last = Some(item);
     }
 }
@@ -140,7 +159,7 @@ mod tests {
     fn track() -> NowPlaying {
         NowPlaying {
             title: "示例🎵".into(), artist: "Artist".into(), album: "Album".into(), app: "Player".into(),
-            package: "example.test".into(), duration_ms: 210_000, elapsed_ms: 17_000, status: 1,
+            package: "example.test".into(), duration_ms: 210_000, elapsed_ms: 17_000, status: 1, artwork: vec![],
         }
     }
 
@@ -223,6 +242,25 @@ mod tests {
         assert!(!fresh.start_fallback());
         assert!(fresh.command(&start_title_only));
         assert!(fresh.update(&track()).is_some());
+    }
+
+    #[test]
+    fn artwork_reference_requires_the_requested_field_and_changes_with_cover() {
+        let mut sub = Subscription::default();
+        sub.command(&start());
+        assert!(sub.wants_artwork());
+        let item = track();
+        let update = sub.update_with_artwork(&item, Some(0x80)).unwrap();
+        assert_eq!(group(&update, 0).get_param::<u8>(ParameterId(26)), Some(0x80));
+        sub.sent_with_artwork(item.clone(), Some(0x80));
+        assert!(sub.update_with_artwork(&item, Some(0x80)).is_none());
+        let update = sub.update_with_artwork(&item, Some(0x81)).unwrap();
+        assert_eq!(group(&update, 0).get_param::<u8>(ParameterId(26)), Some(0x81));
+        sub.command(&ControlMessage::new(ControlMessageId::StartNowPlayingUpdates,
+            vec![Parameter::new(ParameterId(0), vec![Parameter::new(ParameterId(1), Vec::<u8>::new())])]));
+        assert!(!sub.wants_artwork());
+        let update = sub.update_with_artwork(&item, Some(0x81)).unwrap();
+        assert!(group(&update, 0).get_param::<u8>(ParameterId(26)).is_none());
     }
 
     #[test]

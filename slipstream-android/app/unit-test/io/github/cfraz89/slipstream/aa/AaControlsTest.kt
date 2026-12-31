@@ -81,6 +81,20 @@ class AaControlsTest {
     }
 
     @Test
+    fun consumerMediaKeysUseDiscreteEdgesInAllModes() {
+        for (code in listOf(85, 87, 88, 126, 127)) {
+            for (down in listOf(true, false)) {
+                val report = requireNotNull(AaInputs.button(code, down)).build()
+                assertFalse(report.hasRelativeEvent())
+                val key = report.keyEvent.keysList.single()
+                assertEquals(code, key.keycode)
+                assertEquals(down, key.down)
+            }
+            assertTrue(code in AaInputs.source(AaControls.ROTARY, geometry).keycodesSupportedList)
+        }
+    }
+
+    @Test
     fun backSelectAndNudgesStayIndependentOfScroll() {
         for (code in listOf(4, 19, 20, 21, 22, 23)) {
             for (down in listOf(true, false)) {

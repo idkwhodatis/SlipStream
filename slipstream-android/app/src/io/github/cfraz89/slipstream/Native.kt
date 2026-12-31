@@ -101,7 +101,7 @@ object Native {
     @JvmStatic
     external fun nowPlaying(
         handle: Long, title: String, artist: String, album: String, app: String,
-        packageName: String, durationMs: Long, elapsedMs: Long, status: Int,
+        packageName: String, durationMs: Long, elapsedMs: Long, status: Int, artwork: ByteArray,
     )
 
     /** Whether the phone is playing anything the device's speakers should carry. */
