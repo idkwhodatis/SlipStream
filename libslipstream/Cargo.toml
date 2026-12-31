@@ -11,10 +11,10 @@ path = "src/lib.rs"
 [dependencies]
 btuuid = "0.1.1"
 bytes = "1.12.1"
-catplay_carplay = { git = "https://github.com/cfraz89/catplay.git", branch = "master", default-features = false, features = ["tx"]}
-catplay_hap = { git = "https://github.com/cfraz89/catplay.git", branch = "master", default-features=false, features = ["std"] }
-catplay_plist = { git = "https://github.com/cfraz89/catplay.git", branch = "master" }
-catplay_util = { git = "https://github.com/cfraz89/catplay.git", branch = "master" }
+catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "74f962e77ae22d6af69607a2767db60572b52670", default-features = false, features = ["tx"]}
+catplay_hap = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "74f962e77ae22d6af69607a2767db60572b52670", default-features=false, features = ["std"] }
+catplay_plist = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "74f962e77ae22d6af69607a2767db60572b52670" }
+catplay_util = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "74f962e77ae22d6af69607a2767db60572b52670" }
 deku = "0.20.3"
 eyre = "0.6.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
