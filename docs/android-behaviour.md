@@ -14,6 +14,10 @@ a disposable Google APIs image and reinstall Slipstream.
 - [x] Slow AA version replies keep the socket open while the phone is locked. After 30
   seconds of unanswered requests with the phone awake and unlocked, retry the socket
   once. Keep waiting on the next connection until a reply or disconnect. [AaProjectionTest]
+- [ ] **Phone** In Android Auto mode, check that Slipstream does not launch the
+  remote over the phone's AA setup activity. An already open remote must switch
+  to its connected view. Otherwise tap the notification to bring it forward.
+  Standalone Slipstream mode should still open the remote automatically.
 - [ ] **Phone** With the head unit server running, connect while locked, then unlock
   and complete any AA prompt. Check that the server stays up, that an absent server
   is shown separately and that starting it resumes connection without toggling CarPlay.

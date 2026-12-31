@@ -41,7 +41,10 @@ object DeviceDisplay {
     fun open(context: Context, width: Int, height: Int, density: Int, target: Surface): Runnable? {
         if (!SlipstreamMode.isOn(context)) {
             val close = AndroidAuto.open(context, width, height, target) { w, h -> ScreenStream.current?.crop(w, h) }
-            showRemote(context)
+            // AA starts its own setup activity as soon as it accepts the socket.
+            // Keep an open remote live without bringing our task over that activity.
+            PhoneRemoteActivity.connected = true
+            Log.i(TAG, "AA: Phone remote available without taking foreground")
             return Runnable {
                 close.run()
                 hideRemote()
