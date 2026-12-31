@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.DevicePrefs
+import io.github.cfraz89.slipstream.DeviceIdentity
 import io.github.cfraz89.slipstream.VehicleMicMode
 import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.aa.proto.Media
@@ -306,6 +307,31 @@ class AaControlsTest {
         assertEquals(24, DevicePrefs.sensitivity(app, "aa:bb:cc:11:00:02").threshold)
         DevicePrefs.setSensitivity(app, address, PadSensitivity.LOW)
         assertEquals(40, DevicePrefs.sensitivity(app, address).threshold)
+    }
+
+    @Test
+    fun mercedesMappingIsOptInAndNegotiationFollowsMappingOnlyInAutoMode() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "aa:bb:cc:42:00:01"
+        Mappings.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
+        assertTrue(Mappings.forDevice(app, address).any { it.id == Mappings.mercedes.id })
+        assertEquals(Mappings.direct, Mappings.automatic(app, address))
+        assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
+        Mappings.choose(app, address, Mappings.mercedes.id)
+        assertEquals(AaControls.PAD, DevicePrefs.resolvedAaControls(app, address, true))
+        assertEquals(AaControls.TOUCH, DevicePrefs.resolvedAaControls(app, address, false))
+        assertEquals(Action.NEXT, Mappings.of(app, address).action(Input.SWIPE_DOWN))
+        assertEquals(Action.LEFT, Mappings.of(app, address).action(Input.LEFT))
+        DevicePrefs.setAaControls(app, address, AaControls.HYBRID)
+        assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
+        DevicePrefs.setAaControls(app, address, AaControls.AUTO)
+        val custom = Mappings.copyOf(Mappings.mercedes)
+        Mappings.save(app, custom)
+        assertEquals(AaControls.PAD, Mappings.custom(app).single { it.id == custom.id }.preferredAaControls)
+        Mappings.choose(app, address, custom.id)
+        assertEquals(AaControls.PAD, DevicePrefs.resolvedAaControls(app, address, true))
+        Mappings.delete(app, custom.id)
+        assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
     }
 
     @Test

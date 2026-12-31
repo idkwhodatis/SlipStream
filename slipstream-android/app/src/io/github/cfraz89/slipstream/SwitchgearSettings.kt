@@ -1,5 +1,6 @@
 package io.github.cfraz89.slipstream
 
+import io.github.cfraz89.slipstream.aa.AaControls
 import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
@@ -83,6 +84,7 @@ private fun SwitchgearScreen(context: Context, device: KnownDevice, onClose: () 
     val chosen = Mappings.chosen(context, address)
     fun choose(id: String?) {
         Mappings.choose(context, address, id)
+        Session.current?.aaSettingsChanged(address)
         revision++
     }
 
@@ -151,11 +153,13 @@ private fun SwitchgearScreen(context: Context, device: KnownDevice, onClose: () 
                 onSave = {
                     Mappings.save(context, it)
                     if (e.new) Mappings.choose(context, address, it.id)
+                    Session.current?.aaSettingsChanged(address)
                     editing = null
                     revision++
                 },
                 onDelete = {
                     Mappings.delete(context, e.mapping.id)
+                    Session.current?.aaSettingsChanged(address)
                     editing = null
                     revision++
                 },
@@ -298,6 +302,8 @@ private fun MappingEditor(editing: Editing, onSave: (Mapping) -> Unit, onDelete:
         mutableStateOf(mapOf(Press.SINGLE to Input.entries.associateWith(mapping::action), Press.DOUBLE to mapping.doublePress, Press.LONG to mapping.longPress))
     }
     var picking by remember { mutableStateOf<Pair<Press, Input>?>(null) }
+    var aaPreset by remember { mutableStateOf(mapping.preferredAaControls) }
+    var pickingPreset by remember { mutableStateOf(false) }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Page({ TopBar(if (editing.new) "New mapping" else "Edit mapping", onClose) }) {
             OutlinedTextField(
@@ -306,6 +312,17 @@ private fun MappingEditor(editing: Editing, onSave: (Mapping) -> Unit, onDelete:
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
             )
+            Heading("Android Auto input preset")
+            SegmentedList {
+                ListItem(
+                    onClick = { pickingPreset = true },
+                    leadingContent = { GlyphBadge(R.drawable.ic_sl_dial) },
+                    supportingContent = { Text(aaPreset?.label ?: "Automatic (device)") },
+                    trailingContent = { Chevron() },
+                    shapes = ListItemDefaults.segmentShapes(),
+                    colors = ListItemDefaults.segmentColors(),
+                ) { Text("Used when device controls are Auto") }
+            }
             for (press in Press.entries) {
                 Heading(press.title)
                 SegmentedList {
@@ -333,10 +350,19 @@ private fun MappingEditor(editing: Editing, onSave: (Mapping) -> Unit, onDelete:
                             actions = actions.getValue(Press.SINGLE),
                             doublePress = gestures(Press.DOUBLE),
                             longPress = gestures(Press.LONG),
+                            preferredAaControls = aaPreset,
                         ),
                     )
                 }
                 if (!editing.new) PlainButton("Delete", onDelete)
+            }
+        }
+        if (pickingPreset) {
+            val options = listOf<AaControls?>(null) + AaControls.entries.filter { it != AaControls.AUTO }
+            ChoiceDialog("Android Auto input preset", options.map { it?.label ?: "Automatic (device)" },
+                options.indexOf(aaPreset), { pickingPreset = false }) {
+                aaPreset = options[it]
+                pickingPreset = false
             }
         }
         picking?.let { (press, input) ->

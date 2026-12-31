@@ -54,6 +54,10 @@ a disposable Google APIs image and reinstall Slipstream.
   pad announcement, while preserving one wheel step per swipe. Confirm knob
   rotation can focus an entire Coolwalk card and selecting it maximizes that
   card; presence of a touchpad announcement alone does not pass this check.
+- [ ] **Vehicle** Select Mercedes COMAND (AutoKit) in the device's Switchgear
+  mapping with Android Auto controls set to Auto. Check it negotiates the same
+  navigation-pad profile; the generic dongle must not select a Mercedes
+  preset automatically, and an explicit device setting must override it.
 - [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
   buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
   Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.

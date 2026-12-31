@@ -2,6 +2,7 @@ package io.github.cfraz89.slipstream
 
 import android.content.Context
 import android.util.Log
+import io.github.cfraz89.slipstream.aa.AaControls
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -69,6 +70,8 @@ data class Mapping(
     val doublePress: Map<Input, Action> = emptyMap(),
     val longPress: Map<Input, Action> = emptyMap(),
     val pad: Pad = Pad.STANDARD,
+    /** Device's explicit AA controls setting wins; otherwise this profile's negotiated mode may apply. */
+    val preferredAaControls: AaControls? = null,
 ) {
     fun action(input: Input) = actions[input] ?: input.pulse ?: Action.NONE
 }
@@ -111,7 +114,25 @@ object Mappings {
         true, "Unmapped: each input as its nearest Android key",
     )
 
-    private class BuiltIn(val mapping: Mapping, val matches: (DeviceIdentity) -> Boolean)
+    /** The matched model may be a generic dongle, so some presets must be chosen explicitly. */
+    private class BuiltIn(val mapping: Mapping, val matches: (DeviceIdentity) -> Boolean, val automatic: Boolean = true)
+
+    val mercedes = Mapping(
+        id = "mercedes-comand-autokit",
+        name = "Mercedes COMAND (AutoKit)",
+        actions = direct.actions + mapOf(
+            Input.DIAL_LEFT to Action.PREVIOUS, Input.DIAL_RIGHT to Action.NEXT,
+            Input.SWIPE_UP to Action.PREVIOUS, Input.SWIPE_DOWN to Action.NEXT,
+            Input.SWIPE_LEFT to Action.PREVIOUS, Input.SWIPE_RIGHT to Action.NEXT,
+        ),
+        builtIn = true,
+        description = "Knob and pad step through focus; nudges switch areas; media keys stay separate. " +
+            "Auto AA controls negotiate the detected navigation pad (experimental).",
+        preferredAaControls = AaControls.PAD,
+    )
+
+    private fun autoKit(device: DeviceIdentity) =
+        listOfNotNull(device.bluetoothName, device.name, device.model).any { it.startsWith("AutoKit", ignoreCase = true) }
 
     /** The 1000MT-X dash. */
     private fun cfmoto(device: DeviceIdentity) = device.model.equals("FA85", ignoreCase = true)
@@ -121,6 +142,7 @@ object Mappings {
 
     /** A device's first match is its default. */
     private val builtIns = listOf(
+        BuiltIn(mercedes, ::autoKit, automatic = false),
         BuiltIn(
             Mapping(
                 "cfmoto-1000mtx-dpad", "CFMoto 1000MT-X d-pad",
@@ -197,7 +219,10 @@ object Mappings {
         return builtIns.filter { it.matches(device) }.map { it.mapping }
     }
 
-    fun automatic(context: Context, address: String): Mapping = forDevice(context, address).firstOrNull() ?: direct
+    fun automatic(context: Context, address: String): Mapping {
+        val device = identity(context, address) ?: return direct
+        return builtIns.firstOrNull { it.automatic && it.matches(device) }?.mapping ?: direct
+    }
 
     fun of(context: Context, address: String): Mapping {
         val id = chosen(context, address) ?: return automatic(context, address)
@@ -259,6 +284,9 @@ object Mappings {
                     doublePress = o.optJSONObject("double")?.let(::readActions).orEmpty(),
                     longPress = o.optJSONObject("long")?.let(::readActions).orEmpty(),
                     pad = o.optJSONArray("pad")?.let { runCatching { readPad(it) }.getOrNull() } ?: Pad.STANDARD,
+                    preferredAaControls = o.optStringOrNull("aa_controls")?.let { name ->
+                        AaControls.entries.firstOrNull { it.name == name && it != AaControls.AUTO }
+                    },
                 )
             }
         } catch (e: Exception) {
@@ -293,6 +321,7 @@ object Mappings {
                     put("double", writeActions(m.doublePress))
                     put("long", writeActions(m.longPress))
                     put("pad", writePad(m.pad))
+                    m.preferredAaControls?.let { put("aa_controls", it.name) }
                 },
             )
         }

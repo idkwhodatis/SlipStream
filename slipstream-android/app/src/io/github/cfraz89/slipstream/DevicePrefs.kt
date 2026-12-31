@@ -62,6 +62,14 @@ object DevicePrefs {
     fun aaControls(context: Context, address: String? = current(context)): AaControls =
         AaControls.fromPreference(get(context, address, AA_CONTROLS, ""))
 
+    fun resolvedAaControls(context: Context, address: String?, detectedRotary: Boolean): AaControls {
+        val chosen = aaControls(context, address)
+        if (chosen != AaControls.AUTO) return chosen.resolve(detectedRotary)
+        val preferred = address?.let { Mappings.of(context, it).preferredAaControls }
+        if (preferred != null && (!preferred.rotary || detectedRotary)) return preferred.resolve(detectedRotary)
+        return AaControls.AUTO.resolve(detectedRotary)
+    }
+
     fun setAaControls(context: Context, address: String, controls: AaControls) =
         put(context, address, AA_CONTROLS, controls.name)
 
