@@ -113,6 +113,10 @@ internal class VehicleNowPlaying(
             VehicleTrack()
         }
         if (track != last) {
+            if (last == null || last?.status != track.status || last?.title != track.title ||
+                last?.packageName != track.packageName) {
+                Log.i("slipstream", "Now Playing snapshot status=${track.status} hasTitle=${track.title.isNotBlank()}")
+            }
             last = track
             publish(track)
         }

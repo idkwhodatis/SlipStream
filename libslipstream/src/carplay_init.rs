@@ -92,6 +92,8 @@ pub struct Accessory {
     pub vehicle: Option<String>,
     pub firmware: Option<String>,
     pub hardware: Option<String>,
+    /// The accessory explicitly advertised reception of NowPlayingUpdate (0x5001).
+    pub now_playing_supported: bool,
 }
 
 fn group_string(data: &[u8], id: ParameterId) -> Option<String> {
@@ -359,6 +361,10 @@ impl<S: Stream> CarplayInit<S> {
                     "Accessory identified: {}",
                     name
                 );
+                self.accepted_messages = msg
+                    .parameters
+                    .get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE)
+                    .unwrap_or_default();
                 let _ = self.accessory_tx.try_send(Accessory {
                     name,
                     model,
@@ -366,11 +372,8 @@ impl<S: Stream> CarplayInit<S> {
                     vehicle,
                     firmware,
                     hardware,
+                    now_playing_supported: self.accepts(0x5001),
                 });
-                self.accepted_messages = msg
-                    .parameters
-                    .get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE)
-                    .unwrap_or_default();
                 tracing::debug!(
                     "Accessory accepts message ids: {:04x?}",
                     self.accepted_messages
@@ -746,7 +749,11 @@ mod tests {
                             Parameter::new(ParameterId::FIRMWARE_VERSION, &b"02.00.00\0"[..]),
                             Parameter::new(
                                 ParameterId::MESSAGES_RECEIVED_FROM_DEVICE,
-                                &[0x4e, 0x09, 0x43, 0x00][..],
+                                if then == Unsigned::SendsWifi {
+                                    &[0x4e, 0x09, 0x43, 0x00, 0x50, 0x01][..]
+                                } else {
+                                    &[0x4e, 0x09, 0x43, 0x00][..]
+                                },
                             ),
                         ],
                     )),
@@ -850,6 +857,7 @@ mod tests {
         assert_eq!(run.accessory.name, "Bike");
         assert_eq!(run.accessory.firmware.as_deref(), Some("02.00.00"));
         assert_eq!(run.accessory.hardware, None);
+        assert!(!run.accessory.now_playing_supported);
         assert_eq!(run.challenges, [SHA256_CHALLENGE_LEN, SHA1_CHALLENGE_LEN]);
         assert!(run.wifi.is_none());
         assert!(
@@ -872,6 +880,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unsigned_accessory_that_sends_its_wifi_carries_on() {
         let run = run_unsigned(Unsigned::SendsWifi).await;
+        assert!(run.accessory.now_playing_supported);
         assert_eq!(run.wifi.expect("credentials").ssid, "Bike");
         assert!(run.result.is_none(), "{:?}", run.result);
     }

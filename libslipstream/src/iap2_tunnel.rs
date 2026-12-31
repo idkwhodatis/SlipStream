@@ -113,21 +113,27 @@ pub async fn run<S>(iap2: Iap2<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
-    run_with_metadata(iap2, watch::channel(None).1).await;
+    run_with_metadata(iap2, watch::channel(None).1, false).await;
 }
 
 pub(crate) async fn run_with_metadata<S>(
     iap2: Iap2<S>,
     mut playing: watch::Receiver<Option<NowPlaying>>,
+    allow_fallback: bool,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let control = iap2.control_session_id().await.ok();
     let mut subscription = Subscription::default();
     let mut connected = true;
+    let mut fallback_pending = allow_fallback;
+    // Let an ordinary subscription arrive first; the captured AutoKit request was ~1s after SYN.
+    let fallback_at = tokio::time::Instant::now() + Duration::from_secs(3);
+    tracing::info!(allow_fallback, ?control, "iAP2 Now Playing route ready");
     loop {
         let mut publish = false;
         tokio::select! {
+            biased;
             received = iap2.receive_packet() => match received {
                 Ok(packet) => {
                     if packet.header.control.syn {
@@ -151,6 +157,13 @@ pub(crate) async fn run_with_metadata<S>(
                     return;
                 }
             },
+            () = tokio::time::sleep_until(fallback_at), if fallback_pending => {
+                fallback_pending = false;
+                if subscription.start_fallback() {
+                    tracing::info!("AutoKit declared Now Playing support but did not renew its subscription; sending compatibility updates");
+                    publish = true;
+                }
+            }
             changed = playing.changed(), if connected && subscription.active() => {
                 connected = changed.is_ok();
                 publish = connected;
@@ -167,7 +180,7 @@ pub(crate) async fn run_with_metadata<S>(
                         let groups = update.parameters.len();
                         match iap2.send_packet(ControlByte::with_ack(), sid, bytes).await {
                             Ok(()) => {
-                                tracing::info!(status, groups, "iAP2 NowPlayingUpdate queued");
+                                tracing::info!(status, groups, has_title = !item.title.is_empty(), "iAP2 NowPlayingUpdate queued");
                                 subscription.sent(item);
                             }
                             Err(e) => tracing::warn!(?e, "iAP2 NowPlayingUpdate failed"),
@@ -181,5 +194,82 @@ pub(crate) async fn run_with_metadata<S>(
             tracing::warn!(?e, "iAP2 tunnel maintenance failed");
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iap2_proto::ops::control::{ControlMessage, ControlMessageId, GetParam, Parameter, ParameterId};
+    use iap2_proto::packet::{Frame, Packet};
+
+    // A real negotiated iAP2 control link, rather than a direct call to the metadata encoder.
+    async fn next_packet(peer: &mut DuplexStream, buffered: &mut Vec<u8>) -> Packet {
+        loop {
+            if let Ok((frame, consumed)) = Frame::read(buffered) {
+                buffered.drain(..consumed);
+                if let Frame::Iap2(packet) = frame {
+                    return packet;
+                }
+            } else {
+                let mut chunk = [0u8; 512];
+                let n = peer.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "the link closed before the packet");
+                buffered.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+
+    async fn test_silent_subscription(allow_fallback: bool) {
+        let (ours, mut peer) = tokio::io::duplex(4096);
+        let (_sender, playing) = watch::channel(Some(NowPlaying {
+            title: "Test track".into(),
+            artist: "Test artist".into(),
+            status: 1,
+            ..NowPlaying::default()
+        }));
+        let worker = tokio::spawn(async move {
+            let link = Iap2::start(ours).await.unwrap();
+            run_with_metadata(link, playing, allow_fallback).await;
+        });
+        // Known accessory SYN: the negotiated control session ID is 1.
+        let syn = "ff5a001780a8000068017fffff07d003e81e0601000299";
+        let bytes: Vec<_> = (0..syn.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&syn[i..i + 2], 16).unwrap())
+            .collect();
+        peer.write_all(&bytes).await.unwrap();
+        let mut buffered = Vec::new();
+        let reply = tokio::time::timeout(Duration::from_secs(2), next_packet(&mut peer, &mut buffered)).await.unwrap();
+        assert!(reply.header.control.syn && reply.header.control.ack);
+        let ack = Packet::new(ControlByte::with_ack(), 0xa8, reply.header.seq, 0, vec![]);
+        peer.write_all(&Frame::Iap2(ack).to_bytes().unwrap()).await.unwrap();
+
+        // The receiver deliberately sends no StartNowPlayingUpdates.
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let packet = next_packet(&mut peer, &mut buffered).await;
+                if !packet.payload.is_empty() {
+                    return packet;
+                }
+            }
+        }).await;
+        worker.abort();
+
+        if allow_fallback {
+            let packet = result.expect("advertised AutoKit must send a snapshot");
+            assert_eq!(packet.header.session_id, 1);
+            let (_, message) = ControlMessage::from_bytes((&packet.payload, 0)).unwrap();
+            assert_eq!(message.message_id, ControlMessageId::NowPlayingUpdate);
+            let media = message.parameters.get_param::<Vec<Parameter>>(ParameterId(0)).unwrap();
+            assert_eq!(media.get_param::<String>(ParameterId(1)).as_deref(), Some("Test track"));
+        } else {
+            assert!(result.is_err(), "unknown accessory must not receive unsolicited metadata");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_autokit_receives_a_real_control_packet_only_when_supported() {
+        test_silent_subscription(true).await;
+        test_silent_subscription(false).await;
     }
 }

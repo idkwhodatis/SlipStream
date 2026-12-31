@@ -36,6 +36,7 @@ fn text(value: &str) -> &str {
 pub(crate) struct Subscription {
     fields: Option<[u32; 2]>,
     last: Option<NowPlaying>,
+    explicit_control: bool,
 }
 
 impl Subscription {
@@ -43,9 +44,24 @@ impl Subscription {
         self.fields.is_some()
     }
 
+    /// Compatibility for a known AutoKit accessory which declares 0x5001 but does
+    /// not renew its subscription when the tunnel is established. Never overrides
+    /// a real Start or Stop received on this link.
+    pub(crate) fn start_fallback(&mut self) -> bool {
+        if self.explicit_control || self.active() {
+            return false;
+        }
+        self.fields = Some([
+            1 | (1 << 1) | (1 << 4) | (1 << 6) | (1 << 12),
+            1 | (1 << 1) | (1 << 7) | (1 << 13) | (1 << 16),
+        ]);
+        true
+    }
+
     pub(crate) fn command(&mut self, message: &ControlMessage) -> bool {
         match message.message_id {
             ControlMessageId::StartNowPlayingUpdates => {
+                self.explicit_control = true;
                 self.last = None;
                 self.fields = Some([0, 1].map(|group| {
                     message.parameters.get_param::<Vec<Parameter>>(ParameterId(group))
@@ -56,7 +72,7 @@ impl Subscription {
                 true
             }
             ControlMessageId::StopNowPlayingUpdates => {
-                *self = Self::default();
+                *self = Self { explicit_control: true, ..Self::default() };
                 false
             }
             _ => false,
@@ -176,6 +192,37 @@ mod tests {
         sub.command(&ControlMessage::new(ControlMessageId::StopNowPlayingUpdates, vec![]));
         assert!(!sub.active());
         assert!(sub.update(&next).is_none());
+    }
+
+    #[test]
+    fn fallback_is_replaced_by_explicit_subscription_and_never_overrides_stop() {
+        let mut sub = Subscription::default();
+        assert!(sub.start_fallback());
+        assert!(!sub.start_fallback());
+        let implicit = sub.update(&track()).unwrap();
+        let media = group(&implicit, 0);
+        let state = group(&implicit, 1);
+        assert_eq!(media.get_param::<String>(ParameterId(1)).unwrap(), track().title);
+        assert_eq!(state.get_param::<u8>(ParameterId(0)), Some(1));
+
+        let start_title_only = ControlMessage::new(ControlMessageId::StartNowPlayingUpdates,
+            vec![Parameter::new(ParameterId(0), vec![Parameter::new(ParameterId(1), Vec::<u8>::new())])]);
+        assert!(sub.command(&start_title_only));
+        assert!(!sub.start_fallback());
+        let explicit = sub.update(&track()).unwrap();
+        assert_eq!(explicit.parameters.len(), 1);
+        assert_eq!(group(&explicit, 0).len(), 1);
+
+        let stop = ControlMessage::new(ControlMessageId::StopNowPlayingUpdates, vec![]);
+        sub.command(&stop);
+        assert!(!sub.start_fallback());
+        assert!(sub.update(&track()).is_none());
+        // Stop before the timeout must also suppress an implicit update.
+        let mut fresh = Subscription::default();
+        fresh.command(&stop);
+        assert!(!fresh.start_fallback());
+        assert!(fresh.command(&start_title_only));
+        assert!(fresh.update(&track()).is_some());
     }
 
     #[test]

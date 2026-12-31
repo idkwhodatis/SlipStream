@@ -429,11 +429,15 @@ pub async fn run(
         }
     };
     let mut ready_rx = Some(ready_rx);
+    let mut now_playing_supported = false;
     loop {
         tokio::select! {
             biased;
             // Ahead of the end, whose report carries it.
-            Some(accessory) = accessory_rx.recv() => platform.identified(&accessory),
+            Some(accessory) = accessory_rx.recv() => {
+                now_playing_supported = accessory.now_playing_supported;
+                platform.identified(&accessory);
+            },
             result = &mut carplay => return Err(carplay_ended(result)),
             Some(creds) = creds_rx.recv() => offer(creds, &mut join),
             _ = async { ready_rx.as_mut()?.await.ok() } => {
@@ -476,6 +480,7 @@ pub async fn run(
     conn.resync = ctl.resync.clone();
     if ctl.settings.borrow().auto_kit {
         conn.now_playing = ctl.now_playing.subscribe();
+        conn.now_playing_fallback = now_playing_supported;
     }
     conn.microphone = ctl.microphone.clone();
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
