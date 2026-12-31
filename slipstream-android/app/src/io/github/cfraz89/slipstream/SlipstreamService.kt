@@ -32,6 +32,7 @@ class SlipstreamService : Service() {
         const val ACTION_STOP = "io.github.cfraz89.slipstream.STOP"
         const val ACTION_RETRY = "io.github.cfraz89.slipstream.RETRY"
         private const val ACTION_REFRESH = "io.github.cfraz89.slipstream.REFRESH_AV"
+        private const val ACTION_RECONNECT = "io.github.cfraz89.slipstream.RECONNECT"
         /** Ends the session and holds its device off; see [Disconnected]. */
         const val ACTION_DISCONNECT = "io.github.cfraz89.slipstream.DISCONNECT"
         /** Enables [EXTRA_ADDRESS] and connects to it. */
@@ -137,6 +138,7 @@ class SlipstreamService : Service() {
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
     private lateinit var refreshAction: Notification.Action
+    private lateinit var reconnectAction: Notification.Action
     private lateinit var disconnectAction: Notification.Action
     private lateinit var useSlipstreamAction: Notification.Action
     /** The session's device. */
@@ -196,6 +198,7 @@ class SlipstreamService : Service() {
         stopAction = action("Disable", ACTION_STOP, 0)
         retryAction = action("Retry", ACTION_RETRY, 1)
         refreshAction = action("Refresh A/V", ACTION_REFRESH, 5)
+        reconnectAction = action("Reconnect", ACTION_RECONNECT, 6)
         disconnectAction = action("Disconnect", ACTION_DISCONNECT, 2)
         useSlipstreamAction = action(HomeAction.USE_SLIPSTREAM.label, ACTION_USE_SLIPSTREAM, 4)
         notification = Notification.Builder(this, CHANNEL)
@@ -325,6 +328,10 @@ class SlipstreamService : Service() {
         offered.remove(address.uppercase())
         getSystemService(NotificationManager::class.java).cancel(address.uppercase(), OFFER_ID)
         NearbyDevices.remove(address, NearbyDevice.State.DISABLED)
+        if (holdsOff(device) && session == null) {
+            resumeDevice(device)
+            return
+        }
         if (holdsOff(device)) disconnected(null)
         if (session != null) return
         gaveUpOn = null
@@ -397,6 +404,7 @@ class SlipstreamService : Service() {
                 *notice.actions.map {
                     when (it) {
                         NoticeAction.REFRESH_AV -> refreshAction
+                        NoticeAction.RECONNECT -> reconnectAction
                         NoticeAction.DISCONNECT -> disconnectAction
                         NoticeAction.USE_SLIPSTREAM -> useSlipstreamAction
                         NoticeAction.RETRY -> retryAction
@@ -507,12 +515,33 @@ class SlipstreamService : Service() {
         }.also { handler.postDelayed(it, delay) }
     }
 
-    private fun retry() {
+    private fun reconnect() {
+        session?.let {
+            if (it.requestReconnect()) status("Reconnecting")
+            return
+        }
+        val held = NearbyDevices.disconnected(NearbyDevices.all) ?: return
+        if (disconnected?.holdsOff(held.address) != true || !Profiles.accepts(this, held.address) ||
+            Bluetooth.turn.paused != null
+        ) return
+        val adapter = getSystemService(android.bluetooth.BluetoothManager::class.java).adapter
+        resumeDevice(adapter.getRemoteDevice(held.address))
+    }
+
+    private fun resumeDevice(device: BluetoothDevice) {
+        val autoKit = name(device).startsWith("AutoKit", ignoreCase = true)
+        if (autoKit) noEarlyWifi.add(device.address)
+        retryDevice(device)
+        if (autoKit) retryScreen(device)
+    }
+
+    private fun retry() = retryDevice(gaveUpOn ?: bluetooth.candidate())
+
+    private fun retryDevice(device: BluetoothDevice?) {
         cancelScreenRetry()
         heldUntil = 0
         handler.removeCallbacks(endHold)
         cyclesLeft = MAX_CYCLES
-        val device = gaveUpOn ?: bluetooth.candidate()
         gaveUpOn = null
         if (device != null && holdsOff(device)) disconnected(null)
         if (session != null || device == null) {
@@ -707,7 +736,7 @@ class SlipstreamService : Service() {
             session = null
             sessionDevice = null
             wifi.leaveUnclaimed()
-            val recover = Reconnects.recoverScreen(name(device), ended.streamed, ended.error)
+            val recover = Reconnects.recoverScreen(name(device), ended.streamed, ended.error, ended.reconnectRequested)
             // An early WiFi join can strand the adapter without an iAP invitation.
             if (ended.streamed && !recover) noEarlyWifi.remove(device.address) else noEarlyWifi.add(device.address)
             Profiles.disconnected(this)
@@ -795,6 +824,7 @@ class SlipstreamService : Service() {
             }
             ACTION_RETRY -> handler.post(::retry)
             ACTION_REFRESH -> handler.post { session?.refreshProjection() }
+            ACTION_RECONNECT -> handler.post(::reconnect)
             ACTION_DISCONNECT -> {
                 PhoneRemoteActivity.home()
                 handler.post(::disconnect)

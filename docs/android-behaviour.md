@@ -457,10 +457,14 @@ The process restart check does not exercise a phone reboot.
   granted, a return or a changed night reading requests a configured keyframe.
   Compare receiver feedback, AA NIGHT write result and visible changes separately.
 - [ ] Expand the connected AutoKit notification and tap Refresh A/V. Repeat the current
-  NIGHT value, refresh AA video focus when idle and request a configured keyframe.
+  NIGHT value, refresh AA video focus when idle and reclaim the screen with a configured keyframe.
   Only reopen playing media if still
   routed to the device and granted. Expect a brief gap. Confirm that a second tap within
   five seconds leaves the streams alone and that calls, speech and paused music stay put.
+- [ ] If Refresh A/V cannot restore the displayed picture, use Reconnect in the
+  notification. It closes the current session before reopening iAP and joins WiFi only
+  when requested. After a manual Disconnect, Reconnect lifts that device's hold; do not
+  automatically undo a user's intentional disconnect.
 
 - [ ] Keep the native picture and run a static map, then navigation. A burst of refresh
   requests shares a 500 ms minimum interval with recovery after dropped frames. After a

@@ -71,7 +71,17 @@ class Session(
     }
 
     private var lastRefreshMs: Long? = null
-    val canRefresh get() = streamed && isAutoKit
+    var reconnectRequested = false
+        private set
+    val canRefresh get() = streamed && isAutoKit && !reconnectRequested
+
+    fun requestReconnect(): Boolean {
+        if (!canRefresh || current !== this || handle == 0L) return false
+        reconnectRequested = true
+        Log.i(TAG, "Reopening AutoKit projection")
+        stop()
+        return true
+    }
     private val isAutoKit get() = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
 
     fun refreshProjection() {

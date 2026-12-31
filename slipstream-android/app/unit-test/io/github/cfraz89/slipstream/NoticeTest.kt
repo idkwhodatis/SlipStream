@@ -22,7 +22,7 @@ class NoticeTest {
     fun onlyAnActiveProjectionOffersRefresh() {
         val status = Status("Connected")
         val active = Notice.of(true, app, status, canRefresh = true) { error("home") }
-        assertEquals(listOf(NoticeAction.REFRESH_AV, NoticeAction.DISCONNECT), active.actions)
+        assertEquals(listOf(NoticeAction.REFRESH_AV, NoticeAction.RECONNECT, NoticeAction.DISCONNECT), active.actions)
         val idle = Notice.of(false, app, status, canRefresh = true) {
             HomeState(HomeMode.WAITING, "Ready", null)
         }
@@ -52,6 +52,12 @@ class NoticeTest {
     fun aDeviceLeftToAndroidAutoOffersSlipstreamAndStop() {
         val home = HomeState(HomeMode.PAUSED, "Leaving Dash to Android Auto", null, HomeAction.USE_SLIPSTREAM)
         assertEquals(listOf(NoticeAction.USE_SLIPSTREAM, NoticeAction.STOP), notice(home).actions)
+    }
+
+    @Test
+    fun manuallyDisconnectedDeviceOffersReconnect() {
+        val home = HomeState(HomeMode.WAITING, "Ready", "Disconnected from Dash", HomeAction.RECONNECT)
+        assertEquals(listOf(NoticeAction.RECONNECT, NoticeAction.STOP), notice(home).actions)
     }
 
     @Test

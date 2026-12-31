@@ -14,6 +14,9 @@ class ReconnectsTest {
         assertFalse(Reconnects.recoverScreen("AutoKit", false, closed))
         assertFalse(Reconnects.recoverScreen("Other", true, closed))
         assertFalse(Reconnects.recoverScreen("AutoKit", true, "Stopped"))
+        assertTrue(Reconnects.recoverScreen("AutoKit", true, "Stopped", requested = true))
+        assertFalse(Reconnects.recoverScreen("AutoKit", false, "Stopped", requested = true))
+        assertFalse(Reconnects.recoverScreen("Other", true, "Stopped", requested = true))
         assertFalse(Reconnects.recoverScreen("AutoKit", true, null))
         assertTrue((0..3).map(Reconnects::screenDelay) == listOf(5000L, 12000L, 24000L, null))
     }

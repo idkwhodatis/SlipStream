@@ -781,13 +781,16 @@ fn can_listen(modes: &ResourceController, settings: BridgeSettings) -> bool {
         && modes.main_audio.state() != catplay_carplay::modes::ResourceState::AccessoryBorrowed
 }
 
-fn recovery_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
+fn manual_refresh_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
     settings.auto_kit && settings.phone_idle
-        && modes.screen.entity() == EntityEnum::Controller
         && modes.phone_call == EntityEnum::None
         && modes.speech.entity == EntityEnum::None
         && modes.turn_by_turn != EntityEnum::Accessory
         && modes.main_audio.state() != catplay_carplay::modes::ResourceState::AccessoryBorrowed
+}
+
+fn recovery_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
+    manual_refresh_allowed(modes, settings) && modes.screen.entity() == EntityEnum::Controller
 }
 
 /// Whether we have main audio after it.
@@ -977,14 +980,19 @@ async fn handle_accessory_commands(
             },
             () = resync.notified() => {
                 let current = *settings.borrow();
-                if !current.auto_kit || modes.screen.entity() != EntityEnum::Controller
+                if !manual_refresh_allowed(&modes, current)
                     || last_resync.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
                 {
-                    tracing::info!("Manual refresh skipped (screen or cooldown)");
+                    tracing::info!("Manual refresh skipped (interruption or cooldown)");
                     continue;
                 }
                 last_resync = Some(std::time::Instant::now());
-                let _ = refresh_tx.try_send(());
+                // Explicit Refresh A/V can reclaim the UI just as RequestUI does.
+                if !assert_requested_screen(&tx, &mut modes).await {
+                    tracing::warn!("Manual refresh could not reclaim the screen");
+                    continue;
+                }
+                refresh_projection(&refresh_tx, &modes, current, "manual refresh");
                 let audio = recovery_allowed(&modes, current)
                     && modes.main_audio.entity() == EntityEnum::Controller;
                 tracing::info!(audio, "Manual projection refresh");
@@ -1309,6 +1317,22 @@ mod tests {
         modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
         refresh_projection(&tx, &modes, active, "day/night");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn manual_refresh_can_request_a_lost_screen_but_not_interrupt_calls() {
+        let mut modes = ResourceController::default();
+        let active = BridgeSettings { auto_kit: true, phone_idle: true, ..Default::default() };
+        modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        assert!(manual_refresh_allowed(&modes, active));
+        assert!(!recovery_allowed(&modes, active));
+        assert!(!manual_refresh_allowed(&modes, BridgeSettings { phone_idle: false, ..active }));
+        assert!(!manual_refresh_allowed(&modes, BridgeSettings { auto_kit: false, ..active }));
+        modes.phone_call = EntityEnum::Controller;
+        assert!(!manual_refresh_allowed(&modes, active));
+        modes.phone_call = EntityEnum::None;
+        modes.speech.entity = EntityEnum::Accessory;
+        assert!(!manual_refresh_allowed(&modes, active));
     }
 
     #[test]

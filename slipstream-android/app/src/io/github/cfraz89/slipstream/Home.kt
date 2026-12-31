@@ -8,12 +8,13 @@ enum class HomeMode { OFF, LOADING, PAUSED, WAITING, CONNECTING, FAILED }
 enum class HomeAction(val label: String, val icon: Int?) {
     USE_SLIPSTREAM("Use Slipstream", R.drawable.ic_sl_play),
     RETRY("Retry", null),
+    RECONNECT("Reconnect", null),
 }
 
 /** The phone remote's home outside a session; the service notification mirrors it. [action] is what it offers. */
 data class HomeState(val mode: HomeMode, val headline: String, val hint: String?, val action: HomeAction? = null)
 
-enum class NoticeAction { REFRESH_AV, DISCONNECT, USE_SLIPSTREAM, RETRY, STOP }
+enum class NoticeAction { REFRESH_AV, RECONNECT, DISCONNECT, USE_SLIPSTREAM, RETRY, STOP }
 
 /** The service notification's content. */
 data class Notice(val title: CharSequence, val text: String?, val actions: List<NoticeAction>) {
@@ -23,7 +24,10 @@ data class Notice(val title: CharSequence, val text: String?, val actions: List<
             session: Boolean, app: CharSequence, status: Status, canRefresh: Boolean = false, home: () -> HomeState,
         ): Notice {
             if (session) return Notice(app, status.text, buildList {
-                if (canRefresh) add(NoticeAction.REFRESH_AV)
+                if (canRefresh) {
+                    add(NoticeAction.REFRESH_AV)
+                    add(NoticeAction.RECONNECT)
+                }
                 add(NoticeAction.DISCONNECT)
             })
             val state = home()
@@ -34,6 +38,7 @@ data class Notice(val title: CharSequence, val text: String?, val actions: List<
             val actions = when (state.action) {
                 HomeAction.USE_SLIPSTREAM -> listOf(NoticeAction.USE_SLIPSTREAM, NoticeAction.STOP)
                 HomeAction.RETRY -> listOf(NoticeAction.RETRY, NoticeAction.STOP)
+                HomeAction.RECONNECT -> listOf(NoticeAction.RECONNECT, NoticeAction.STOP)
                 null -> listOf(NoticeAction.STOP)
             }
             return Notice(state.headline, state.hint, actions)
@@ -74,7 +79,8 @@ object Home {
         pairing != null -> HomeState(HomeMode.CONNECTING, "Pairing with $pairing", null)
         !setup.getOrNull().isNullOrEmpty() -> HomeState(HomeMode.WAITING, "Setup needed", setup.getOrNull().orEmpty().joinToString("\n"))
         listening is Loadable.Loading -> HomeState(HomeMode.LOADING, SlipstreamService.STARTING, null)
-        else -> HomeState(HomeMode.WAITING, status, disconnected?.let { "Disconnected from $it" } ?: waiting(devices))
+        disconnected != null -> HomeState(HomeMode.WAITING, status, "Disconnected from $disconnected", HomeAction.RECONNECT)
+        else -> HomeState(HomeMode.WAITING, status, waiting(devices))
     }
 
     private fun failure(error: Throwable) = when (error) {

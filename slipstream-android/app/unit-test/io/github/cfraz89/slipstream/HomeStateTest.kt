@@ -47,7 +47,7 @@ class HomeStateTest {
     fun aDeviceDisconnectedByHandIsntWaitedFor() {
         assertEquals("Waiting for Dash", state().hint)
         assertEquals(
-            HomeState(HomeMode.WAITING, SlipstreamService.WAITING, "Disconnected from Dash"),
+            HomeState(HomeMode.WAITING, SlipstreamService.WAITING, "Disconnected from Dash", HomeAction.RECONNECT),
             state(disconnected = "Dash"),
         )
     }
