@@ -67,7 +67,7 @@ jobs:
           mkdir -p ~/.gradle ~/.cargo out
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/src" -w /src/slipstream-android -e GITHUB_SHA \
-            -e SLIPSTREAM_VERSION=autokit-recovery-20261231 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
+            -e SLIPSTREAM_VERSION=autokit-vehicle-mic-20261231 -e SLIPSTREAM_BUILD="$GITHUB_RUN_NUMBER" \
             -v ~/.gradle:/gradle -e GRADLE_USER_HOME=/gradle -e ANDROID_USER_HOME=/gradle/android \
             -v ~/.cargo:/cargo -e CARGO_HOME=/cargo \
             slipstream-android-build bash -ec '
@@ -75,7 +75,7 @@ jobs:
               apk=/src/target/gradle/slipstream/outputs/apk/debug/slipstream-debug.apk
               "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
               "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" > /src/target/autokit-badging.txt
-              cp "$apk" /src/out/Slipstream-AutoKit-recovery-arm64.apk
+              cp "$apk" /src/out/Slipstream-AutoKit-vehicle-mic-arm64.apk
             '
           grep -F "package: name='io.github.cfraz89.slipstream.autokit.p1'" target/autokit-badging.txt
           git diff --exit-code -- Cargo.lock
@@ -90,18 +90,21 @@ jobs:
           cd out
           python3 - <<'PY'
           from zipfile import ZipFile
-          with ZipFile("Slipstream-AutoKit-recovery-arm64.apk") as apk:
+          with ZipFile("Slipstream-AutoKit-vehicle-mic-arm64.apk") as apk:
               manifest = apk.read("AndroidManifest.xml")
               app_id = "io.github.cfraz89.slipstream.autokit.p1"
               for marker in (app_id + ".logs", app_id + ".server", app_id + ".shizuku", "Slipstream AutoKit"):
                   assert marker.encode("utf-16-le") in manifest or marker.encode() in manifest, marker
-              native = [n for n in apk.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
-              assert any(b"SETUP_RX" in apk.read(n) for n in native), "missing ARM64 diagnostics"
+              for marker in ("android.permission.RECORD_AUDIO", "android.permission.FOREGROUND_SERVICE_MICROPHONE", "AssistantMicService"):
+                  assert marker.encode("utf-16-le") not in manifest and marker.encode() not in manifest, marker
+              library = apk.read("lib/arm64-v8a/libslipstream_android.so")
+              for marker in (b"SETUP_RX", b"Native_openVehicleMic", b"Native_readVehicleMic", b"Native_closeVehicleMic"):
+                  assert marker in library, marker
           PY
-          sha256sum Slipstream-AutoKit-recovery-arm64.apk | tee SHA256SUMS
+          sha256sum Slipstream-AutoKit-vehicle-mic-arm64.apk | tee SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: Slipstream-AutoKit-recovery-arm64
+          name: Slipstream-AutoKit-vehicle-mic-arm64
           path: out/
           if-no-files-found: error
           retention-days: 14

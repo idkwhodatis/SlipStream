@@ -169,6 +169,32 @@ class AaControlsTest {
     }
 
     @Test
+    fun settingsChangeRevokesPendingAndInFlightGrants() {
+        var opens = 0
+        var closes = 0
+        val mic = AaMicrophone(
+            Handler(Looper.getMainLooper()), { opens++; 42L },
+            closeInput = { _, _ -> closes++ },
+            startReader = { error("stale request") },
+            send = { true },
+        )
+        mic.voiceKey()
+        mic.settingsChanged()
+        mic.handle(micRequest(true))
+        assertEquals(0, opens)
+        lateinit var racing: AaMicrophone
+        racing = AaMicrophone(
+            Handler(Looper.getMainLooper()), { racing.settingsChanged(); 42L },
+            closeInput = { _, _ -> closes++ },
+            startReader = { error("stale request") },
+            send = { true },
+        )
+        racing.voiceKey()
+        racing.handle(micRequest(true))
+        assertEquals(1, closes)
+    }
+
+    @Test
     fun aLargeAckWindowRejectsStaleOrOversizedCredits() {
         val window = MicWindow(8, 64)
         repeat(64) { assertTrue(window.reserve()) }

@@ -77,11 +77,10 @@ internal class AaMicrophone(
         val ids = AtomicInteger()
     }
 
-    private val grant = VoiceGrant()
+    @Volatile private var grant = VoiceGrant()
     private var lastId = 0
     private var ended = false
     @Volatile private var active: Capture? = null
-    @Volatile private var settingsVersion = Any()
 
     @Synchronized
     fun detach() {
@@ -103,11 +102,11 @@ internal class AaMicrophone(
 
     fun settingsChanged() {
         // The UI must not wait on a socket write. A delayed cancellation belongs to this capture only.
-        settingsVersion = Any()
+        grant = VoiceGrant()
         timer.post {
             synchronized(this) {
                 val capture = active
-                if (capture != null && capture.version !== settingsVersion) cancel("settings")
+                if (capture != null && capture.version !== grant) cancel("settings")
             }
         }
     }
@@ -153,15 +152,16 @@ internal class AaMicrophone(
             return
         }
         val id = ids.incrementAndGet()
-        val version = settingsVersion
-        val permitted = grant.consume(SystemClock.elapsedRealtime())
+        val version = grant
+        val permitted = version.consume(SystemClock.elapsedRealtime())
         val handle = try {
             if (permitted) openInput(id) else 0L
         } catch (e: SecurityException) {
             AaLog.e("Vehicle microphone access lost", e)
             0L
         }
-        if (handle == 0L) {
+        if (handle == 0L || version !== grant) {
+            if (handle != 0L) closeInput(handle, id)
             AaLog.w("Vehicle mic declined id=$id voiceGrant=$permitted")
             send(micResponse(0, false))
             return
@@ -196,7 +196,7 @@ internal class AaMicrophone(
 
     @Synchronized
     private fun forward(capture: Capture, frame: AapMessage): Boolean {
-        if (active !== capture || capture.version !== settingsVersion) return false
+        if (active !== capture || capture.version !== grant) return false
         // AA source channels begin with MicrophoneResponse followed by timestamped DATA.
         if (!capture.ready) {
             if (!send(micResponse(capture.window.id, true))) return false
@@ -206,7 +206,7 @@ internal class AaMicrophone(
         return send(frame)
     }
 
-    private inner class Capture(val handle: Long, val window: MicWindow, val version: Any) : Runnable {
+    private inner class Capture(val handle: Long, val window: MicWindow, val version: VoiceGrant) : Runnable {
         var ready = false
         val timeout = Runnable { finish(this, "timeout", true) }
         @Volatile var sent = 0
@@ -219,7 +219,7 @@ internal class AaMicrophone(
             var reason = "input-ended"
             var progress = since
             try {
-                while (active === this && version === settingsVersion) {
+                while (active === this && version === grant) {
                     val n = readPcm(handle, window.id, samples)
                     if (active !== this || n < 0) break
                     val now = SystemClock.elapsedRealtime()

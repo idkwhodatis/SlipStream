@@ -95,18 +95,23 @@ class AaSession(
     fun stop() {
         if (!running) return
         if (handshook) {
-            link.sendEncrypted(byebye())
+            // A stalled PCM writer can own the link monitor. Keep the goodbye grace period bounded.
+            Thread({ link.sendEncrypted(byebye()) }, "slipstream-aa-goodbye").start()
             SystemClock.sleep(150)
         }
         end()
     }
 
-    @Synchronized
     private fun end() {
+        // A send can hold either the input or the microphone lock.
+        link.close()
+        finishSession()
+    }
+
+    @Synchronized
+    private fun finishSession() {
         if (!running) return
         running = false
-        // Unblock an in-flight PCM write before waiting for the microphone lock.
-        link.close()
         microphone.detach()
         stopNight?.run()
         stopNight = null

@@ -227,7 +227,7 @@ impl AudioPlayer for VehiclePlayer {
             let mut input = vec![0i16; (hz / 50) as usize];
             let mut tick = tokio::time::interval(PERIOD);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let (mut frames, mut xruns, mut dropped, mut silent, mut consecutive) = (0, 0, 0, 0, 0);
+            let (mut frames, mut xruns, mut dropped, mut silent, mut consecutive) = (0u32, 0, 0, 0, 0);
             loop {
                 tokio::select! {
                     biased;
@@ -254,7 +254,7 @@ impl AudioPlayer for VehiclePlayer {
                 if out.iter().all(|v| *v == 0) { silent += 1; }
                 if req.send.try_send(out).is_err() { dropped += 1; }
                 frames += 1;
-                if frames == 1 || frames % 100 == 0 {
+                if frames == 1 || frames.is_multiple_of(100) {
                     tracing::info!(id = req.id, frames, xruns, dropped, silent, "Vehicle microphone RTP");
                 }
             }
