@@ -76,6 +76,32 @@ class AaControlsTest {
     }
 
     @Test
+    fun microphoneNeedsAFreshKeyAndHonorsTheAckWindow() {
+        val grant = VoiceGrant()
+        assertFalse(grant.consume(0))
+        grant.press(100)
+        assertTrue(grant.consume(101))
+        assertFalse(grant.consume(102))
+        grant.press(200)
+        assertFalse(grant.consume(8_201))
+        grant.press(10_000)
+        grant.clear()
+        assertFalse(grant.consume(10_100))
+        val window = MicWindow(3, 1)
+        assertTrue(window.reserve())
+        window.ack(2, 1)
+        assertFalse(window.reserve())
+        window.ack(3, 1)
+        assertTrue(window.reserve())
+        val wire = micFrame(byteArrayOf(0x12, 0x34, 0x56), 2, 123)
+        assertEquals(7, wire.channel)
+        assertEquals(16, wire.size)
+        assertEquals(12, AapMessage.getShort(wire.data, 2))
+        assertEquals(123L, java.nio.ByteBuffer.wrap(wire.data).getLong(6))
+        assertEquals(0x34, wire.data.last().toInt())
+    }
+
+    @Test
     fun voiceAndBackHaveIndependentPressAndReleaseInEveryMode() {
         for (mode in AaControls.entries) {
             val declared = AaInputs.source(mode, geometry).keycodesSupportedList

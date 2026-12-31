@@ -419,4 +419,7 @@ The process restart check does not exercise a phone reboot.
 - [ ] Test the steering-wheel voice key on and off the projected screen. AutoKit prewarm
   followed by release and a full press sequence should each trigger one mapped Voice tap.
   In Android Auto the default is Search. Verify assistant selection and microphone routing
-  on the phone. No microphone recording permission is requested by Slipstream.
+  on the phone. Phone mic for Android Auto is off by default. Enable it while connected
+  and grant microphone access. Only an AA microphone request within eight seconds of a
+  Voice key can use it, once per press, for up to 20 seconds. Disable from settings or
+  the notification and verify that the mic stops. Reconnecting must require opting in again.

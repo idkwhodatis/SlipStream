@@ -48,7 +48,7 @@ object AndroidAuto {
     private const val LOG_EVERY = 15
 
     @Volatile private var projection: AaProjection? = null
-    private val session get() = projection?.session
+    internal val session get() = projection?.session
     private var dialler: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null

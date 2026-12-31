@@ -75,6 +75,12 @@ message MicrophoneRequest
     optional int32 max_unacked = 4;
 }
 
+message MicrophoneResponse
+{
+    required int32 status = 1;
+    optional int32 session_id = 2;
+}
+
 enum VideoFocusMode
 {
     VIDEO_FOCUS_PROJECTED = 1;

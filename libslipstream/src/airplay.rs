@@ -410,10 +410,8 @@ pub async fn run_video_stream(
         modes,
         main_audio_rx,
         interruption_tx,
-        touch_tx,
-        key_tx,
+        AccessoryInputs { touch_tx, key_tx, settings },
         refresh_tx,
-        settings,
         night,
         tunnel,
         handover,
@@ -794,6 +792,12 @@ impl VoiceButton {
     }
 }
 
+struct AccessoryInputs {
+    touch_tx: mpsc::Sender<TouchEvent>,
+    key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
+    settings: watch::Receiver<BridgeSettings>,
+}
+
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
 /// real iPhone to proxy to, each command just needs acknowledging: ChangeModes gets a mode-state
 /// response, RequestUI the screen back, everything else an OK. Touch arrives here too, as `HidSendReport` reports.
@@ -802,14 +806,13 @@ async fn handle_accessory_commands(
     mut modes: ResourceController,
     mut main_audio: mpsc::Receiver<MainAudio>,
     interruptions: mpsc::UnboundedSender<Interruption>,
-    touch_tx: mpsc::Sender<TouchEvent>,
-    key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
+    inputs: AccessoryInputs,
     refresh_tx: mpsc::Sender<()>,
-    settings: watch::Receiver<BridgeSettings>,
     night: watch::Sender<Option<bool>>,
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
+    let AccessoryInputs { touch_tx, key_tx, settings } = inputs;
     let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
         .filter(|d| crate::hid::is_touchscreen(d.hid_descriptor.as_ref()))
         .map(|d| (d.uuid.to_ascii_lowercase(), [false; 2]))

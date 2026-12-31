@@ -51,6 +51,8 @@ class AaSession(
     @Volatile var handshook = false
         private set
 
+    internal val microphone = AaMicrophone { running && handshook && link.sendEncrypted(it) }
+
     /** Open until the handshake completes or the session ends. */
     private val handshake = CountDownLatch(1)
 
@@ -102,6 +104,7 @@ class AaSession(
     private fun end() {
         if (!running) return
         running = false
+        microphone.detach()
         stopNight?.run()
         stopNight = null
         handshake.countDown()
@@ -242,11 +245,8 @@ class AaSession(
     }
 
     private fun media(message: AapMessage) {
+        if (message.channel == Channel.MIC && microphone.handle(message)) return
         when (message.type) {
-            Media.MsgType.MEDIA_MESSAGE_MICROPHONE_REQUEST_VALUE -> if (message.channel == Channel.MIC) {
-                val request = message.parse(Media.MicrophoneRequest.newBuilder()).build()
-                AaLog.i("Assistant requested external microphone open=${request.open}")
-            }
             Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
                 send(
                     AapMessage(
@@ -354,9 +354,10 @@ class AaSession(
     }
 
     private fun sendControl(report: Input.InputReport.Builder) {
+        val key = report.keyEvent.keysList.firstOrNull()
+        if (key?.keycode == KeyEvent.KEYCODE_SEARCH && key.down) microphone.voiceKey()
         val sent = running && handshook && link.sendEncrypted(input(report))
-        if (!report.hasKeyEvent()) return
-        val key = report.keyEvent.keysList.firstOrNull() ?: return
+        if (key == null) return
         if (key.keycode == KeyEvent.KEYCODE_BACK || key.keycode == KeyEvent.KEYCODE_SEARCH) {
             AaLog.i("Control key=${key.keycode} down=${key.down} sent=$sent")
         }
