@@ -105,7 +105,7 @@ class AaControlsTest {
     fun consumerMediaKeysUseDiscreteEdgesInAllModes() {
         for (code in listOf(85, 87, 88, 126, 127)) {
             for (down in listOf(true, false)) {
-                val report = requireNotNull(AaInputs.button(code, down)).build()
+                val report = requireNotNull(AaInputs.button(code, down)).setTimestamp(1L).build()
                 assertFalse(report.hasRelativeEvent())
                 val key = report.keyEvent.keysList.single()
                 assertEquals(code, key.keycode)
