@@ -9,6 +9,19 @@ for both emulator suites. Use 33, 34, 35, 36 or 37.2. GitHub runs the JVM suite 
 both emulator suites on Android 13–17 before building a release. The emulator tests use
 a disposable Google APIs image and reinstall Slipstream.
 
+## AutoKit diagnostics
+
+- [x] This separate package offers no stock updates or upstream crash reporting. The update
+  checks below describe the stock package. [UpdatesInstallTest]
+- [ ] **Phone** Check the diagnostic build label, then open Report an issue. Share ZIP opens
+  a chooser with no preset email address. Review the raw SETUP log before sharing.
+- [x] Changing the saved resolution reopens Android Auto only if the selected frame changes.
+  A cancelled connection attempt cannot publish to its replacement. [AaProjectionTest]
+- [x] An open Display screen tracks the device viewport through inset changes and reconnects.
+  Invalid saved dimensions are treated as unknown. [AaResolutionPrefsTest]
+- [ ] **Phone** Check decoder output dimensions against the requested frame, then switch to 720p
+  and disconnect during the switch. On reconnect, check the saved choice and touch positions.
+
 ## Setup and reconnect
 
 - [x] A fresh install distinguishes Developer options off, wireless debugging off and a missing
@@ -338,6 +351,7 @@ The process restart check does not exercise a phone reboot.
 [HomeNavigationTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeNavigationTest.kt
 [HomeStateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeStateTest.kt
 [AaResolutionPrefsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaResolutionPrefsTest.kt
+[AaProjectionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaProjectionTest.kt
 [AaPictureTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaPictureTest.kt
 [LoadableTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/LoadableTest.kt
 [MediaPlaybackTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/MediaPlaybackTest.kt

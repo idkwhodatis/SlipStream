@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import android.app.Application
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Looper
@@ -8,6 +9,7 @@ import com.sun.net.httpserver.HttpServer
 import io.github.cfraz89.slipstream.Updates.Install
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -67,13 +69,41 @@ class UpdatesInstallTest {
         InstallOutcome.send(PackageInstaller.STATUS_FAILURE_ABORTED)
     }
 
-    private fun install(path: String) = Updates.install(
-        context,
-        Updates.Release(
-            "slipstream-v1.0", "1.0", 1, Updates.Channel.STABLE, Instant.EPOCH, notes = "",
-            apk = "http://127.0.0.1:${server.address.port}$path",
-        ),
+    private fun candidate(path: String) = Updates.Release(
+        "slipstream-v1.0", "1.0", Long.MAX_VALUE, Updates.Channel.STABLE, Instant.EPOCH, notes = "",
+        apk = "http://127.0.0.1:${server.address.port}$path",
     )
+
+    private fun install(path: String) {
+        val upstream = object : ContextWrapper(context) {
+            override fun getPackageName() = "io.github.cfraz89.slipstream"
+        }
+        Updates.install(upstream, candidate(path))
+    }
+
+    @Test
+    fun diagnosticPackageDoesNotUseUpstreamUpdatesOrReports() {
+        val other = candidate("/other.apk")
+        assertFalse(isUpstreamBuild())
+        val page = Updates.page
+        try {
+            Updates.page = { emptyList() }
+            Updates.recheck()
+            assertEquals(emptyList<Updates.Release>(), Updates.all().getOrNull())
+            assertEquals(0, Updates.checks)
+        } finally {
+            Updates.page = page
+        }
+        assertFalse(Updates.replaceable(context, other))
+        val diagnostic = object : ContextWrapper(context) {
+            override fun getPackageName() = APP_ID
+        }
+        Updates.install(diagnostic, other)
+        assertEquals(Install.Idle, Updates.install)
+        assertTrue(requests.isEmpty())
+        assertFalse(Reports.configured(context))
+        assertFalse(Reports.on())
+    }
 
     private fun until(timeoutMs: Long = 10_000, check: () -> Boolean) {
         val end = System.currentTimeMillis() + timeoutMs

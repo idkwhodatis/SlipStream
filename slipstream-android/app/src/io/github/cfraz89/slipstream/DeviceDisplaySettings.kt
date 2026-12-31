@@ -21,6 +21,7 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,6 +64,11 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
     val profileId = (Profiles.profileOf(context, address) ?: Profiles.default(context)).id
     val profile = remember(profileId) { ProfileContext(context, profileId) }
     val live = PhoneRemoteActivity.connected && address.equals(Profiles.activeDeviceAddress(), ignoreCase = true)
+    var screen by remember(address) { mutableStateOf(device.screen?.takeIf { (w, h) -> w > 0 && h > 0 }) }
+    DisposableEffect(context, address) {
+        val stop = Devices.observeScreen(context, address) { screen = it }
+        onDispose { stop() }
+    }
     var scale by remember(address) { mutableIntStateOf(ScreenStream.scale(context, address)) }
     var saved by remember(address) { mutableIntStateOf(scale) }
 
@@ -76,10 +82,10 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
         DisplayStills.forget(context, profileId)
         saved = scale
         // Not [live]: applying a step restarts the stream, which drops it a moment.
-        if (active) Session.current?.layoutChanged()
+        if (address.equals(Profiles.activeDeviceAddress(), ignoreCase = true)) Session.current?.layoutChanged()
     }
 
-    ScalePreview(context, profile, profileId, device, scale, live)
+    ScalePreview(context, profile, profileId, device.copy(screen = screen), scale, live)
     ListItem(
         leadingContent = { GlyphBadge(UiR.drawable.ic_sl_text_size) },
         supportingContent = { ScaleField(scale, MIN..MAX, STEP) { scale = it } },
@@ -88,14 +94,12 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
     ) { Text("Scale") }
 
     var resolution by remember(address) { mutableStateOf(DevicePrefs.aaResolution(context, address)) }
-    val picture = device.screen?.let { (w, h) -> AaPicture.of(w, h, resolution) }
+    val picture = screen?.let { (w, h) -> AaPicture.of(w, h, resolution) }
     ResolutionRow(resolution, picture) { choice ->
         if (choice != resolution) {
             resolution = choice
             DevicePrefs.setAaResolution(context, address, choice)
-            if (address.equals(Profiles.activeDeviceAddress(), ignoreCase = true) && !SlipstreamMode.isOn(profile)) {
-                Session.current?.layoutChanged()
-            }
+            Session.current?.aaResolutionChanged(address)
         }
     }
 
@@ -123,7 +127,7 @@ private fun ResolutionRow(selected: AaResolution, picture: AaPicture?, onSelect:
         leadingContent = { GlyphBadge(UiR.drawable.ic_sl_screen) },
         supportingContent = {
             Text(
-                if (picture == null) "Auto fits the display up to 1080p"
+                if (picture == null) "Visible size available after the first connection"
                 else "${picture.frameWidth} × ${picture.frameHeight} frame · ${picture.width} × ${picture.height} visible",
             )
         },
@@ -162,7 +166,7 @@ private fun ScalePreview(context: Context, profile: Context, profileId: String, 
             }
         }
     } else if (panel != null && note == null) {
-        LaunchedEffect(scale) {
+        LaunchedEffect(scale, panel) {
             delay(SETTLE_MS)
             taking = true
             withContext(DisplayStills.dispatcher) { DisplayStills.atScale(profile, profileId, panel, scale) }?.let { still = it }

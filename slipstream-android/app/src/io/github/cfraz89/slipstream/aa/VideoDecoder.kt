@@ -152,7 +152,7 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
             c.configure(format, surface, null, 0)
             c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
             c.start()
-            AaLog.i("Decoding ${width}x$height with ${c.name}")
+            AaLog.i("Decoder configured for ${width}x$height with ${c.name}")
             codec = c
             startNs = System.nanoTime()
             running = true
@@ -172,7 +172,16 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
             val c = codec ?: break
             try {
                 val index = c.dequeueOutputBuffer(info, TIMEOUT_US)
-                if (index >= 0) {
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val format = c.outputFormat
+                    val w = format.getInteger(MediaFormat.KEY_WIDTH, 0)
+                    val h = format.getInteger(MediaFormat.KEY_HEIGHT, 0)
+                    val left = format.getInteger("crop-left", 0)
+                    val top = format.getInteger("crop-top", 0)
+                    val right = format.getInteger("crop-right", w - 1)
+                    val bottom = format.getInteger("crop-bottom", h - 1)
+                    AaLog.i("Decoder output ${w}x$h, crop ($left,$top)–($right,$bottom), requested ${width}x$height")
+                } else if (index >= 0) {
                     // On the relay's clock, or the encoder drops it as older than the redraws.
                     c.releaseOutputBuffer(index, System.nanoTime())
                     lastOutputMs = SystemClock.elapsedRealtime()

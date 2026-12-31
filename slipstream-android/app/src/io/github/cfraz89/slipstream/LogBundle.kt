@@ -33,11 +33,11 @@ object LogBundle {
         val send = Intent(Intent.ACTION_SEND)
             .setType("application/zip")
             .putExtra(Intent.EXTRA_STREAM, LogsProvider.uriFor(out))
-            .putExtra(Intent.EXTRA_EMAIL, arrayOf(REPORT_EMAIL))
             .putExtra(Intent.EXTRA_SUBJECT, if (title.isEmpty()) "Slipstream issue report" else "Slipstream issue: $title")
             .putExtra(Intent.EXTRA_TEXT, "What happened, and roughly when:\n\n$description")
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        return Intent.createChooser(send, "Send report")
+        if (isUpstreamBuild()) send.putExtra(Intent.EXTRA_EMAIL, arrayOf(REPORT_EMAIL))
+        return Intent.createChooser(send, if (isUpstreamBuild()) "Send report" else "Share diagnostic logs")
     }
 
     private fun build(context: Context, video: Boolean): File {

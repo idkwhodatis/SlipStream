@@ -20,6 +20,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
 
+/** Only the original package can use the upstream APKs and reporting destinations. */
+internal fun isUpstreamBuild(appId: String = APP_ID) = appId == "io.github.cfraz89.slipstream"
+
 /** Slipstream's own updates, from its GitHub releases. */
 object Updates {
     private const val TAG = "slipstream"
@@ -110,7 +113,7 @@ object Updates {
 
     /** Whether Android would put [release] in place of this one, keeping its data. */
     fun replaceable(context: Context, release: Release): Boolean =
-        release.replaces(context.resources.getInteger(R.integer.oldest_swappable).toLong())
+        isUpstreamBuild() && release.replaces(context.resources.getInteger(R.integer.oldest_swappable).toLong())
 
     /** Null where it wasn't built from git. */
     fun commit(context: Context): String? = context.getString(R.string.git_commit).ifEmpty { null }
@@ -120,7 +123,8 @@ object Updates {
         listOfNotNull("v${installed(context)}", "build ${build(context)}", commit(context)).joinToString(" · ")
 
     /** Every channel's; checks in the background when that's stale. */
-    fun all(): Loadable<List<Release>> = releases.get(Unit)
+    fun all(): Loadable<List<Release>> =
+        if (isUpstreamBuild()) releases.get(Unit) else Loadable.Loaded(emptyList())
 
     /** A newer Slipstream on the chosen channel, or null where there's none; checks as [all]. */
     fun available(context: Context): Loadable<Release?> = all().map { it.on(channel(context)).newerThan(build(context)) }
@@ -134,14 +138,15 @@ object Updates {
 
     /** Checks again now, [all] giving the last result until it's done. */
     fun recheck() {
+        if (!isUpstreamBuild()) return
         releases.expire()
         all()
     }
 
     @Synchronized
     fun install(context: Context, release: Release) {
+        if (!isUpstreamBuild(context.packageName) || installing) return
         val app = context.applicationContext
-        if (installing) return
         install = Install.Downloading(release, null)
         Thread({ installNow(app, release) }, "slipstream-install").start()
     }

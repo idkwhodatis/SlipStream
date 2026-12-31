@@ -36,6 +36,26 @@ class AaPictureTest {
         assertEquals(CodecResolution._1920x1080, forced.codecResolution)
         assertEquals(1920, forced.width)
         assertEquals(1080, forced.height)
+        assertEquals(960, forced.touchX(640f, 1280))
+        assertEquals(540, forced.touchY(360f, 720))
+        assertEquals(1919, forced.touchX(1280f, 1280))
+        assertEquals(1079, forced.touchY(720f, 720))
+    }
+
+    @Test
+    fun autoUsesTheInsetViewportForFrameAndTouch() {
+        val wide = AaPicture.of(1280, 480)
+        assertEquals(AaPicture(1280, 720, 1280, 480, 1280), wide)
+        assertEquals(240, AaGeometry(wide, wide.density(DENSITY)).marginHeight)
+        assertEquals(0, wide.touchY(0f, 480))
+        assertEquals(479, wide.touchY(479f, 480))
+
+        val portrait = AaPicture.of(800, 1056)
+        assertEquals(AaPicture(1080, 1920, 1080, 1426, 800), portrait)
+        assertEquals(540, portrait.touchX(400f, 800))
+        assertEquals(713, portrait.touchY(528f, 1056))
+        assertEquals(1425, portrait.touchY(1056f, 1056))
+        assertTrue(portrait.hasKeyboard(DENSITY))
     }
 
     @Test

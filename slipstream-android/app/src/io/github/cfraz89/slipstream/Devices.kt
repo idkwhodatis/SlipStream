@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import org.json.JSONObject
 
@@ -112,7 +113,20 @@ object Devices {
     }
 
     fun streamed(context: Context, address: String, name: String, width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
         edit(context, address, name) { it.copy(screen = width to height) }
+    }
+
+    /** Insets or a new connection can change the viewport while its settings stay open. */
+    fun observeScreen(context: Context, address: String, changed: (Pair<Int, Int>?) -> Unit): () -> Unit {
+        val prefs = Profiles.global(context)
+        fun refresh() = changed(read(context).firstOrNull { it.address.equals(address, ignoreCase = true) }?.screen)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEY || key == null) refresh()
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        refresh()
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
 
     /** [name] lists it if it isn't yet. */
@@ -147,7 +161,7 @@ object Devices {
                     d.optString("label").ifEmpty { null },
                     DeviceIcon.entries.firstOrNull { it.name == d.optString("icon") },
                     d.optString("identity").ifEmpty { null },
-                    if (d.has("width") && d.has("height")) d.getInt("width") to d.getInt("height") else null,
+                    (d.optInt("width") to d.optInt("height")).takeIf { (w, h) -> w > 0 && h > 0 },
                     if (d.has(ANDROID_AUTO)) d.getBoolean(ANDROID_AUTO) else null,
                     SoundOutput.entries.firstOrNull { it.name == d.optString("sound") } ?: SoundOutput.DEVICE,
                     if (d.has(TAKES_SOUND)) d.getBoolean(TAKES_SOUND) else null,

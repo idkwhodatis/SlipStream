@@ -59,7 +59,7 @@
     <application
         android:name=".SlipstreamApplication"
         android:enableOnBackInvokedCallback="true"
-        android:label="Slipstream AutoKit P1"
+        android:label="Slipstream AutoKit P1.1"
         android:theme="@style/SlipstreamApp"
         android:icon="@mipmap/ic_sl_launcher"
         android:roundIcon="@mipmap/ic_sl_launcher"
@@ -115,7 +115,7 @@
             android:exported="true"
             android:theme="@style/SlipstreamTheme.Home"
             android:launchMode="singleTask"
-            android:taskAffinity="io.github.cfraz89.slipstream.autokit.p1.launcher"
+            android:taskAffinity="${applicationId}.launcher"
             android:stateNotNeeded="true"
             android:excludeFromRecents="true"
             android:clearTaskOnLaunch="true"
@@ -127,7 +127,7 @@
             android:name="io.github.cfraz89.slipstream.launcher.AllAppsActivity"
             android:exported="true"
             android:theme="@style/SlipstreamTheme.Overlay"
-            android:taskAffinity="io.github.cfraz89.slipstream.autokit.p1.allapps"
+            android:taskAffinity="${applicationId}.allapps"
             android:excludeFromRecents="true"
             android:noHistory="true"
             android:showWhenLocked="true"
@@ -160,7 +160,7 @@
         <service
             android:name=".SlipstreamTile"
             android:exported="true"
-            android:label="Slipstream AutoKit P1"
+            android:label="Slipstream AutoKit P1.1"
             android:icon="@drawable/ic_sl_notify"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
@@ -184,14 +184,14 @@
         <!-- Log bundles, readable only by the app each is shared with. -->
         <provider
             android:name=".LogsProvider"
-            android:authorities="io.github.cfraz89.slipstream.autokit.p1.logs"
+            android:authorities="${applicationId}.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
 
         <!-- Where the shell server hands over its binder: a permission shell has and apps don't. -->
         <provider
             android:name=".ServerProvider"
-            android:authorities="io.github.cfraz89.slipstream.autokit.p1.server"
+            android:authorities="${applicationId}.server"
             android:exported="true"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 

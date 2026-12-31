@@ -362,16 +362,16 @@ class ScreenStream(
 
     private var reopen: (() -> Unit)? = null
 
-    /** Reopens the display, e.g. after a mode change. Async. */
+    /** Called on Session's handler alongside start and stop, so the relay cannot close mid-reopen. */
     fun reopen() {
-        Handler(thread.looper).post { reopen?.invoke() }
+        reopen?.invoke()
     }
 
     private var reshowBars: (() -> Unit)? = null
 
     /** Bars and docks again, on the same display. */
     fun reshowBars() {
-        Handler(thread.looper).post { reshowBars?.invoke() }
+        reshowBars?.invoke()
     }
 
     fun newInputSurface(): Surface? = relay?.newInputSurface()

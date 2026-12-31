@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import io.github.cfraz89.slipstream.aa.AndroidAuto
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
@@ -287,6 +288,15 @@ class Session(
             if (action == Touch.DOWN) on[slot] = strips.entries.firstOrNull { it.value.contains(x.toInt(), y.toInt()) }?.key
             val bar = on[slot]
             if (bar != null) stream?.touchBar(bar, action, pointer, x, y) == true else display.touch(action, pointer, x, y)
+        }
+    }
+
+    /** Queued choices can be superseded while a previous connection is closing. */
+    fun aaResolutionChanged(address: String) {
+        handler.post {
+            if (current !== this || !address.equals(socket.remoteDevice.address, ignoreCase = true)) return@post
+            if (SlipstreamMode.isOn(context)) return@post
+            if (AndroidAuto.needsResolution(DevicePrefs.aaResolution(context, address))) stream?.reopen()
         }
     }
 

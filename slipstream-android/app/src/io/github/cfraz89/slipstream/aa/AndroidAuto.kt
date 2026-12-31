@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.Mappings
 import io.github.cfraz89.slipstream.Presses
@@ -30,7 +31,6 @@ import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.R
 import io.github.cfraz89.slipstream.ScreenStream
 import io.github.cfraz89.slipstream.Shell
-import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.shared
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -48,13 +48,16 @@ object AndroidAuto {
     /** In tries. */
     private const val LOG_EVERY = 15
 
-    @Volatile private var running = false
-    @Volatile private var session: AaSession? = null
+    @Volatile private var projection: AaProjection? = null
+    private val session get() = projection?.session
     private var dialler: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
-    val active get() = running
+    val active get() = projection != null
+
+    fun needsResolution(choice: AaResolution) = projection?.needsResolution(choice) == true
+
     /** Showing Android Auto rather than a notice. */
     val streaming get() = session?.handshook == true
 
@@ -100,32 +103,46 @@ object AndroidAuto {
     @Synchronized
     fun open(context: Context, width: Int, height: Int, target: Surface, crop: (Float, Float) -> Unit): Runnable {
         val choice = DevicePrefs.aaResolution(context)
-        val picture = AaPicture.of(width, height, choice)
-        val g = AaGeometry(picture, picture.density(ScreenStream.density(context)))
         val app = context.applicationContext
+        projection?.let { close(app, it) }
+        val owner = AaProjection(width, height, choice, ScreenStream.density(context))
+        val g = owner.geometry
+        val picture = g.picture
         wakeLock = app.getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "slipstream:androidauto").also { it.acquire() }
         @Suppress("DEPRECATION")
         wifiLock = app.getSystemService(WifiManager::class.java)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
-        running = true
-        dialler = Thread({ dial(app, g, target, crop) }, "slipstream-aa-dial").apply { start() }
+        synchronized(surfaceLock) {
+            this.target = target
+            noticeShown = false
+            noticeHeading = null
+        }
+        projection = owner
+        dialler = Thread({ dial(app, owner, crop) }, "slipstream-aa-dial").apply { start() }
         AaLog.i(
             "Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi" +
                 " (${choice.label}, content ${picture.width}x${picture.height}, viewport ${width}x$height)",
         )
-        return Runnable { close() }
+        return Runnable { close(app, owner) }
     }
 
     @Synchronized
-    private fun close() {
-        running = false
+    private fun close(context: Context, owner: AaProjection) {
+        if (projection !== owner) return
+        owner.cancel()
+        projection = null
         dialler?.interrupt()
         dialler = null
         // Dropped mid-handshake, the server jams until restarted.
-        session?.awaitHandshake(HANDSHAKE_WAIT_MS)
-        session?.stop()
-        session = null
+        owner.session?.let {
+            it.awaitHandshake(HANDSHAKE_WAIT_MS)
+            it.stop()
+        }
+        synchronized(surfaceLock) { target = null }
+        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
+        stuck = false
+        missing = false
         wakeLock?.release()
         wakeLock = null
         wifiLock?.release()
@@ -147,8 +164,8 @@ object AndroidAuto {
     private const val START_SERVER = "In Android Auto's settings on the phone: ⋮ → Start head unit server."
 
     /** Restarts a stuck server's app once, leaving the server for the user to start. */
-    private fun silent(context: Context, silentMs: Long): Boolean {
-        if (silentMs < STUCK_MS || stuck) return true
+    private fun silent(context: Context, silentMs: Long) {
+        if (silentMs < STUCK_MS || stuck) return
         stuck = true
         AaLog.w("Android Auto's head unit server isn't answering; restarting Android Auto")
         if (Shell.forceStop(PACKAGE)) {
@@ -158,61 +175,62 @@ object AndroidAuto {
             notice("Android Auto is stuck", "In Android Auto's settings on the phone: ⋮ → Stop head unit server, then ⋮ → Start head unit server.")
             notifyStuck(context, "Stop and start its head unit server")
         }
-        return true
     }
 
-    private fun dial(context: Context, g: AaGeometry, initial: Surface, crop: (Float, Float) -> Unit) {
-        synchronized(surfaceLock) {
-            target = initial
-            noticeShown = false
-        }
+    private fun dial(context: Context, owner: AaProjection, crop: (Float, Float) -> Unit) {
         var tries = 0
         try {
-            while (running) {
-                if (session == null) {
+            while (projection === owner) {
+                if (owner.session == null) {
                     val socket = Socket()
                     try {
                         socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
-                        AaLog.i("Connected to Android Auto's head unit server")
-                        tries = 0
-                        found(context, true)
-                        missing = false
                     } catch (e: IOException) {
                         socket.close()
-                        found(context, false)
-                        missing = true
-                        if (stuck) notice("Android Auto was stuck", "It's been restarted. $START_SERVER") else notice(
-                            "Android Auto isn't ready",
-                            "Start Android Auto's head unit server on the phone: in Android Auto's settings, tap " +
-                                "Version 10 times, then ⋮ → Start head unit server.\n\nOr switch Slipstream to " +
-                                "Slipstream mode.",
-                        )
-                        if (tries++ % LOG_EVERY == 0) {
-                            AaLog.w(
-                                "No head unit server on :$PORT; in Android Auto's settings tap Version " +
-                                    "10 times, then ⋮ → Start head unit server",
-                            )
-                        }
+                        if (!owner.whileOpen { unavailable(context, tries++) }) return
                         Thread.sleep(RETRY_MS)
                         continue
                     }
+                    // A socket connect can return after close and a subsequent open.
                     try {
-                        start(context, socket, g, crop)
+                        val accepted = owner.whileOpen {
+                            AaLog.i("Connected to Android Auto's head unit server")
+                            tries = 0
+                            found(context, true)
+                            missing = false
+                            start(context, socket, owner, crop)
+                        }
+                        if (!accepted) {
+                            socket.close()
+                            return
+                        }
                     } catch (e: Exception) {
                         AaLog.e("Couldn't start a session", e)
                         socket.close()
                     }
-                } else if (stuck && session?.handshook == true) {
-                    context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
-                    stuck = false
+                } else if (stuck && owner.session?.handshook == true) {
+                    owner.whileOpen {
+                        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
+                        stuck = false
+                    }
                 }
                 Thread.sleep(RETRY_MS)
             }
         } catch (ignored: InterruptedException) {
         }
-        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
-        stuck = false
-        missing = false
+    }
+
+    private fun unavailable(context: Context, tries: Int) {
+        found(context, false)
+        missing = true
+        if (stuck) notice("Android Auto was stuck", "It's been restarted. $START_SERVER") else notice(
+            "Android Auto isn't ready",
+            "Start Android Auto's head unit server on the phone: in Android Auto's settings, tap " +
+                "Version 10 times, then ⋮ → Start head unit server.\n\nOr switch Slipstream to Slipstream mode.",
+        )
+        if (tries % LOG_EVERY == 0) {
+            AaLog.w("No head unit server on :$PORT; in Android Auto's settings tap Version 10 times, then ⋮ → Start head unit server")
+        }
     }
 
     /** Draws once per heading, so a retry loop doesn't redraw it every pass. */
@@ -230,7 +248,8 @@ object AndroidAuto {
     }
 
     /** For the decoder's first frame: a fresh surface if a notice claimed the last one. */
-    private fun decoderSurface(): Surface? = synchronized(surfaceLock) {
+    private fun decoderSurface(owner: AaProjection): Surface? = synchronized(surfaceLock) {
+        if (projection !== owner) return@synchronized null
         if (noticeShown) {
             ScreenStream.current?.newInputSurface()?.let { target = it }
             noticeShown = false
@@ -303,21 +322,25 @@ object AndroidAuto {
         return true
     }
 
-    @Synchronized
-    private fun start(context: Context, socket: Socket, g: AaGeometry, crop: (Float, Float) -> Unit) {
-        if (!running) {
-            socket.close()
-            return
-        }
-        val decoder = VideoDecoder(::decoderSurface, g.frameWidth, g.frameHeight)
+    private fun start(context: Context, socket: Socket, owner: AaProjection, crop: (Float, Float) -> Unit) {
+        val g = owner.geometry
+        val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
-        // Outside the lock: close() holds it while ending a session.
-        started = AaSession(AapLink(socket, context), decoder, g, { silentMs -> silent(context, silentMs) }) {
-            if (session === started) session = null
+        started = AaSession(AapLink(socket, context), decoder, g, { silentMs ->
+            owner.whileOpen { silent(context, silentMs) }
+            // A closing session can still finish the handshake within its grace period.
+            true
+        }) {
+            if (owner.session === started) owner.session = null
         }
-        session = started
         crop(g.picture.width.toFloat() / g.frameWidth, g.picture.height.toFloat() / g.frameHeight)
-        started.start()
+        owner.session = started
+        try {
+            started.start()
+        } catch (e: Exception) {
+            owner.session = null
+            throw e
+        }
     }
 
     /** Android Auto takes touches relative to the content, excluding margins. False without a session. */
@@ -327,7 +350,7 @@ object AndroidAuto {
         val x = picture.touchX(panelX - viewX, viewWidth)
         val y = picture.touchY(panelY - viewY, viewHeight)
         // A preview's touches come on the main thread, which may not use the network.
-        keys.post { s.touch(action, pointer, x, y) }
+        keys.post { if (session === s) s.touch(action, pointer, x, y) }
         return true
     }
 

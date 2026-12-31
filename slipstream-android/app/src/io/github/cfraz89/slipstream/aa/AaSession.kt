@@ -86,8 +86,10 @@ class AaSession(
 
     fun stop() {
         if (!running) return
-        link.sendEncrypted(byebye())
-        SystemClock.sleep(150)
+        if (handshook) {
+            link.sendEncrypted(byebye())
+            SystemClock.sleep(150)
+        }
         end()
     }
 
@@ -103,7 +105,7 @@ class AaSession(
     }
 
     private fun send(message: AapMessage) {
-        if (running) link.sendEncrypted(message)
+        if (running && handshook) link.sendEncrypted(message)
     }
 
     /** Toggling video focus makes Android Auto send a keyframe. */
@@ -325,7 +327,7 @@ class AaSession(
     }
 
     fun key(code: Int, down: Boolean) {
-        if (code !in KEYCODES) return
+        if (!handshook || code !in KEYCODES) return
         val keys = Input.KeyEvent.newBuilder()
             .addKeys(Input.Key.newBuilder().setKeycode(code).setDown(down).setMetastate(0).setLongpress(false))
         send(input(Input.InputReport.newBuilder().setKeyEvent(keys)))
@@ -334,6 +336,7 @@ class AaSession(
     /** In content pixels, excluding the margins. Every event carries all pointers, so Maps can pinch. */
     @Synchronized
     fun touch(action: Int, pointer: Int, x: Int, y: Int) {
+        if (!running || !handshook) return
         val pointerAction = when (action) {
             io.github.cfraz89.slipstream.Touch.DOWN, io.github.cfraz89.slipstream.Touch.MOVE -> {
                 val isNew = !pointers.containsKey(pointer)

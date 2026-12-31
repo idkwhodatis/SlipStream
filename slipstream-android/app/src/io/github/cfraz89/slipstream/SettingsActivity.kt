@@ -727,6 +727,15 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
 
     @Composable
     private fun UpdatesRow() {
+        if (!isUpstreamBuild()) {
+            ListItem(
+                leadingContent = { GlyphBadge(R.drawable.ic_sl_update) },
+                supportingContent = { Text(Updates.label(this)) },
+                shapes = ListItemDefaults.segmentShapes(),
+                colors = ListItemDefaults.segmentColors(),
+            ) { Text("Diagnostic build") }
+            return
+        }
         ListItem(
             onClick = { nav?.navigate(UPDATES) },
             leadingContent = { GlyphBadge(R.drawable.ic_sl_update) },
@@ -1172,7 +1181,12 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
         Dialog(onDismissRequest = { reporting = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Page({ TopBar("Report an issue", onBack = { reporting = false }) }) {
                 Text(
-                    "Provide as much detail as possible, I'll do my best to address your issue.",
+                    if (isUpstreamBuild()) {
+                        "Provide as much detail as possible, I'll do my best to address your issue."
+                    } else {
+                        "Logs may contain raw CarPlay SETUP responses, device identifiers and system logs. " +
+                            "Only share the ZIP with someone you trust."
+                    },
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(bottom = 16.dp),
                 )
@@ -1203,7 +1217,7 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         if (upload) TextButton(onClick = { send(true) }) { Text("Email") }
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = { send(!upload) }) { Text("Send") }
+                        Button(onClick = { send(!upload) }) { Text(if (isUpstreamBuild()) "Send" else "Share ZIP") }
                     }
                 }
             }

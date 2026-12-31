@@ -65,12 +65,12 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
             (1 shl 10) or // TRUSTED
             (1 shl 14) // OWN_FOCUS
 
-        private const val SYSTEM_LOG_NAME = "slipstream-autokit-p1-system.log"
+        private const val SYSTEM_LOG_NAME = "slipstream-autokit-p11-system.log"
         /** Out of the user's sight; reports read it through [systemLog]. */
         const val SYSTEM_LOG = "/data/local/tmp/$SYSTEM_LOG_NAME"
         private const val OLD_SYSTEM_LOG = "/sdcard/Download/$SYSTEM_LOG_NAME"
         val SYSTEM_LOG_SUFFIXES = listOf("", ".1", ".2", ".3")
-        const val UPDATE_APK = "/data/local/tmp/slipstream-autokit-p1-update.apk"
+        const val UPDATE_APK = "/data/local/tmp/slipstream-autokit-p11-update.apk"
 
         /** Logged at info; everything else at warning. */
         val SYSTEM_LOG_TAGS = listOf(

@@ -58,13 +58,13 @@ object Reports {
 
     fun applyLater(context: Context) = toggles.execute { apply(context) }
 
-    fun configured(context: Context) = context.getString(R.string.sentry_dsn).isNotEmpty()
+    fun configured(context: Context) = isUpstreamBuild() && context.getString(R.string.sentry_dsn).isNotEmpty()
 
-    fun on() = Sentry.isEnabled()
+    fun on() = isUpstreamBuild() && Sentry.isEnabled()
 
     /** On every later event, and as `name.key` attributes on every later log line. */
     fun context(name: String, values: Map<String, Any?>) {
-        if (!Sentry.isEnabled()) return
+        if (!on()) return
         val set = values.filterValues { it != null }
         Sentry.configureScope { scope ->
             scope.setContexts(name, set)
@@ -73,18 +73,18 @@ object Reports {
     }
 
     fun error(error: Throwable) {
-        if (Sentry.isEnabled()) Sentry.captureException(error)
+        if (on()) Sentry.captureException(error)
     }
 
     /** To the phone's log too. */
     fun log(message: String) {
         Log.i(TAG, message)
-        if (Sentry.isEnabled()) Sentry.logger().log(SentryLogLevel.INFO, "[$TAG] $message")
+        if (on()) Sentry.logger().log(SentryLogLevel.INFO, "[$TAG] $message")
     }
 
     /** Errors and panics also become events. */
     val CORE = Native.Reporter { priority, target, message ->
-        if (!Sentry.isEnabled()) return@Reporter
+        if (!on()) return@Reporter
         val level = when {
             priority >= 7 -> SentryLevel.FATAL
             priority == 6 -> SentryLevel.ERROR
@@ -118,6 +118,7 @@ object Reports {
 
     /** As user feedback. Sentry titles the issue from the message's start. */
     fun sendLogs(bundle: File, title: String, description: String) {
+        if (!on()) return
         val message = listOf(title, description).filter { it.isNotEmpty() }.joinToString("\n\n")
         val feedback = Feedback(message.ifEmpty { "Logs sent" })
         Sentry.captureFeedback(
