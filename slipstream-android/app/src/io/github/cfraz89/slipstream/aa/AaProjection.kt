@@ -7,6 +7,7 @@ internal class AaProjection(
     choice: AaResolution,
     density: Int,
     val controls: AaControls = AaControls.TOUCH,
+    private val openInput: (Int) -> Long = { 0L },
 ) {
     val geometry = AaPicture.of(width, height, choice).let { AaGeometry(it, it.density(density)) }
     @Volatile var session: AaSession? = null
@@ -21,6 +22,9 @@ internal class AaProjection(
         publish()
         return true
     }
+
+    @Synchronized
+    fun openVehicleMic(id: Int): Long = if (cancelled) 0L else openInput(id)
 
     @Synchronized
     fun cancel() {

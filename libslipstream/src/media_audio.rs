@@ -9,6 +9,7 @@ use catplay_carplay::modes::ResourceState;
 use catplay_carplay::msg::StreamType;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::airplay::{MediaAudioConfig, MediaPcmRecorder};
 use crate::vehicle_mic::{Request, VehiclePlayer, speech_output};
@@ -77,7 +78,7 @@ impl Interruption {
 pub(crate) enum MainAudio {
     /// Answers whether the accessory allows it.
     Take(oneshot::Sender<bool>),
-    BeginVoice(oneshot::Sender<bool>),
+    BeginVoice(oneshot::Sender<bool>, CancellationToken),
     EndVoice,
     Restore(oneshot::Sender<bool>),
     Recover(oneshot::Sender<bool>),
@@ -317,6 +318,20 @@ pub(crate) async fn run(
     }
 }
 
+/// Give CatPlay its playout interval without blocking the command pump. Dropping a guard
+/// only enqueues TEARDOWN, so also wait for its completion before reusing the main slot.
+async fn drain_audio(tx: &AirPlayTransmitterProxyRef, latency: Duration) -> bool {
+    if !latency.is_zero() {
+        tokio::time::sleep(latency + Duration::from_millis(15)).await;
+    }
+    match tokio::time::timeout(Duration::from_secs(2), tx.drain_teardown_queue()).await {
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => tracing::warn!("Audio TEARDOWN failed: {e}"),
+        Err(_) => tracing::warn!("Audio TEARDOWN timed out"),
+    }
+    false
+}
+
 /// CatPlay has one main slot. Keep Android's playback mix and focus intact while swapping streams.
 async fn switch_to_voice(
     tx: &AirPlayTransmitterProxyRef,
@@ -329,45 +344,70 @@ async fn switch_to_voice(
     let _closed = request.stop.clone().drop_guard();
     if request.stop.is_cancelled() { return false; }
     let (reply, granted) = oneshot::channel();
-    if main.send(MainAudio::BeginVoice(reply)).await.is_err() || !granted.await.unwrap_or(false) {
+    let begin = MainAudio::BeginVoice(reply, request.stop.clone());
+    if main.send(begin).await.is_err() || !granted.await.unwrap_or(false) {
+        return false;
+    }
+    if request.stop.is_cancelled() && stream.is_some() {
+        let _ = main.send(MainAudio::EndVoice).await;
         return false;
     }
     let id = request.id;
-    let voice = request.format;
     let started = Instant::now();
     let had_media = stream.is_some();
-    tracing::info!(id, had_media, format = ?voice.audio_format, "Switching to duplex voice");
+    tracing::info!(id, had_media, "Switching to duplex voice");
+    let mut available = true;
     if stream.take().is_some() {
         player.stop();
-        tokio::time::sleep(TEARDOWN).await;
+        available = drain_audio(tx, LATENCY).await;
     }
-    if !request.stop.is_cancelled() {
+    let latency = Duration::from_millis(80);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for voice in [Some(request.format), request.fallback].into_iter().flatten() {
+        if !available || request.stop.is_cancelled() || Instant::now() >= deadline {
+            break;
+        }
+        tracing::info!(id, ?voice, "Vehicle speech SETUP");
         player.hold(&config);
-        let output = speech_output(player.start(), config, &request);
-        let input = VehiclePlayer::new(request.clone());
-        let latency = Duration::from_millis(80);
+        let (ready, accepted) = watch::channel(false);
+        let input = VehiclePlayer::new(request.clone(), voice.sample_rate, accepted);
+        let output = speech_output(player.start(), config, voice.sample_rate, request.stop.clone());
         let setup = tx.setup_audio(
             latency, voice.stream_type, voice.audio_format, voice.audio_type,
             Some(Box::new(input)), Box::new(output),
         );
-        match tokio::time::timeout(Duration::from_secs(3), setup).await {
+        match tokio::time::timeout_at(deadline, setup).await {
             Ok(Ok(guard)) => {
                 tracing::info!(id, elapsed_ms = ?started.elapsed().as_millis(), "Vehicle speech SETUP accepted");
+                ready.send_replace(true);
                 tokio::select! {
                     () = request.stop.cancelled() => {}
                     () = tokio::time::sleep(Duration::from_secs(20)) => {
                         tracing::warn!(id, "Vehicle speech safety timeout");
                     }
                 }
+                request.stop.cancel();
+                player.stop();
                 drop(guard);
+                drain_audio(tx, latency).await;
+                break;
             }
-            Ok(Err(e)) => tracing::warn!(id, "Vehicle speech SETUP failed: {e}"),
-            Err(_) => tracing::warn!(id, "Vehicle speech SETUP timed out"),
+            Ok(Err(e)) => {
+                tracing::warn!(id, ?voice, "Vehicle speech SETUP failed: {e}");
+                player.stop();
+                available = drain_audio(tx, Duration::ZERO).await;
+            }
+            Err(_) => {
+                // CatPlay still owns the scheduled SETUP until its response arrives.
+                tracing::warn!(id, "Vehicle speech SETUP timed out");
+                request.stop.cancel();
+                player.stop();
+                drain_audio(tx, Duration::ZERO).await;
+                break;
+            }
         }
-        request.stop.cancel();
-        player.stop();
-        tokio::time::sleep(latency + Duration::from_millis(200)).await;
     }
+    request.stop.cancel();
     let _ = main.send(MainAudio::EndVoice).await;
     tracing::info!(id, elapsed_ms = ?started.elapsed().as_millis(), "Vehicle speech released");
     true
@@ -411,28 +451,46 @@ async fn open(
             player.release();
             return None;
         }
-        // A refusal releases it.
+        if action == Action::Restore && (!*playing.borrow() || *output.borrow() != Output::Accessory) {
+            let _ = main_audio.send(MainAudio::Release).await;
+            return None;
+        }
         player.hold(config);
         // Ahead of SETUP, so less of the start is lost.
         let samples = player.start();
-        match tx
-            .setup_audio(
-                LATENCY,
-                config.stream_type,
-                config.audio_format,
-                config.audio_type,
-                None,
-                Box::new(MediaPcmRecorder::new(samples)),
-            )
-            .await
-        {
+        let setup = tx.setup_audio(
+            LATENCY,
+            config.stream_type,
+            config.audio_format,
+            config.audio_type,
+            None,
+            Box::new(MediaPcmRecorder::new(samples)),
+        );
+        let result = if action == Action::Restore {
+            match tokio::time::timeout(Duration::from_secs(3), setup).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!("Music SETUP after voice timed out");
+                    player.stop();
+                    if drain_audio(tx, Duration::ZERO).await && retry {
+                        retry = false;
+                        continue;
+                    }
+                    let _ = main_audio.send(MainAudio::Release).await;
+                    return None;
+                }
+            }
+        } else {
+            setup.await
+        };
+        match result {
             Ok(stream) => {
                 tracing::info!(format = ?config.audio_format, "Media audio stream open");
                 return Some(stream);
             }
             Err(e) => {
                 player.stop();
-                if retry {
+                if retry && drain_audio(tx, Duration::ZERO).await {
                     retry = false;
                     tracing::warn!("Media SETUP after voice failed, rechecking route in 500 ms: {e}");
                     tokio::time::sleep(Duration::from_millis(500)).await;

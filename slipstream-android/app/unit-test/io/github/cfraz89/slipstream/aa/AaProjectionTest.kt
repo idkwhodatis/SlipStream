@@ -25,6 +25,16 @@ class AaProjectionTest {
     }
 
     @Test
+    fun cancelledProjectionCannotOpenInputOnTheNextConnection() {
+        var opened = 0
+        val old = AaProjection(1920, 720, AaResolution.AUTO, DENSITY) { opened++; 42L }
+        assertEquals(42L, old.openVehicleMic(1))
+        old.cancel()
+        assertEquals(0L, old.openVehicleMic(2))
+        assertEquals(1, opened)
+    }
+
+    @Test
     fun oldDialCannotChangeTheNewSessionAfterReopen() {
         val old = AaProjection(1920, 720, AaResolution.HD, DENSITY)
         val connecting = CountDownLatch(1)

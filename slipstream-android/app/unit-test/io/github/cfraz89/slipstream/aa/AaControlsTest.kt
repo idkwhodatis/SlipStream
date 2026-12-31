@@ -1,10 +1,13 @@
 package io.github.cfraz89.slipstream.aa
 
 import android.app.Application
+import android.os.Handler
+import android.os.Looper
 import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.VehicleMicMode
 import io.github.cfraz89.slipstream.aa.proto.Control
+import io.github.cfraz89.slipstream.aa.proto.Media
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.PadSensitivity
 import io.github.cfraz89.slipstream.Mappings
@@ -96,6 +99,85 @@ class AaControlsTest {
         val end = Control.VoiceSessionNotification.parseFrom(byteArrayOf(8, 2))
         assertEquals(Control.VoiceSessionNotification.Status.START, start.status)
         assertEquals(Control.VoiceSessionNotification.Status.END, end.status)
+    }
+
+    private fun micRequest(open: Boolean, window: Int = 8) = AapMessage(
+        Channel.MIC, Media.MsgType.MEDIA_MESSAGE_MICROPHONE_REQUEST_VALUE,
+        Media.MicrophoneRequest.newBuilder().setOpen(open).setMaxUnacked(window).build(),
+    )
+
+    @Test
+    fun micOnlyAcknowledgesOpenOnPcmAndSendsNoSinkStartOrStop() {
+        val wire = mutableListOf<AapMessage>()
+        val closed = mutableListOf<Int>()
+        lateinit var reader: Runnable
+        var reads = 0
+        val mic = AaMicrophone(
+            Handler(Looper.getMainLooper()), { 42L },
+            readPcm = { _, _, samples ->
+                if (++reads == 1) {
+                    samples[0] = 0x1234
+                    320
+                } else -1
+            },
+            closeInput = { _, id -> closed.add(id) },
+            startReader = { reader = it },
+            send = { wire.add(it) },
+        )
+        mic.voiceKey()
+        mic.handle(micRequest(true))
+        assertTrue(wire.isEmpty())
+        reader.run()
+        val response = Media.MsgType.MEDIA_MESSAGE_MICROPHONE_RESPONSE_VALUE
+        assertEquals(listOf(response, Media.MsgType.MEDIA_MESSAGE_DATA_VALUE, response), wire.map { it.type })
+        val started = wire.first().parse(Media.MicrophoneResponse.newBuilder()).build()
+        assertEquals(0, started.status)
+        assertEquals(listOf(started.sessionId), closed)
+        assertEquals(654, wire[1].size)
+        assertEquals(0x34, wire[1].data[14].toInt())
+        assertEquals(0x12, wire[1].data[15].toInt())
+        assertEquals(-7, wire.last().parse(Media.MicrophoneResponse.newBuilder()).build().status)
+    }
+
+    @Test
+    fun closingWhileSetupIsPendingRetiresTheReaderAndTheGrant() {
+        val wire = mutableListOf<AapMessage>()
+        var opens = 0
+        var closes = 0
+        lateinit var reader: Runnable
+        val mic = AaMicrophone(
+            Handler(Looper.getMainLooper()), { opens++; 42L },
+            readPcm = { _, _, _ -> error("stale reader") },
+            closeInput = { _, _ -> closes++ },
+            startReader = { reader = it },
+            send = { wire.add(it) },
+        )
+        mic.voiceKey()
+        mic.handle(micRequest(true))
+        mic.handle(micRequest(false))
+        reader.run()
+        mic.handle(micRequest(true))
+        mic.voiceKey()
+        mic.handle(micRequest(true, 4097))
+        assertEquals(1, opens)
+        assertEquals(1, closes)
+        assertEquals(listOf(-7, 0, -7, -7), wire.map { it.parse(Media.MicrophoneResponse.newBuilder()).build().status })
+        mic.detach()
+        mic.voiceKey()
+        mic.handle(micRequest(true))
+        assertEquals(1, opens)
+    }
+
+    @Test
+    fun aLargeAckWindowRejectsStaleOrOversizedCredits() {
+        val window = MicWindow(8, 64)
+        repeat(64) { assertTrue(window.reserve()) }
+        window.ack(7, 64)
+        window.ack(8, 65)
+        window.ack(8, -1)
+        assertFalse(window.reserve())
+        window.ack(8, 64)
+        assertTrue(window.reserve())
     }
 
     @Test

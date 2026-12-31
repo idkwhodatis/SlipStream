@@ -36,6 +36,7 @@ class AaSession(
     val geometry: AaGeometry,
     val controls: AaControls,
     keyHandler: Handler,
+    openVehicleMic: (Int) -> Long,
     private val watchNight: ((Boolean) -> Unit) -> Runnable,
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
@@ -51,7 +52,7 @@ class AaSession(
     @Volatile var handshook = false
         private set
 
-    internal val microphone = AaMicrophone(keyHandler) { running && handshook && link.sendEncrypted(it) }
+    internal val microphone = AaMicrophone(keyHandler, openVehicleMic) { running && handshook && link.sendEncrypted(it) }
 
     /** Open until the handshake completes or the session ends. */
     private val handshake = CountDownLatch(1)
@@ -104,11 +105,12 @@ class AaSession(
     private fun end() {
         if (!running) return
         running = false
+        // Unblock an in-flight PCM write before waiting for the microphone lock.
+        link.close()
         microphone.detach()
         stopNight?.run()
         stopNight = null
         handshake.countDown()
-        link.close()
         decoder.stop()
         AaLog.i("Session ended")
         onEnded(handshook)
@@ -208,7 +210,7 @@ class AaSession(
                 AaLog.i("Voice session $status")
                 when (status) {
                     Control.VoiceSessionNotification.Status.START -> microphone.voiceKey()
-                    Control.VoiceSessionNotification.Status.END -> microphone.cancel("voice-end")
+                    Control.VoiceSessionNotification.Status.END -> microphone.cancel("voice-end", notify = false)
                     else -> Unit
                 }
             }

@@ -420,11 +420,15 @@ The process restart check does not exercise a phone reboot.
   followed by release and a full press sequence should each trigger one mapped Voice tap.
   In Android Auto the default is Search. Check the selected assistant on the phone.
 - [ ] In the device display settings, Android Auto microphone defaults to Auto. It prefers
-  duplex CarPlay speech recognition, then a compatible vehicle input when speech is not
-  advertised in a supported format. Speech only forbids fallback. Disabled blocks both.
+  duplex CarPlay speech recognition. If unavailable, use a compatible vehicle input.
+  If speech SETUP explicitly fails, Auto can try one other advertised duplex profile
+  after teardown succeeds. A timeout or missing PCM ends the request. Speech only
+  forbids fallback. Disabled blocks both.
   Check persistence after reconnect. There is no phone microphone permission or fallback.
 - [ ] With sound on the vehicle, start Gemini from the wheel and the AA screen. A voice
   key or AA voice start permits one request within eight seconds, for up to 20 seconds.
+  Verify that AA receives a successful microphone response only with the first valid
+  PCM block. Cancel before that block, reconnect and confirm no old input is forwarded.
   Check the negotiated format, SETUP, first PCM delay, RTP underruns, silence, dropped
   frames and AA end reason in the report. These diagnostics do not save microphone samples.
 - [ ] Test music playing, paused, and paused manually during Gemini. Confirm the media

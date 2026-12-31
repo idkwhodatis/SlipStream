@@ -747,7 +747,11 @@ async fn change_main_audio(
             let _ = reply.send(safe);
             return;
         }
-        MainAudio::BeginVoice(reply) => {
+        MainAudio::BeginVoice(reply, stop) => {
+            if stop.is_cancelled() || reply.is_closed() {
+                let _ = reply.send(false);
+                return;
+            }
             if !can_listen(modes, settings) || !take_main_audio(modes, ResourceTransferPriority::UserInitiated) {
                 tracing::info!(?settings, call = ?modes.phone_call, speech = ?modes.speech,
                     screen = ?modes.screen.entity(), "Vehicle mic denied by audio ownership");

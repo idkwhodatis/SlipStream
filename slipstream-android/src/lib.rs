@@ -290,6 +290,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_stopSession(
 ) {
     if let Some(ctl) = session(handle) {
         ctl.cancel.cancel();
+        ctl.microphone.interrupt("session stopping");
     }
 }
 
@@ -303,14 +304,14 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_bridgeSettings(
     idle: jboolean,
 ) {
     if let Some(ctl) = session(handle) {
-        if idle == 0 {
-            ctl.microphone.interrupt("phone audio mode");
-        }
         ctl.settings.send_replace(libslipstream::airplay::BridgeSettings {
             pad_step: threshold.clamp(12, 40),
             auto_kit: auto_kit != 0,
             phone_idle: idle != 0,
         });
+        if idle == 0 {
+            ctl.microphone.interrupt("phone audio mode");
+        }
     }
 }
 
@@ -365,10 +366,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_openVehicleMic(
     _env: JNIEnv, _class: JClass, handle: jlong, id: jint, strict: jboolean,
 ) -> jboolean {
-    session(handle).is_some_and(|ctl| {
-        !ctl.cancel.is_cancelled() && ctl.settings.borrow().phone_idle
-            && ctl.microphone.open(id, strict != 0)
-    }) as jboolean
+    session(handle).is_some_and(|ctl| ctl.open_vehicle_mic(id, strict != 0)) as jboolean
 }
 
 #[unsafe(no_mangle)]
@@ -446,9 +444,6 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_soundOnPhone(
     on_phone: jboolean,
 ) {
     if let Some(ctl) = session(handle) {
-        if on_phone != 0 {
-            ctl.microphone.interrupt("audio routed to phone");
-        }
         ctl.output_to(if on_phone != 0 { Output::Phone } else { Output::Accessory });
     }
 }

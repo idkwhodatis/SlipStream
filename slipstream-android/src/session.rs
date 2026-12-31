@@ -196,6 +196,27 @@ impl SessionCtl {
 
     pub fn output_to(&self, output: Output) {
         self.output.send_if_modified(|was| std::mem::replace(was, output) != output);
+        if output == Output::Phone {
+            self.microphone.interrupt("audio routed to phone");
+        }
+    }
+
+    pub(crate) fn open_vehicle_mic(&self, id: i32, strict: bool) -> bool {
+        // Publish before a concurrent route or mode change can finish interrupting the reader.
+        let settings = self.settings.borrow();
+        let output = self.output.borrow();
+        if !settings.phone_idle || *output != Output::Accessory || self.cancel.is_cancelled() {
+            tracing::info!(id, idle = settings.phone_idle, route = ?*output, "Vehicle mic blocked");
+            return false;
+        }
+        if !self.microphone.open(id, strict) {
+            return false;
+        }
+        if self.cancel.is_cancelled() {
+            self.microphone.close(id);
+            return false;
+        }
+        true
     }
 
     pub fn audio_capture_status(&self, result: Result<(), String>) {

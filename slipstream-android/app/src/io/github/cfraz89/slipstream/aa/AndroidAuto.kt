@@ -106,10 +106,13 @@ object AndroidAuto {
         val choice = DevicePrefs.aaResolution(context)
         val app = context.applicationContext
         projection?.let { close(app, it) }
-        val detected = Session.current?.hasRotary == true
+        val vehicle = Session.current
+        val detected = vehicle?.hasRotary == true
         val controls = DevicePrefs.aaControls(context).resolve(detected)
         AaLog.i("Controls=$controls rotaryDetected=$detected")
-        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls)
+        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls) { id ->
+            vehicle?.openVehicleMic(id) ?: 0L
+        }
         val g = owner.geometry
         val picture = g.picture
         wakeLock = app.getSystemService(PowerManager::class.java)
@@ -330,7 +333,9 @@ object AndroidAuto {
         val g = owner.geometry
         val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
-        started = AaSession(AapLink(socket, context), decoder, g, owner.controls, keys, { emit ->
+        started = AaSession(AapLink(socket, context), decoder, g, owner.controls, keys, { id ->
+            if (session === started) owner.openVehicleMic(id) else 0L
+        }, { emit ->
             AaNight.subscribe(context, keys) { night ->
                 if (session === started) emit(night)
             }
@@ -364,8 +369,7 @@ object AndroidAuto {
     }
 
     internal fun micSettingChanged() {
-        val owner = session ?: return
-        keys.post { if (session === owner) owner.microphone.cancel("settings") }
+        session?.microphone?.settingsChanged()
     }
 
     /** Serialises keys, delayed press actions, night changes and touches. */

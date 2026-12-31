@@ -14,8 +14,8 @@ use crate::airplay::{MediaAudioConfig, MediaPcmRecorder};
 const PERIOD: Duration = Duration::from_millis(20);
 const FRAME: usize = 320;
 
-fn choose(formats: &[AudioFormatStruct]) -> Option<MediaAudioConfig> {
-    for kind in [AudioType::SpeechRecognition, AudioType::Default, AudioType::Compatibility] {
+fn choose(formats: &[AudioFormatStruct], kinds: &[AudioType]) -> Option<MediaAudioConfig> {
+    for &kind in kinds {
         // CatPlay needs a single format common to both directions of this stream.
         for (format, hz) in [
             (AudioFormat::AAC_ELD_24000_MONO, 24_000),
@@ -38,15 +38,33 @@ fn choose(formats: &[AudioFormatStruct]) -> Option<MediaAudioConfig> {
     None
 }
 
+#[derive(Debug)]
+struct Profiles {
+    speech: Option<MediaAudioConfig>,
+    other: Option<MediaAudioConfig>,
+}
+
+impl Profiles {
+    fn select(&self, strict: bool) -> Option<(MediaAudioConfig, Option<MediaAudioConfig>)> {
+        match (self.speech, strict) {
+            (Some(primary), false) => Some((primary, self.other)),
+            (Some(primary), true) => Some((primary, None)),
+            (None, false) => self.other.map(|other| (other, None)),
+            (None, true) => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct VehicleMic {
-    format: Arc<OnceLock<Option<MediaAudioConfig>>>,
+    profiles: Arc<OnceLock<Profiles>>,
     current: watch::Sender<Option<Arc<Request>>>,
 }
 
 pub(crate) struct Request {
     pub id: i32,
     pub format: MediaAudioConfig,
+    pub fallback: Option<MediaAudioConfig>,
     pub stop: CancellationToken,
     send: sync::SyncSender<[i16; FRAME]>,
     read: Mutex<sync::Receiver<[i16; FRAME]>>,
@@ -54,27 +72,26 @@ pub(crate) struct Request {
 
 impl VehicleMic {
     pub(crate) fn subscribe(&self, formats: &[AudioFormatStruct]) -> watch::Receiver<Option<Arc<Request>>> {
-        let selected = self.format.get_or_init(|| choose(formats));
+        let selected = self.profiles.get_or_init(|| Profiles {
+            speech: choose(formats, &[AudioType::SpeechRecognition]),
+            other: choose(formats, &[AudioType::Default, AudioType::Compatibility]),
+        });
         tracing::info!(?selected, "Vehicle microphone duplex capability");
         self.current.subscribe()
     }
 
     pub fn open(&self, id: i32, strict: bool) -> bool {
-        let Some(format) = self.format.get().copied().flatten() else {
-            tracing::warn!(id, "Vehicle microphone unavailable: no duplex format or session");
+        let Some((format, fallback)) = self.profiles.get().and_then(|p| p.select(strict)) else {
+            tracing::warn!(id, strict, "Vehicle microphone unavailable: no duplex format or session");
             return false;
         };
-        if strict && format.audio_type != AudioType::SpeechRecognition {
-            tracing::warn!(id, "Vehicle speech channel unavailable");
-            return false;
-        }
         if self.current.receiver_count() == 0 {
             tracing::warn!(id, "Vehicle microphone unavailable: media route inactive");
             return false;
         }
         let (send, read) = sync::sync_channel(4);
         let request = Arc::new(Request {
-            id, format, stop: CancellationToken::new(), send, read: Mutex::new(read),
+            id, format, fallback, stop: CancellationToken::new(), send, read: Mutex::new(read),
         });
         if let Some(old) = self.current.send_replace(Some(request)) {
             old.stop.cancel();
@@ -172,12 +189,14 @@ pub(crate) struct VehiclePlayer {
     source: Arc<Mutex<Option<AudioSourceBox<i16>>>>,
     task: Option<JoinHandle<()>>,
     runtime: tokio::runtime::Handle,
+    rate: u32,
+    accepted: watch::Receiver<bool>,
 }
 
 impl VehiclePlayer {
-    pub(crate) fn new(request: Arc<Request>) -> Self {
+    pub(crate) fn new(request: Arc<Request>, rate: u32, accepted: watch::Receiver<bool>) -> Self {
         Self {
-            request, source: Arc::default(), task: None, runtime: tokio::runtime::Handle::current(),
+            request, rate, accepted, source: Arc::default(), task: None, runtime: tokio::runtime::Handle::current(),
         }
     }
 }
@@ -194,8 +213,16 @@ impl AudioPlayer for VehiclePlayer {
         self.stop(false);
         let source = self.source.clone();
         let req = self.request.clone();
+        let hz = self.rate;
+        let mut accepted = self.accepted.clone();
         self.task = Some(self.runtime.spawn(async move {
-            let hz = req.format.sample_rate;
+            // The UDP listener is bound before RTSP has accepted the duplex stream.
+            tokio::select! {
+                () = req.stop.cancelled() => return,
+                result = accepted.wait_for(|ready| *ready) => {
+                    if result.is_err() { return; }
+                }
+            }
             let mut converter = Converter::new(hz, 16_000, 1, 20);
             let mut input = vec![0i16; (hz / 50) as usize];
             let mut tick = tokio::time::interval(PERIOD);
@@ -218,6 +245,9 @@ impl AudioPlayer for VehiclePlayer {
                     }
                 } else {
                     consecutive = 0;
+                }
+                if frames == 0 && !ok {
+                    continue;
                 }
                 let mut out = [0i16; FRAME];
                 if hz == 16_000 { out.copy_from_slice(&input); } else { converter.convert(&input, &mut out); }
@@ -244,10 +274,8 @@ impl Drop for VehiclePlayer {
 
 /// Keep the playback mix held at its original rate while Gemini uses the duplex channel.
 pub(crate) fn speech_output(
-    mut rx: mpsc::Receiver<Vec<i16>>, media: MediaAudioConfig, voice: &Request,
+    mut rx: mpsc::Receiver<Vec<i16>>, media: MediaAudioConfig, target: u32, stop: CancellationToken,
 ) -> MediaPcmRecorder {
-    let target = voice.format.sample_rate;
-    let stop = voice.stop.clone();
     let (tx, converted) = mpsc::channel(8);
     tokio::spawn(async move {
         let mut converter = Converter::new(media.sample_rate, target, media.channels.into(), 10);
@@ -259,7 +287,10 @@ pub(crate) fn speech_output(
             let Some(samples) = samples else { break };
             let mut frame = vec![0i16; (target / 100) as usize];
             converter.convert(&samples, &mut frame);
-            if tx.send(frame).await.is_err() { break; }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                sent = tx.send(frame) => if sent.is_err() { break; },
+            }
         }
     });
     MediaPcmRecorder::new(converted)
@@ -280,11 +311,18 @@ mod tests {
 
     #[test]
     fn autokit_prefers_speech_even_when_other_inputs_appear_first() {
-        let selected = choose(&[
+        let mic = VehicleMic::default();
+        let requests = mic.subscribe(&[
             duplex(AudioType::Compatibility, AudioFormat::PCM_24000_MONO),
             duplex(AudioType::Default, AudioFormat::AAC_ELD_16000_MONO),
             duplex(AudioType::SpeechRecognition, AudioFormat::AAC_ELD_24000_MONO),
-        ]).unwrap();
+        ]);
+        assert!(mic.open(1, false));
+        let primary = requests.borrow().as_ref().unwrap().clone();
+        let selected = primary.format;
+        assert_eq!(primary.fallback.unwrap().audio_type, AudioType::Default);
+        assert!(mic.open(2, true));
+        assert!(requests.borrow().as_ref().unwrap().fallback.is_none());
         assert_eq!(selected.audio_type, AudioType::SpeechRecognition);
         assert_eq!(selected.sample_rate, 24_000);
         assert_eq!(selected.channels, 1);
@@ -296,7 +334,9 @@ mod tests {
         output.audio_input_formats = None;
         let mut mismatch = duplex(AudioType::Default, AudioFormat::PCM_16000_MONO);
         mismatch.audio_output_formats = Some(AudioFormat::PCM_24000_MONO);
-        assert!(choose(&[duplex(AudioType::Telephony, AudioFormat::PCM_16000_MONO), output, mismatch]).is_none());
+        let mic = VehicleMic::default();
+        let _requests = mic.subscribe(&[duplex(AudioType::Telephony, AudioFormat::PCM_16000_MONO), output, mismatch]);
+        assert!(!mic.open(1, false));
     }
 
     #[test]
@@ -322,6 +362,24 @@ mod tests {
         mic.close(3);
         assert!(current.stop.is_cancelled());
         assert_eq!(mic.read(3, &mut out), -1);
+    }
+
+    #[test]
+    fn interrupt_discards_queued_audio_without_poisoning_the_next_open() {
+        let mic = VehicleMic::default();
+        let requests = mic.subscribe(&[duplex(AudioType::Compatibility, AudioFormat::PCM_16000_MONO)]);
+        assert!(mic.open(1, false));
+        let req = requests.borrow().as_ref().unwrap().clone();
+        req.send.try_send([77; FRAME]).unwrap();
+        mic.interrupt("call");
+        assert!(req.stop.is_cancelled());
+        let mut out = [0; FRAME];
+        assert_eq!(mic.read(1, &mut out), -1);
+        assert_eq!(out, [0; FRAME]);
+        assert!(mic.open(2, false));
+        assert!(!requests.borrow().as_ref().unwrap().stop.is_cancelled());
+        drop(requests);
+        assert!(!mic.open(3, false));
     }
 
     #[test]
