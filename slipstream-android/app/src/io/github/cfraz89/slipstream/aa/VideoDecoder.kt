@@ -26,7 +26,15 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
     private var output: Thread? = null
     @Volatile private var running = false
     @Volatile private var lastInputMs = 0L
+    @Volatile private var lastRenderedMs = 0L
+    @Volatile private var rendered = 0L
     private var startNs = 0L
+
+    internal fun progress(): String {
+        val now = SystemClock.elapsedRealtime()
+        fun age(at: Long) = if (at == 0L) "none" else (now - at).coerceAtLeast(0L).toString()
+        return "AA decoded=$rendered inputAgeMs=${age(lastInputMs)} outputAgeMs=${age(lastRenderedMs)}"
+    }
 
     /** After a lost fragment or a stall. */
     var onNeedKeyframe: (() -> Unit)? = null
@@ -185,6 +193,8 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
                     // On the relay's clock, or the encoder drops it as older than the redraws.
                     c.releaseOutputBuffer(index, System.nanoTime())
                     lastOutputMs = SystemClock.elapsedRealtime()
+                    lastRenderedMs = lastOutputMs
+                    rendered++
                 }
             } catch (e: IllegalStateException) {
                 if (running) AaLog.w("Decoder output failed: ${e.message}")

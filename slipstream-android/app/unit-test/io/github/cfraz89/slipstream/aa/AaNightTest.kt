@@ -73,6 +73,19 @@ class AaNightTest {
     }
 
     @Test
+    fun refreshRepeatsVehicleDayOnceAndRespectsSubscriptionLifetime() {
+        AaNight.vehicle(false)
+        subscribe()
+        checkEvents(false)
+        AaNight.refresh()
+        AaNight.vehicle(false)
+        checkEvents(false, false)
+        AaNight.refresh()
+        current?.run()
+        checkEvents(false, false)
+    }
+
+    @Test
     fun replacementGetsInitialStateAndOldCallbacksCannotReachIt() {
         val old = subscribe()
         checkEvents(true)

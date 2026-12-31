@@ -91,6 +91,7 @@ impl Default for BridgeSettings {
 pub struct AirPlayConnection {
     pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
+    pub resync: Arc<tokio::sync::Notify>,
     tx: AirPlayTransmitterProxyRef,
     night: watch::Sender<Option<bool>>,
     pub width: u32,
@@ -121,11 +122,13 @@ fn accessory_night(info: &catplay_carplay::msg::InfoMessageResponse) -> watch::S
     watch::Sender::new(info.night_mode.as_ref().map(|value| value.to_bool()))
 }
 
-fn update_night(night: &watch::Sender<Option<bool>>, mode: &CommandSetNightMode) {
+fn update_night(night: &watch::Sender<Option<bool>>, mode: &CommandSetNightMode) -> bool {
     let value = mode.night_mode;
-    if night.send_if_modified(|current| current.replace(value) != Some(value)) {
+    let changed = night.send_if_modified(|current| current.replace(value) != Some(value));
+    if changed {
         tracing::info!(night = value, "Accessory setNightMode");
     }
+    changed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +301,7 @@ pub async fn connect_airplay(
     Ok(AirPlayConnection {
         microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
+        resync: Default::default(),
         night: accessory_night(info),
         tx,
         width,
@@ -365,6 +369,29 @@ fn can_send(queued: usize, synced: bool, keyframe: bool) -> bool {
     if synced { queued < 3 } else { keyframe && queued <= 1 }
 }
 
+// A burst can put the next deadline ahead of the target. Re-anchoring directly
+// to the target can reverse the media clock the receiver uses to present frames.
+fn presentation_time(
+    now: std::time::Instant,
+    previous: Option<std::time::Instant>,
+    period: Duration,
+    latency: Duration,
+    auto_kit: bool,
+) -> std::time::Instant {
+    let target = now + latency;
+    let Some(last) = previous else { return target };
+    let next = last + period;
+    if !auto_kit {
+        return if next > now && next <= target + Duration::from_millis(200) { next } else { target };
+    }
+    if next <= now {
+        return target;
+    }
+    let tolerance = Duration::from_millis(20);
+    next.clamp(now + latency.saturating_sub(tolerance), target + tolerance)
+        .max(last + Duration::from_millis(1))
+}
+
 pub async fn run_video_stream(
     conn: AirPlayConnection,
     codec: VideoCodec,
@@ -378,6 +405,7 @@ pub async fn run_video_stream(
     let AirPlayConnection {
         microphone,
         settings,
+        resync,
         tx,
         night,
         width,
@@ -408,13 +436,14 @@ pub async fn run_video_stream(
     let requests = microphone.subscribe(&tx.info_cached().audio_formats);
     let (main_audio_tx, main_audio_rx) = mpsc::channel(1);
     let (interruption_tx, interruption_rx) = mpsc::unbounded_channel();
+    let auto_kit = settings.borrow().auto_kit;
     let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
     let _cmd_guard = abort_on_drop(tokio::spawn(handle_accessory_commands(
         tx.clone(),
         modes,
         main_audio_rx,
         interruption_tx,
-        AccessoryInputs { touch_tx, key_tx, settings, microphone },
+        AccessoryInputs { touch_tx, key_tx, settings, microphone, resync },
         refresh_tx,
         night,
         tunnel,
@@ -467,8 +496,8 @@ pub async fn run_video_stream(
     // into the past, which accessories reject, or too far ahead.
     let fps = if max_fps == 0 { 30 } else { max_fps };
     let frame_dur = Duration::from_nanos(1_000_000_000 / fps as u64);
-    const AHEAD_LIMIT: Duration = Duration::from_millis(200);
-    let mut next_pts: Option<std::time::Instant> = None;
+    let mut last_pts = None;
+    let mut min_lead = Duration::MAX;
 
     let mut pending = Some(first_frame);
     loop {
@@ -496,23 +525,22 @@ pub async fn run_video_stream(
             dropped_full += 1;
             sent_keyframe = false;
         }
-        if send && is_keyframe {
-            refresh.pending = false;
-        } else if refresh.due(clock.elapsed(), queued, requested || !sent_keyframe)
-            && keyframe_tx.try_send(()).is_ok()
+        let configured = is_keyframe && encoded.config.is_some();
+        refresh.pending |= requested || (!send && configured);
+        if !(send && configured)
+            && refresh.due(clock.elapsed(), queued, !sent_keyframe && !is_keyframe)
         {
-            forced += 1;
+            if keyframe_tx.try_send(()).is_ok() {
+                forced += 1;
+            } else {
+                refresh.pending = true;
+            }
         }
         if !send {
             continue;
         }
 
-        let ideal = now + latency;
-        let pts_instant = match next_pts {
-            Some(t) if t > now && t <= ideal + AHEAD_LIMIT => t,
-            _ => ideal,
-        };
-        next_pts = Some(pts_instant + frame_dur);
+        let pts_instant = presentation_time(now, last_pts, frame_dur, latency, auto_kit);
 
         let frame = EncodedVideoFrame {
             pts: Pts(pts_instant),
@@ -543,10 +571,17 @@ pub async fn run_video_stream(
             if sent_keyframe {
                 tracing::warn!("Screen frame rejected: {err}");
             }
+            refresh.pending |= configured;
             sent_keyframe = false;
         } else {
             last_progress = std::time::Instant::now();
+            last_pts = Some(pts_instant);
+            min_lead = min_lead.min(pts_instant.saturating_duration_since(last_progress));
             frames_sent += 1;
+            if configured {
+                refresh.pending = false;
+                tracing::info!(frames_sent, queued, "Configured keyframe queued");
+            }
             sent_keyframe = true;
         }
 
@@ -555,11 +590,13 @@ pub async fn run_video_stream(
             let sent = frames_sent - frames_at_last_heartbeat;
             let rate = sent as f64 / elapsed.as_secs_f64();
             tracing::info!(
+                min_lead_ms = min_lead.as_millis() as u64, auto_kit,
                 "Streaming heartbeat: {rate:.1} fps ({sent} frames / {:.1}s), last frame {data_len} bytes, target {fps} fps, {dropped_full} dropped to backpressure, {forced} refreshes",
                 elapsed.as_secs_f64()
             );
             last_heartbeat = std::time::Instant::now();
             frames_at_last_heartbeat = frames_sent;
+            min_lead = Duration::MAX;
         }
     }
 
@@ -695,6 +732,32 @@ fn take_screen(modes: &mut ResourceController) {
             ResourceConstraint::Anytime,
             ResourceConstraint::Anytime,
         ));
+    }
+}
+
+async fn assert_requested_screen(tx: &AirPlayTransmitterProxyRef, modes: &mut ResourceController) -> bool {
+    let mut proposed = *modes;
+    take_screen(&mut proposed);
+    if proposed.screen.entity() != EntityEnum::Controller {
+        tracing::warn!("Screen unavailable for projection");
+        return false;
+    }
+    if let Err(e) = tx.assert_modes(proposed.serialize_to_state()).await {
+        tracing::warn!(?e, "Couldn't take the screen back");
+        return false;
+    }
+    *modes = proposed;
+    true
+}
+
+fn refresh_projection(
+    refresh: &mpsc::Sender<()>,
+    modes: &ResourceController,
+    settings: BridgeSettings,
+    reason: &'static str,
+) {
+    if settings.auto_kit && modes.screen.entity() == EntityEnum::Controller && refresh.try_send(()).is_ok() {
+        tracing::info!(reason, "Requested projection keyframe with codec configuration");
     }
 }
 
@@ -848,6 +911,7 @@ struct AccessoryInputs {
     touch_tx: mpsc::Sender<TouchEvent>,
     key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
     settings: watch::Receiver<BridgeSettings>,
+    resync: Arc<tokio::sync::Notify>,
 }
 
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
@@ -864,7 +928,7 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
-    let AccessoryInputs { touch_tx, key_tx, settings, microphone } = inputs;
+    let AccessoryInputs { touch_tx, key_tx, settings, microphone, resync } = inputs;
     let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
         .filter(|d| crate::hid::is_touchscreen(d.hid_descriptor.as_ref()))
         .map(|d| (d.uuid.to_ascii_lowercase(), [false; 2]))
@@ -892,12 +956,31 @@ async fn handle_accessory_commands(
     let mut lent = None;
     let mut last_check: Option<std::time::Instant> = None;
     let mut audio_taken = false;
+    let mut last_resync: Option<std::time::Instant> = None;
     loop {
         let mut cmd = tokio::select! {
             cmd = tx.pop_command() => match cmd {
                 Some(cmd) => cmd,
                 None => break,
             },
+            () = resync.notified() => {
+                let current = *settings.borrow();
+                if !current.auto_kit || modes.screen.entity() != EntityEnum::Controller
+                    || last_resync.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                {
+                    tracing::info!("Manual refresh skipped (screen or cooldown)");
+                    continue;
+                }
+                last_resync = Some(std::time::Instant::now());
+                let _ = refresh_tx.try_send(());
+                let audio = recovery_allowed(&modes, current)
+                    && modes.main_audio.entity() == EntityEnum::Controller;
+                tracing::info!(audio, "Manual projection refresh");
+                if audio {
+                    let _ = interruptions.send(Interruption::RefreshMedia);
+                }
+                continue;
+            }
             Some(request) = main_audio.recv() => {
                 let current = *settings.borrow();
                 change_main_audio(&tx, &mut modes, &mut lent, request, current).await;
@@ -910,11 +993,18 @@ async fn handle_accessory_commands(
         match cmd.command() {
             Command::ChangeModes(change) => {
                 let before = modes.main_audio.state();
+                let screen = modes.screen.entity();
                 let priority = change.resources.iter().find(|r| r.resource_id == ResourceID::MainAudio)
                     .and_then(|r| r.transfer_priority);
                 let resp = modes.process_request_to_response(change);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
+                }
+                tracing::info!(from_screen = ?screen, to_screen = ?modes.screen.entity(),
+                    from_audio = ?before, to_audio = ?modes.main_audio.state(), call = ?modes.phone_call,
+                    speech = ?modes.speech, navigation = ?modes.turn_by_turn, "Accessory modes");
+                if screen != EntityEnum::Controller {
+                    refresh_projection(&refresh_tx, &modes, *settings.borrow(), "screen returned");
                 }
                 if !can_listen(&modes, *settings.borrow()) || modes.main_audio.entity() != EntityEnum::Controller {
                     microphone.interrupt("accessory ownership");
@@ -939,8 +1029,11 @@ async fn handle_accessory_commands(
                 }
             }
             Command::SetNightMode(mode) => {
-                update_night(&night, mode);
+                let changed = update_night(&night, mode);
                 cmd.respond_ok();
+                if changed {
+                    refresh_projection(&refresh_tx, &modes, *settings.borrow(), "day/night");
+                }
             }
             Command::ForceKeyFrame(_) => {
                 let _ = refresh_tx.try_send(());
@@ -1006,10 +1099,10 @@ async fn handle_accessory_commands(
                     cmd.respond_ok();
                     if trigger {
                         if modes.screen.entity() != EntityEnum::Controller {
-                            take_screen(&mut modes);
-                            if let Err(e) = tx.assert_modes(modes.serialize_to_state()).await {
-                                tracing::warn!(?e, "Voice requested but screen unavailable");
+                            if !assert_requested_screen(&tx, &mut modes).await {
+                                continue;
                             }
+                            refresh_projection(&refresh_tx, &modes, *settings.borrow(), "voice return");
                         }
                         if let Some(keys) = &key_tx {
                             if let Ok(slots) = keys.try_reserve_many(2) {
@@ -1026,11 +1119,7 @@ async fn handle_accessory_commands(
                 // From the accessory's UI: a press brings CarPlay back, holding also opens the assistant.
                 if modes.screen.entity() != EntityEnum::Controller {
                     cmd.respond_ok();
-                    take_screen(&mut modes);
-                    if let Err(e) = tx.assert_modes(modes.serialize_to_state()).await {
-                        tracing::warn!(?e, "Couldn't take the screen back");
-                    }
-                    voice_screen_taken = true;
+                    voice_screen_taken = assert_requested_screen(&tx, &mut modes).await;
                     continue;
                 }
                 if voice_screen_taken {
@@ -1053,15 +1142,16 @@ async fn handle_accessory_commands(
                 }
                 cmd.respond_ok();
             }
-            Command::RequestUI(ui) => {
-                tracing::info!(url = ?ui.url, "Accessory asked for CarPlay back");
+            Command::RequestUI(_) => {
+                tracing::info!(screen = ?modes.screen.entity(), "Accessory asked for CarPlay back");
                 cmd.respond_ok();
-                take_screen(&mut modes);
-                if let Err(e) = tx.assert_modes(modes.serialize_to_state()).await {
-                    tracing::warn!(?e, "Couldn't take the screen back");
-                } else if audio_taken && recovery_allowed(&modes, *settings.borrow()) {
-                    audio_taken = false;
-                    let _ = interruptions.send(Interruption::ProjectionVisible);
+                if assert_requested_screen(&tx, &mut modes).await {
+                    let current = *settings.borrow();
+                    refresh_projection(&refresh_tx, &modes, current, "RequestUI");
+                    if audio_taken && recovery_allowed(&modes, current) {
+                        audio_taken = false;
+                        let _ = interruptions.send(Interruption::ProjectionVisible);
+                    }
                 }
             }
             _ => cmd.respond_ok(),
@@ -1161,6 +1251,55 @@ mod tests {
     }
 
     #[test]
+    fn autokit_preserves_playout_lead_below_the_advertised_rate() {
+        let origin = std::time::Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / 30);
+        let latency = Duration::from_millis(100);
+        let mut last = None;
+        for i in 0..280 {
+            let now = origin + Duration::from_nanos(i * 1_000_000_000 / 28);
+            let pts = presentation_time(now, last, period, latency, true);
+            assert!((Duration::from_millis(80)..=latency).contains(&(pts - now)));
+            if let Some(previous) = last {
+                assert!((pts - previous) <= Duration::from_millis(36));
+            }
+            last = Some(pts);
+        }
+    }
+
+    #[test]
+    fn autokit_keeps_bursts_monotonic_and_reanchors_after_pauses() {
+        let mut now = std::time::Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / 30);
+        let latency = Duration::from_millis(100);
+        let mut last = presentation_time(now, None, period, latency, true);
+        for ms in [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 80, 33, 34, 33, 400] {
+            now += Duration::from_millis(ms);
+            let pts = presentation_time(now, Some(last), period, latency, true);
+            assert!(pts > last);
+            assert!((80..=120).contains(&(pts - now).as_millis()));
+            last = pts;
+        }
+        assert_eq!(last, now + latency);
+    }
+
+    #[test]
+    fn projection_refresh_is_coalesced_and_requires_the_autokit_screen() {
+        let mut modes = ResourceController::default();
+        let active = BridgeSettings { auto_kit: true, ..Default::default() };
+        let (tx, mut rx) = mpsc::channel(1);
+        refresh_projection(&tx, &modes, BridgeSettings::default(), "other device");
+        assert!(rx.try_recv().is_err());
+        refresh_projection(&tx, &modes, active, "day/night");
+        refresh_projection(&tx, &modes, active, "RequestUI");
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
+        modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        refresh_projection(&tx, &modes, active, "day/night");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn recovery_respects_calls_speech_and_screen_ownership() {
         let mut modes = ResourceController::default();
         let active = BridgeSettings { auto_kit: true, phone_idle: true, ..Default::default() };
@@ -1204,6 +1343,15 @@ mod tests {
         assert!(!refresh.due(Duration::from_secs(6), 3, true));
         assert!(refresh.due(Duration::from_secs(7), 1, false));
         assert!(!refresh.due(Duration::from_secs(8), 0, false));
+    }
+
+    #[test]
+    fn pending_refresh_survives_cooldown_and_waits_for_drain() {
+        let mut refresh = Refresh::default();
+        assert!(refresh.due(Duration::ZERO, 0, true));
+        assert!(!refresh.due(Duration::from_millis(100), 0, true));
+        assert!(!refresh.due(Duration::from_millis(500), 2, false));
+        assert!(refresh.due(Duration::from_millis(501), 0, false));
     }
 
     #[test]

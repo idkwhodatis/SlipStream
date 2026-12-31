@@ -76,6 +76,9 @@ object Native {
     ): Long
 
     @JvmStatic
+    external fun refreshProjection(handle: Long)
+
+    @JvmStatic
     external fun bridgeSettings(handle: Long, threshold: Int, autoKit: Boolean, idle: Boolean)
 
     @JvmStatic

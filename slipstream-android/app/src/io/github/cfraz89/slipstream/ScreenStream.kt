@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import io.github.cfraz89.slipstream.aa.AndroidAuto
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -355,7 +356,7 @@ class ScreenStream(
         val thermal = context.getSystemService(PowerManager::class.java).currentThermalStatus
         Reports.log(
             "Stream: ${stats.take(SystemClock.uptimeMillis())}; ${Shell.workload() ?: "no shell display"}; " +
-                "thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
+                "${AndroidAuto.videoProgress()} thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
                 if (memory.lowMemory) ", low" else "",
         )
     }

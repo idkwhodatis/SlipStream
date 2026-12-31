@@ -368,6 +368,15 @@ object AndroidAuto {
         return true
     }
 
+    internal fun videoProgress(): String = session?.videoProgress().orEmpty()
+
+    internal fun refreshVideo() {
+        val owner = session ?: return
+        keys.post {
+            if (session === owner && owner.handshook) owner.refreshVideo()
+        }
+    }
+
     internal fun micSettingChanged() {
         session?.microphone?.settingsChanged()
     }

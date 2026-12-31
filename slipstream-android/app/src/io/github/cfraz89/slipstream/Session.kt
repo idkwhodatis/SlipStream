@@ -69,10 +69,25 @@ class Session(
         sendBridgeSettings()
     }
 
+    private var lastRefreshMs: Long? = null
+    val canRefresh get() = streamed && isAutoKit
+    private val isAutoKit get() = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
+
+    fun refreshProjection() {
+        val owner = handle
+        if (current !== this || !canRefresh || owner == 0L) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastRefreshMs?.let { now - it < 5_000L } == true) return
+        lastRefreshMs = now
+        Log.i(TAG, "Refresh A/V requested")
+        AaNight.refresh()
+        if (manager.mode == AudioManager.MODE_NORMAL) AndroidAuto.refreshVideo()
+        Native.refreshProjection(owner)
+    }
+
     private fun sendBridgeSettings() {
         val step = DevicePrefs.sensitivity(context, socket.remoteDevice.address).threshold
-        val autoKit = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
-        Native.bridgeSettings(handle, step, autoKit, manager.mode == AudioManager.MODE_NORMAL)
+        Native.bridgeSettings(handle, step, isAutoKit, manager.mode == AudioManager.MODE_NORMAL)
     }
     @Volatile private var touch: Touch? = null
     @Volatile private var identity: DeviceIdentity? = null

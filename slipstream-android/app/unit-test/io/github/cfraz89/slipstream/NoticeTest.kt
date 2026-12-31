@@ -19,6 +19,17 @@ class NoticeTest {
     }
 
     @Test
+    fun onlyAnActiveProjectionOffersRefresh() {
+        val status = Status("Connected")
+        val active = Notice.of(true, app, status, canRefresh = true) { error("home") }
+        assertEquals(listOf(NoticeAction.REFRESH_AV, NoticeAction.DISCONNECT), active.actions)
+        val idle = Notice.of(false, app, status, canRefresh = true) {
+            HomeState(HomeMode.WAITING, "Ready", null)
+        }
+        assertEquals(listOf(NoticeAction.STOP), idle.actions)
+    }
+
+    @Test
     fun outsideASessionItMirrorsHome() {
         val home = HomeState(HomeMode.WAITING, "Setup needed", "A\nB")
         assertEquals(Notice("Setup needed", "A\nB", listOf(NoticeAction.STOP)), notice(home))

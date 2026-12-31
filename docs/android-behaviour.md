@@ -404,6 +404,18 @@ The process restart check does not exercise a phone reboot.
 
 ### AutoKit projection checks
 
+- [ ] On AutoKit, check that the stream heartbeat reports the minimum playout lead.
+  Compare AA decoder output, queued keyframes and RTP output with receiver feedback.
+  A still AA screen may have no new pictures while the relay keeps encoding.
+- [ ] While parked, switch back to projection and toggle the lights. With the screen
+  granted, a return or a changed night reading requests a configured keyframe.
+  Compare receiver feedback, AA NIGHT write result and visible changes separately.
+- [ ] Expand the connected AutoKit notification and tap Refresh A/V. Repeat the current
+  NIGHT value, refresh AA video focus when idle and request a configured keyframe.
+  Only reopen playing media if still
+  routed to the device and granted. Expect a brief gap. Confirm that a second tap within
+  five seconds leaves the streams alone and that calls, speech and paused music stay put.
+
 - [ ] Keep the native picture and run a static map, then navigation. A burst of refresh
   requests shares a 500 ms minimum interval with recovery after dropped frames. After a
   drop, wait for the queue to drain and a new keyframe before forwarding deltas.

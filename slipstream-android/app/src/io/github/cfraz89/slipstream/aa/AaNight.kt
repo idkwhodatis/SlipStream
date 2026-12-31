@@ -16,6 +16,11 @@ internal object AaNight {
         active?.publish()
     }
 
+    @Synchronized
+    fun refresh() {
+        active?.publish(force = true)
+    }
+
     /** Each NIGHT request gets the current state, then just changes, off the main thread. */
     @Synchronized
     fun subscribe(context: Context, worker: Handler, emit: (Boolean) -> Unit): Runnable {
@@ -46,9 +51,9 @@ internal object AaNight {
 
         override fun onLowMemory() = Unit
 
-        fun publish() {
+        fun publish(force: Boolean = false) {
             val night = overrideNight ?: phoneNight
-            if (last == night) return
+            if (!force && last == night) return
             last = night
             worker.post { if (active === this) emit(night) }
         }

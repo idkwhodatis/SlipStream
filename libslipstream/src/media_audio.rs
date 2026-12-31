@@ -58,6 +58,7 @@ pub(crate) enum Interruption {
     Taken,
     CheckPlayback,
     ProjectionVisible,
+    RefreshMedia,
     Borrowed,
     Returned,
 }
@@ -118,6 +119,7 @@ enum Action {
     Open,
     Reopen,
     Restore,
+    Drain,
     Close,
     Pause,
     Resume,
@@ -151,6 +153,7 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
         (Phase::Restoring | Phase::VoiceBorrowed, Event::Accessory(Interruption::CheckPlayback)) => {
             (Phase::Checking, &[Close])
         }
+        (Phase::Open, Event::Accessory(Interruption::RefreshMedia)) => (Phase::Restoring, &[Action::Drain]),
         (Phase::Open, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Checking, &[Close]),
         (Phase::Lingering, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Closed, &[Close]),
         (Phase::Closed, Event::Accessory(Interruption::ProjectionVisible)) => (Phase::Checking, &[]),
@@ -213,6 +216,8 @@ pub(crate) async fn run(
             tokio::select! {
                 biased;
                 interruption = interruptions.recv() => match interruption {
+                    Some(Interruption::RefreshMedia) if !*playing.borrow()
+                        || *output.borrow() != Output::Accessory || requests.borrow().is_some() => continue,
                     Some(Interruption::ProjectionVisible) if !*playing.borrow() => continue,
                     Some(interruption) => Event::Accessory(interruption),
                     None => return,
@@ -297,10 +302,19 @@ pub(crate) async fn run(
                 Action::Open | Action::Reopen | Action::Restore => {
                     stream = open(&tx, &config, player.as_ref(), &main_audio, *action, &playing, &output).await;
                     if *action == Action::Restore {
-                        tracing::info!(restored = stream.is_some(), "Music stream after voice");
+                        tracing::info!(restored = stream.is_some(), "Music stream restored");
                     }
                     if stream.is_none() {
                         phase = Phase::Closed;
+                    }
+                }
+                Action::Drain => {
+                    player.stop();
+                    drop(stream.take());
+                    if !drain_audio(&tx, LATENCY).await && !drain_audio(&tx, Duration::ZERO).await {
+                        tracing::warn!("Manual audio refresh stopped before SETUP. Pause and resume playback to retry.");
+                        phase = Phase::Closed;
+                        let _ = main_audio.send(MainAudio::Release).await;
                     }
                 }
                 Action::Close => {
@@ -470,7 +484,7 @@ async fn open(
             match tokio::time::timeout(Duration::from_secs(3), setup).await {
                 Ok(result) => result,
                 Err(_) => {
-                    tracing::warn!("Music SETUP after voice timed out");
+                    tracing::warn!("Music restore SETUP timed out");
                     player.stop();
                     if drain_audio(tx, Duration::ZERO).await && retry {
                         retry = false;
@@ -492,7 +506,7 @@ async fn open(
                 player.stop();
                 if retry && drain_audio(tx, Duration::ZERO).await {
                     retry = false;
-                    tracing::warn!("Media SETUP after voice failed, rechecking route in 500 ms: {e}");
+                    tracing::warn!("Media restore SETUP failed, rechecking route in 500 ms: {e}");
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     continue;
                 }
@@ -539,6 +553,22 @@ mod tests {
             done.extend(actions);
             (phase, done)
         })
+    }
+
+    #[test]
+    fn manual_refresh_only_drains_open_media_and_never_sends_play() {
+        let refresh = Event::Accessory(Interruption::RefreshMedia);
+        assert_eq!(after(&[Event::Playing, refresh, refresh, Event::Recover]),
+            (Phase::Open, vec![Action::Open, Action::Drain, Action::Restore]));
+        assert_eq!(after(&[Event::Playing, refresh, TAKEN]),
+            (Phase::Closed, vec![Action::Open, Action::Drain, Action::Close]));
+        for phase in [Phase::Closed, Phase::OnPhone, Phase::Borrowed { resume: true },
+            Phase::Checking, Phase::Restoring, Phase::VoiceBorrowed, Phase::Lingering]
+        {
+            let (next, actions) = step(phase, refresh);
+            assert_eq!(next, phase);
+            assert!(actions.is_empty());
+        }
     }
 
     const TAKEN: Event = Event::Accessory(Interruption::Taken);

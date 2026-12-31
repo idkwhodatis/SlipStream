@@ -13,14 +13,19 @@ enum class HomeAction(val label: String, val icon: Int?) {
 /** The phone remote's home outside a session; the service notification mirrors it. [action] is what it offers. */
 data class HomeState(val mode: HomeMode, val headline: String, val hint: String?, val action: HomeAction? = null)
 
-enum class NoticeAction { DISCONNECT, USE_SLIPSTREAM, RETRY, STOP }
+enum class NoticeAction { REFRESH_AV, DISCONNECT, USE_SLIPSTREAM, RETRY, STOP }
 
 /** The service notification's content. */
 data class Notice(val title: CharSequence, val text: String?, val actions: List<NoticeAction>) {
     companion object {
         /** In a session, [app]'s name over the [status]; otherwise [home]'s headline and hint, or the status while it loads. */
-        fun of(session: Boolean, app: CharSequence, status: Status, home: () -> HomeState): Notice {
-            if (session) return Notice(app, status.text, listOf(NoticeAction.DISCONNECT))
+        fun of(
+            session: Boolean, app: CharSequence, status: Status, canRefresh: Boolean = false, home: () -> HomeState,
+        ): Notice {
+            if (session) return Notice(app, status.text, buildList {
+                if (canRefresh) add(NoticeAction.REFRESH_AV)
+                add(NoticeAction.DISCONNECT)
+            })
             val state = home()
             if (state.mode == HomeMode.LOADING) {
                 val text = if (status.text == SlipstreamService.WAITING) SlipstreamService.STARTING else status.text

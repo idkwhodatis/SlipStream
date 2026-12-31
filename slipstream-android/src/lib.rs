@@ -295,6 +295,17 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_stopSession(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_refreshProjection(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.resync.notify_one();
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_bridgeSettings(
     _env: JNIEnv,
     _class: JClass,

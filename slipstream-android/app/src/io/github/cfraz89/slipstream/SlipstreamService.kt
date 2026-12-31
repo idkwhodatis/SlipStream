@@ -31,6 +31,7 @@ class SlipstreamService : Service() {
         /** Turns Slipstream off. */
         const val ACTION_STOP = "io.github.cfraz89.slipstream.STOP"
         const val ACTION_RETRY = "io.github.cfraz89.slipstream.RETRY"
+        private const val ACTION_REFRESH = "io.github.cfraz89.slipstream.REFRESH_AV"
         /** Ends the session and holds its device off; see [Disconnected]. */
         const val ACTION_DISCONNECT = "io.github.cfraz89.slipstream.DISCONNECT"
         /** Enables [EXTRA_ADDRESS] and connects to it. */
@@ -135,6 +136,7 @@ class SlipstreamService : Service() {
     private var resetting: String? = null
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
+    private lateinit var refreshAction: Notification.Action
     private lateinit var disconnectAction: Notification.Action
     private lateinit var useSlipstreamAction: Notification.Action
     /** The session's device. */
@@ -193,6 +195,7 @@ class SlipstreamService : Service() {
         createChannel(this)
         stopAction = action("Disable", ACTION_STOP, 0)
         retryAction = action("Retry", ACTION_RETRY, 1)
+        refreshAction = action("Refresh A/V", ACTION_REFRESH, 5)
         disconnectAction = action("Disconnect", ACTION_DISCONNECT, 2)
         useSlipstreamAction = action(HomeAction.USE_SLIPSTREAM.label, ACTION_USE_SLIPSTREAM, 4)
         notification = Notification.Builder(this, CHANNEL)
@@ -379,7 +382,7 @@ class SlipstreamService : Service() {
     /** Outside a session, mirrors the phone remote's headline and hint. */
     private fun show() = synchronized(notification) {
         val status = SessionStatus.current
-        val notice = Notice.of(session != null, applicationInfo.loadLabel(packageManager), status) {
+        val notice = Notice.of(session != null, applicationInfo.loadLabel(packageManager), status, session?.canRefresh == true) {
             Home.state(
                 this, status.text, status.retryable, Bluetooth.turn.paused, setupIssues, Listening.current, Home.enabledDevices(this),
                 disconnected = NearbyDevices.disconnected(NearbyDevices.all)?.name,
@@ -393,6 +396,7 @@ class SlipstreamService : Service() {
             .setActions(
                 *notice.actions.map {
                     when (it) {
+                        NoticeAction.REFRESH_AV -> refreshAction
                         NoticeAction.DISCONNECT -> disconnectAction
                         NoticeAction.USE_SLIPSTREAM -> useSlipstreamAction
                         NoticeAction.RETRY -> retryAction
@@ -790,6 +794,7 @@ class SlipstreamService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RETRY -> handler.post(::retry)
+            ACTION_REFRESH -> handler.post { session?.refreshProjection() }
             ACTION_DISCONNECT -> {
                 PhoneRemoteActivity.home()
                 handler.post(::disconnect)

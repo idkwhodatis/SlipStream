@@ -121,8 +121,13 @@ class AaSession(
         onEnded(handshook)
     }
 
-    private fun send(message: AapMessage) {
-        if (running && handshook) link.sendEncrypted(message)
+    private fun send(message: AapMessage): Boolean = running && handshook && link.sendEncrypted(message)
+
+    internal fun videoProgress() = decoder.progress()
+
+    internal fun refreshVideo() {
+        AaLog.i("Requesting Android Auto video refresh")
+        refocus()
     }
 
     /** Toggling video focus makes Android Auto send a keyframe. */
@@ -255,8 +260,8 @@ class AaSession(
         if (request.type == Sensors.SensorType.NIGHT) {
             stopNight?.run()
             stopNight = watchNight { night ->
-                AaLog.i("Night mode: $night")
-                send(nightMode(night))
+                val sent = send(nightMode(night))
+                AaLog.i("Night mode: $night sent=$sent")
             }
         }
     }
