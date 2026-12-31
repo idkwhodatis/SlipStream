@@ -79,7 +79,38 @@ object AndroidAutoBlocker {
         }
     }
 
+    /** Release the old server's AppOps watcher before another server takes over. */
+    internal fun prepareSwitch(context: Context, done: (Boolean) -> Unit) {
+        val app = context.applicationContext
+        worker.execute {
+            val ready = try {
+                retry?.cancel(false)
+                retry = null
+                val left = AndroidAutoBlock.named(Profiles.global(app).getString(LEFT_BLOCKED, null))
+                val available = Shell.available()
+                if (Session.current != null || PhoneRemoteActivity.connected ||
+                    (available && left != null && !unblock(app, left))
+                ) {
+                    false
+                } else {
+                    if (available) {
+                        Shell.unbind()
+                        Shell.setSystemLog(false, 0)
+                    }
+                    held = false
+                    allowed = null
+                    true
+                }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Could not release the previous shell service", e)
+                false
+            }
+            done(ready)
+        }
+    }
+
     private fun apply(context: Context) {
+        if (ShizukuAccess.switching) return
         val left = AndroidAutoBlock.named(Profiles.global(context).getString(LEFT_BLOCKED, null))
         val withdrawn = left == AndroidAutoBlock.DISABLE && mayDisable(context) != true
         if (withdrawn || !wanted(context)) {

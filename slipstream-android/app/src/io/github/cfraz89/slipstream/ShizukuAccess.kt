@@ -31,6 +31,7 @@ internal object ShizukuAccess {
         OFF("Use built-in ADB pairing"),
         STOPPED("Start Shizuku using wireless debugging or ADB"),
         DENIED("Allow Slipstream AutoKit in Shizuku"),
+        MANUAL("Open Shizuku and authorize Slipstream AutoKit under Applications"),
         UNSUPPORTED("Start Shizuku 13 or later in ADB mode"),
         BINDING("Starting the display service"),
         READY("Connected through Shizuku"),
@@ -68,7 +69,30 @@ internal object ShizukuAccess {
         }
     }
 
-    fun choose(context: Context, enabled: Boolean) {
+    @Volatile var switching = false
+        private set
+
+    /** All blocker changes share one worker. Keep the old binder visible until it is released. */
+    fun requestChange(context: Context, enabled: Boolean) {
+        if (switching || selected == enabled) return
+        val app = context.applicationContext
+        switching = true
+        AndroidAutoBlocker.prepareSwitch(app) { released ->
+            main.post {
+                val busy = PhoneRemoteActivity.connected || Session.current != null
+                if (released && !busy) {
+                    choose(app, enabled)
+                } else {
+                    Toast.makeText(app, "Could not switch services. Disconnect and retry.", Toast.LENGTH_LONG).show()
+                    if (released) Server.connected()
+                }
+                switching = false
+                AndroidAutoBlocker.refresh(app)
+            }
+        }
+    }
+
+    internal fun choose(context: Context, enabled: Boolean) {
         if (enabled == selected) return
         context.getSharedPreferences("adb", 0).edit().putBoolean(PREF, enabled).apply()
         if (enabled) {
@@ -82,14 +106,15 @@ internal object ShizukuAccess {
     }
 
     fun refresh() {
-        if (state == State.DENIED || state == State.STOPPED) connect()
+        if (state == State.DENIED || state == State.MANUAL || state == State.STOPPED) connect()
     }
 
     /** Only a tap can open Shizuku or ask the user for access. */
     fun retry(context: Context) {
         if (!selected) return
         connect(prompt = true)
-        if (state == State.STOPPED || state == State.UNSUPPORTED) {
+        if (state == State.STOPPED || state == State.UNSUPPORTED || state == State.MANUAL) {
+            if (state == State.MANUAL) Toast.makeText(context, state.summary, Toast.LENGTH_LONG).show()
             val launch = context.packageManager.getLaunchIntentForPackage(MANAGER)
             if (launch != null) context.startActivity(launch) else {
                 Toast.makeText(context, "Install and start Shizuku, or turn it off in General", Toast.LENGTH_LONG).show()
@@ -103,8 +128,9 @@ internal object ShizukuAccess {
             if (!Shizuku.pingBinder()) return update(State.STOPPED)
             if (Shizuku.getVersion() < 13) return update(State.UNSUPPORTED)
             if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-                update(State.DENIED)
-                if (prompt) Shizuku.requestPermission(REQUEST)
+                val manual = Shizuku.shouldShowRequestPermissionRationale()
+                update(if (manual) State.MANUAL else State.DENIED)
+                if (prompt && !manual) Shizuku.requestPermission(REQUEST)
                 return
             }
             if (Shizuku.getUid() != ShellServer.SHELL_UID) return update(State.UNSUPPORTED)

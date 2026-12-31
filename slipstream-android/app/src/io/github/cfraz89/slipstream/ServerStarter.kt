@@ -134,9 +134,9 @@ object ServerStarter {
     /** Blocks for up to several seconds. */
     @Synchronized
     fun start(context: Context): Boolean {
-        if (ShizukuAccess.selected) return ShizukuAccess.current() != null
         starting = true
         try {
+            if (ShizukuAccess.selected) return ShizukuAccess.current() != null
             return startNow(context)
         } finally {
             starting = false
@@ -150,7 +150,7 @@ object ServerStarter {
         keepAdb(context)
         val command = ShellServer.command(context.applicationInfo.sourceDir, Server.token(context))
         // The classic port may not know the key, where it was paired only for wireless debugging.
-        val viaClassic = listening(CLASSIC_PORT) && try {
+        val viaClassic = listening(CLASSIC_PORT) && !ShizukuAccess.selected && try {
             Adb.shell(Adb.key(context), CLASSIC_PORT, command)
             true
         } catch (e: IOException) {
@@ -162,6 +162,7 @@ object ServerStarter {
             // So restarts need no network until the next reboot.
             val classic = openClassicPort(context, port) ?: return false
             port = if (classic) CLASSIC_PORT else wirelessPort(context) ?: return false
+            if (ShizukuAccess.selected) return false
             try {
                 Adb.shell(Adb.key(context), port, command)
             } catch (e: IOException) {
@@ -172,7 +173,8 @@ object ServerStarter {
             }
         }
         repeat(ARRIVE_TRIES) {
-            if (Server.get() != null) {
+            if (ShizukuAccess.selected) return false
+            if (Server.get() != null && !ShizukuAccess.selected) {
                 lastError = null
                 settingsRefused(context)
                 // A first start had no grant to write it with above. Turning it on can restart adbd, and the server with it.
@@ -203,6 +205,7 @@ object ServerStarter {
 
     /** Before the server starts, as adbd restarting takes the server with it. Null where wireless debugging no longer knows the key. */
     private fun openClassicPort(context: Context, port: Int): Boolean? {
+        if (ShizukuAccess.selected) return null
         Adb.tcpip(Adb.key(context), port, CLASSIC_PORT)?.let { error ->
             Log.w(TAG, "Couldn't open adb's classic port: $error")
             if (error.contains("not paired")) {

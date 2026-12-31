@@ -48,7 +48,7 @@ object SetupActions {
             val state = ShizukuAccess.state
             val action = when (state) {
                 ShizukuAccess.State.DENIED -> "Allow"
-                ShizukuAccess.State.STOPPED, ShizukuAccess.State.UNSUPPORTED -> "Open"
+                ShizukuAccess.State.STOPPED, ShizukuAccess.State.UNSUPPORTED, ShizukuAccess.State.MANUAL -> "Open"
                 else -> "Retry"
             }
             val help = Help(

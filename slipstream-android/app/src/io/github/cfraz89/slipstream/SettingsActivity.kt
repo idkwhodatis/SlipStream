@@ -425,7 +425,7 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
                 SegmentedList { ProfilesList(this@SettingsActivity) { openProfile(it) } }
             }
             SettingsTab.GENERAL -> {
-                val block by produceState<AndroidAutoBlock?>(null) {
+                val block by produceState<AndroidAutoBlock?>(null, ShizukuAccess.state) {
                     value = withContext(Dispatchers.IO) { Shell.androidAutoBlock() }
                 }
                 SegmentedList {
@@ -735,8 +735,10 @@ class SettingsActivity : ComponentActivity(), ProfileEditor {
             onCheckedChange = {
                 if (PhoneRemoteActivity.connected || Session.current != null) {
                     notify("Disconnect the device before changing the shell service")
+                } else if (ServerStarter.starting || Pairing.busy || ShizukuAccess.switching) {
+                    notify("Service setup is still in progress")
                 } else {
-                    ShizukuAccess.choose(this@SettingsActivity, it)
+                    ShizukuAccess.requestChange(this@SettingsActivity, it)
                 }
             },
             leadingContent = { GlyphBadge(R.drawable.ic_sl_shield) },
