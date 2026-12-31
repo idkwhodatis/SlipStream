@@ -3,6 +3,8 @@ package io.github.cfraz89.slipstream.aa
 import android.app.Application
 import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.DevicePrefs
+import io.github.cfraz89.slipstream.VehicleMicMode
+import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.PadSensitivity
 import io.github.cfraz89.slipstream.Mappings
@@ -73,6 +75,27 @@ class AaControlsTest {
         }
         assertNull(AaInputs.button(65536, true))
         assertNull(AaInputs.button(65541, true))
+    }
+
+    @Test
+    fun vehicleMicSettingPersistsByDeviceAndDefaultsToAuto() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "aa:bb:cc:10:01:01"
+        assertEquals(VehicleMicMode.AUTO, DevicePrefs.vehicleMic(app, address))
+        assertEquals(VehicleMicMode.AUTO, VehicleMicMode.from("unknown"))
+        DevicePrefs.setVehicleMic(app, address, VehicleMicMode.OFF)
+        assertEquals(VehicleMicMode.OFF, DevicePrefs.vehicleMic(app, address.uppercase()))
+        assertEquals(VehicleMicMode.AUTO, DevicePrefs.vehicleMic(app, "aa:bb:cc:10:01:02"))
+        DevicePrefs.setVehicleMic(app, address, VehicleMicMode.SPEECH)
+        assertEquals(VehicleMicMode.SPEECH, DevicePrefs.vehicleMic(app, address))
+    }
+
+    @Test
+    fun voiceSessionUsesTheControlStatusField() {
+        val start = Control.VoiceSessionNotification.parseFrom(byteArrayOf(8, 1))
+        val end = Control.VoiceSessionNotification.parseFrom(byteArrayOf(8, 2))
+        assertEquals(Control.VoiceSessionNotification.Status.START, start.status)
+        assertEquals(Control.VoiceSessionNotification.Status.END, end.status)
     }
 
     @Test

@@ -79,6 +79,16 @@ object Native {
     external fun bridgeSettings(handle: Long, threshold: Int, autoKit: Boolean, idle: Boolean)
 
     @JvmStatic
+    external fun openVehicleMic(handle: Long, id: Int, speechOnly: Boolean): Boolean
+
+    /** 20 ms of mono PCM, a short wait (zero), or an ended request (negative). */
+    @JvmStatic
+    external fun readVehicleMic(handle: Long, id: Int, pcm: ShortArray): Int
+
+    @JvmStatic
+    external fun closeVehicleMic(handle: Long, id: Int)
+
+    @JvmStatic
     external fun stopSession(handle: Long)
 
     /** Null [iface] means the join failed, with [detail] the reason; else [detail] is the MAC. */

@@ -1,16 +1,15 @@
 package io.github.cfraz89.slipstream.aa
 
-import android.annotation.SuppressLint
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.os.Handler
-import android.os.Looper
 import android.os.SystemClock
+import io.github.cfraz89.slipstream.Native
+import io.github.cfraz89.slipstream.Session
 import io.github.cfraz89.slipstream.aa.proto.Media
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicInteger
 
-/** A grant covers one open request shortly after the mapped voice key. */
+/** A grant covers one open request shortly after a voice key or AA voice-session start. */
 internal class VoiceGrant {
     private var pressed: Long? = null
 
@@ -55,41 +54,33 @@ internal fun micFrame(pcm: ByteArray, length: Int, timestampUs: Long): AapMessag
     return AapMessage(Channel.MIC, 0x0b, type, 6, bytes.size, bytes)
 }
 
-/** Scoped to one Android Auto link. No samples are retained or logged. */
-internal class AaMicrophone(private val send: (AapMessage) -> Boolean) {
+/** Each reader is bound to both the AA link and the native CarPlay session that accepted it. */
+internal class AaMicrophone(private val timer: Handler, private val send: (AapMessage) -> Boolean) {
+    private companion object {
+        val ids = AtomicInteger()
+    }
+
     private val grant = VoiceGrant()
-    private var nextId = 0
-    @Volatile private var active: Capture? = null
-    private var service: AssistantMicService? = null
+    private var lastId = 0
     private var ended = false
-
-    @Synchronized
-    fun enable(owner: AssistantMicService): Boolean {
-        if (ended) return false
-        service = owner
-        return true
-    }
-
-    @Synchronized
-    fun disable(owner: AssistantMicService) {
-        if (service !== owner) return
-        service = null
-        grant.clear()
-        close()
-    }
+    @Volatile private var active: Capture? = null
 
     @Synchronized
     fun detach() {
         ended = true
-        service?.stopSelf()
-        service = null
-        grant.clear()
-        close()
+        cancel("AA-disconnect")
     }
 
     @Synchronized
     fun voiceKey() {
-        if (service != null) grant.press(SystemClock.elapsedRealtime())
+        if (!ended && active == null) grant.press(SystemClock.elapsedRealtime())
+    }
+
+    @Synchronized
+    fun cancel(reason: String) {
+        grant.clear()
+        val old = active ?: return
+        finish(old, reason, !ended)
     }
 
     fun handle(message: AapMessage): Boolean {
@@ -102,17 +93,12 @@ internal class AaMicrophone(private val send: (AapMessage) -> Boolean) {
                 val ack = message.parse(Media.Ack.newBuilder()).build()
                 active?.window?.ack(ack.sessionId, if (ack.hasAck()) ack.ack else 1)
             }
-            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> close()
+            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> synchronized(this) {
+                active?.let { finish(it, "AA-stop", false) }
+            }
             else -> return false
         }
         return true
-    }
-
-    @Synchronized
-    private fun close() {
-        val old = active ?: return
-        active = null
-        old.stop()
     }
 
     private fun reply(id: Int, status: Int) = send(
@@ -122,87 +108,94 @@ internal class AaMicrophone(private val send: (AapMessage) -> Boolean) {
         ),
     )
 
+    @Synchronized
     private fun request(open: Boolean, limit: Int) {
-        AaLog.i("AA microphone requested open=$open")
+        if (ended) return
+        val old = active
         if (!open) {
-            close()
-            reply(nextId, 0)
+            if (old != null) finish(old, "AA-close", false)
+            reply(lastId, 0)
             return
         }
-        val capture = synchronized(this) {
-            if (service == null || !grant.consume(SystemClock.elapsedRealtime())) null else {
-                close()
-                runCatching { Capture(MicWindow(++nextId, limit)) }
-                    .onFailure { AaLog.e("Phone microphone unavailable", it) }
-                    .getOrNull()?.also { active = it }
-            }
-        }
-        if (capture == null) {
-            AaLog.w("No active microphone grant or input")
-            reply(nextId, -1)
+        if (old != null) {
+            reply(old.window.id, 0)
             return
         }
+        val id = ids.incrementAndGet()
+        lastId = id
+        val permitted = grant.consume(SystemClock.elapsedRealtime())
+        val handle = if (permitted) Session.current?.openVehicleMic(id) ?: 0L else 0L
+        if (handle == 0L) {
+            AaLog.w("Vehicle mic declined id=$id voiceGrant=$permitted")
+            reply(id, -1)
+            return
+        }
+        val capture = Capture(handle, MicWindow(id, limit))
+        active = capture
         val start = AapMessage(
             Channel.MIC, Media.MsgType.MEDIA_MESSAGE_START_VALUE,
-            Media.Start.newBuilder().setSessionId(capture.window.id).setConfigurationIndex(0).build(),
+            Media.Start.newBuilder().setSessionId(id).setConfigurationIndex(0).build(),
         )
-        if (active !== capture || !reply(capture.window.id, 0) || !send(start)) {
-            close()
+        if (!reply(id, 0) || !send(start)) {
+            finish(capture, "start-failed", false)
             return
         }
-        capture.launch()
+        AaLog.i("Vehicle mic accepted id=$id ackWindow=$limit")
+        timer.postDelayed(capture.timeout, 20_000L)
+        Thread(capture, "slipstream-vehicle-mic").start()
     }
 
-    @SuppressLint("MissingPermission")
-    private inner class Capture(val window: MicWindow) {
-        private val timer = Handler(Looper.getMainLooper())
-        private val timeout = Runnable { finish() }
-        private val recorder = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            .setAudioFormat(
-                AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO).build(),
-            )
-            .setBufferSizeInBytes(6400).build()
+    @Synchronized
+    private fun finish(capture: Capture, reason: String, notify: Boolean) {
+        if (active !== capture) return
+        active = null
+        grant.clear()
+        timer.removeCallbacks(capture.timeout)
+        Native.closeVehicleMic(capture.handle, capture.window.id)
+        AaLog.i("Vehicle mic end id=${capture.window.id} reason=$reason sent=${capture.sent} skipped=${capture.skipped}")
+        if (notify) send(AapMessage(Channel.MIC, Media.MsgType.MEDIA_MESSAGE_STOP_VALUE, Media.Stop.getDefaultInstance()))
+    }
 
-        init {
+    @Synchronized
+    private fun forward(capture: Capture, frame: AapMessage): Boolean =
+        active === capture && send(frame)
+
+    private inner class Capture(val handle: Long, val window: MicWindow) : Runnable {
+        val timeout = Runnable { finish(this, "timeout", true) }
+        @Volatile var sent = 0
+        @Volatile var skipped = 0
+
+        override fun run() {
+            val samples = ShortArray(320)
+            val pcm = ByteBuffer.allocate(640).order(ByteOrder.LITTLE_ENDIAN)
+            val since = SystemClock.elapsedRealtime()
+            var reason = "input-ended"
+            var progress = since
             try {
-                recorder.startRecording()
-                check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-                timer.postDelayed(timeout, 20_000L)
-            } catch (e: Exception) {
-                recorder.release()
-                throw e
-            }
-        }
-
-        fun stop() {
-            timer.removeCallbacks(timeout)
-            runCatching { recorder.stop() }
-            recorder.release()
-            AaLog.i("Phone microphone closed")
-        }
-
-        private fun finish() = synchronized(this@AaMicrophone) {
-            if (active === this) close()
-        }
-
-        fun launch() {
-            Thread({
-                val pcm = ByteArray(640)
-                try {
-                    AaLog.i("Phone microphone opened for voice input")
-                    while (active === this) {
-                        val n = recorder.read(pcm, 0, pcm.size)
-                        if (n <= 0 || active !== this) break
-                        if (window.reserve() && !send(micFrame(pcm, n, SystemClock.elapsedRealtimeNanos() / 1000))) break
+                while (active === this) {
+                    val n = Native.readVehicleMic(handle, window.id, samples)
+                    if (active !== this || n < 0) break
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - progress >= (if (sent == 0) 5000L else 2000L)) {
+                        reason = if (n == 0) "no-PCM" else "ACK-stall"
+                        break
                     }
-                } catch (e: Exception) {
-                    if (active === this) AaLog.e("Phone microphone failed", e)
-                } finally {
-                    finish()
+                    if (n == 0) continue
+                    if (!window.reserve()) {
+                        skipped++
+                        continue
+                    }
+                    pcm.asShortBuffer().put(samples, 0, n)
+                    if (!forward(this, micFrame(pcm.array(), n * 2, SystemClock.elapsedRealtimeNanos() / 1000))) {
+                        reason = "AA-send-failed"
+                        break
+                    }
+                    if (sent++ == 0) AaLog.i("First vehicle PCM id=${window.id} afterMs=${now - since}")
+                    progress = now
                 }
-            }, "slipstream-aa-mic").start()
+            } finally {
+                finish(this, reason, true)
+            }
         }
     }
 }

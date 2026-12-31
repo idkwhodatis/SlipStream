@@ -48,7 +48,7 @@ object AndroidAuto {
     private const val LOG_EVERY = 15
 
     @Volatile private var projection: AaProjection? = null
-    internal val session get() = projection?.session
+    private val session get() = projection?.session
     private var dialler: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -361,6 +361,11 @@ object AndroidAuto {
         // A preview's touches come on the main thread, which may not use the network.
         keys.post { if (session === s) s.touch(action, pointer, x, y) }
         return true
+    }
+
+    internal fun micSettingChanged() {
+        val owner = session ?: return
+        keys.post { if (session === owner) owner.microphone.cancel("settings") }
     }
 
     /** Serialises keys, delayed press actions, night changes and touches. */

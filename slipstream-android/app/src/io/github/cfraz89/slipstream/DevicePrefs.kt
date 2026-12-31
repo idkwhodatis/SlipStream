@@ -5,6 +5,16 @@ import io.github.cfraz89.slipstream.aa.AaControls
 import io.github.cfraz89.slipstream.aa.AaResolution
 import org.json.JSONObject
 
+enum class VehicleMicMode(val label: String, val detail: String) {
+    AUTO("Auto", "Prefer the vehicle speech channel, then a compatible vehicle input"),
+    SPEECH("Speech only", "Only use the vehicle speech recognition channel"),
+    OFF("Disabled", "Never request microphone audio");
+
+    companion object {
+        fun from(value: String) = entries.firstOrNull { it.name == value } ?: AUTO
+    }
+}
+
 enum class PadSensitivity(val label: String, val threshold: Int) {
     LOW("Low", 40), NORMAL("Normal", 24), HIGH("High", 12)
 }
@@ -27,6 +37,14 @@ object DevicePrefs {
         val stored = address?.let { read(context).optJSONObject(it.uppercase())?.optString(key)?.ifEmpty { null } }
         return stored ?: Profiles.setting(context, key, fallback)
     }
+
+    private const val MIC = "vehicle_mic"
+
+    fun vehicleMic(context: Context, address: String) =
+        VehicleMicMode.from(get(context, address, MIC, ""))
+
+    fun setVehicleMic(context: Context, address: String, value: VehicleMicMode) =
+        put(context, address, MIC, value.name)
 
     private const val AA_RESOLUTION = "aa_resolution"
     private const val PAD = "pad_sensitivity"

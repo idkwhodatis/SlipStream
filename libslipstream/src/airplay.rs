@@ -14,7 +14,7 @@ use catplay_carplay::audio::{AudioRecorder, AudioSinkBox};
 use catplay_carplay::common::AirPlayFeature;
 use catplay_carplay::modes::{
     EntityEnum, Resource, ResourceConstraint, ResourceController, ResourceID, ResourceManager,
-    ResourceTransferPriority,
+    ResourceTransferPriority, SpeechMode, SpeechState,
 };
 use catplay_carplay::msg::{
     AudioFormat, AudioFormatStruct, AudioType, Command, CommandDisableBluetooth, CommandSetNightMode,
@@ -89,6 +89,7 @@ impl Default for BridgeSettings {
 }
 
 pub struct AirPlayConnection {
+    pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
     tx: AirPlayTransmitterProxyRef,
     night: watch::Sender<Option<bool>>,
@@ -295,6 +296,7 @@ pub async fn connect_airplay(
     );
 
     Ok(AirPlayConnection {
+        microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
         night: accessory_night(info),
         tx,
@@ -374,6 +376,7 @@ pub async fn run_video_stream(
     handover: CancellationToken,
 ) -> Result<()> {
     let AirPlayConnection {
+        microphone,
         settings,
         tx,
         night,
@@ -402,6 +405,7 @@ pub async fn run_video_stream(
         }
     }));
 
+    let requests = microphone.subscribe(&tx.info_cached().audio_formats);
     let (main_audio_tx, main_audio_rx) = mpsc::channel(1);
     let (interruption_tx, interruption_rx) = mpsc::unbounded_channel();
     let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
@@ -410,7 +414,7 @@ pub async fn run_video_stream(
         modes,
         main_audio_rx,
         interruption_tx,
-        AccessoryInputs { touch_tx, key_tx, settings },
+        AccessoryInputs { touch_tx, key_tx, settings, microphone },
         refresh_tx,
         night,
         tunnel,
@@ -444,6 +448,7 @@ pub async fn run_video_stream(
             source,
             main_audio_tx,
             interruption_rx,
+            requests,
         )))
     });
 
@@ -693,6 +698,14 @@ fn take_screen(modes: &mut ResourceController) {
     }
 }
 
+fn can_listen(modes: &ResourceController, settings: BridgeSettings) -> bool {
+    settings.phone_idle && modes.screen.entity() == EntityEnum::Controller
+        && modes.phone_call == EntityEnum::None
+        && modes.speech.entity != EntityEnum::Accessory
+        && modes.turn_by_turn != EntityEnum::Accessory
+        && modes.main_audio.state() != catplay_carplay::modes::ResourceState::AccessoryBorrowed
+}
+
 fn recovery_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
     settings.auto_kit && settings.phone_idle
         && modes.screen.entity() == EntityEnum::Controller
@@ -721,9 +734,35 @@ async fn change_main_audio(
     request: MainAudio,
     settings: BridgeSettings,
 ) {
+    let original = *modes;
+    let original_lent = *lent;
     let before = modes.main_audio;
     let recover = matches!(request, MainAudio::Recover(_));
+    let ending = matches!(request, MainAudio::EndVoice);
     let reply = match request {
+        MainAudio::Restore(reply) => {
+            let safe = can_listen(modes, settings)
+                && modes.speech.entity == EntityEnum::None
+                && modes.main_audio.entity() == EntityEnum::Controller;
+            let _ = reply.send(safe);
+            return;
+        }
+        MainAudio::BeginVoice(reply) => {
+            if !can_listen(modes, settings) || !take_main_audio(modes, ResourceTransferPriority::UserInitiated) {
+                tracing::info!(?settings, call = ?modes.phone_call, speech = ?modes.speech,
+                    screen = ?modes.screen.entity(), "Vehicle mic denied by audio ownership");
+                let _ = reply.send(false);
+                return;
+            }
+            modes.speech = SpeechState { entity: EntityEnum::Controller, mode: SpeechMode::RecognizingSpeech };
+            Some(reply)
+        }
+        MainAudio::EndVoice => {
+            if modes.speech.entity == EntityEnum::Controller {
+                modes.speech = SpeechState::default();
+            }
+            None
+        }
         MainAudio::Take(reply) | MainAudio::Recover(reply) => {
             let priority = if recover {
                 ResourceTransferPriority::NiceToHave
@@ -737,20 +776,28 @@ async fn change_main_audio(
             Some(reply)
         }
         MainAudio::Release => {
+            if modes.speech.entity == EntityEnum::Controller {
+                modes.speech = SpeechState::default();
+            }
             if before.entity() == EntityEnum::Controller && let Some(accessory) = lent.take() {
                 modes.main_audio = accessory;
             }
             None
         }
     };
-    let asserted = if modes.main_audio.state() == before.state() {
+    let mut asserted = if modes.main_audio.state() == before.state() && modes.speech == original.speech {
         Ok(())
     } else {
         tx.assert_modes(modes.serialize_to_state()).await
     };
+    if ending && asserted.is_err() {
+        tracing::warn!("Retrying speech mode release");
+        asserted = tx.assert_modes(modes.serialize_to_state()).await;
+    }
     if let Err(e) = &asserted {
         tracing::warn!("Couldn't change who has main audio: {e}");
-        modes.main_audio = before;
+        *modes = original;
+        *lent = original_lent;
     }
     if let Some(reply) = reply {
         if asserted.is_ok() && before.entity() != EntityEnum::Controller {
@@ -793,6 +840,7 @@ impl VoiceButton {
 }
 
 struct AccessoryInputs {
+    microphone: crate::vehicle_mic::VehicleMic,
     touch_tx: mpsc::Sender<TouchEvent>,
     key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
     settings: watch::Receiver<BridgeSettings>,
@@ -812,7 +860,7 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
-    let AccessoryInputs { touch_tx, key_tx, settings } = inputs;
+    let AccessoryInputs { touch_tx, key_tx, settings, microphone } = inputs;
     let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
         .filter(|d| crate::hid::is_touchscreen(d.hid_descriptor.as_ref()))
         .map(|d| (d.uuid.to_ascii_lowercase(), [false; 2]))
@@ -863,6 +911,9 @@ async fn handle_accessory_commands(
                 let resp = modes.process_request_to_response(change);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
+                }
+                if !can_listen(&modes, *settings.borrow()) || modes.main_audio.entity() != EntityEnum::Controller {
+                    microphone.interrupt("accessory ownership");
                 }
                 if let Some(mut i) = Interruption::between(before, modes.main_audio.state()) {
                     audio_taken = i == Interruption::Taken;
@@ -1090,6 +1141,20 @@ fn abort_on_drop(handle: tokio::task::JoinHandle<()>) -> impl Drop {
 mod tests {
     use super::*;
     use catplay_carplay::audio::AudioSink;
+
+    #[test]
+    fn voice_never_competes_with_a_call_or_accessory_speech() {
+        let mut modes = ResourceController::default();
+        let active = BridgeSettings { phone_idle: true, ..Default::default() };
+        assert!(can_listen(&modes, active));
+        assert!(!can_listen(&modes, BridgeSettings { phone_idle: false, ..active }));
+        modes.speech.entity = EntityEnum::Accessory;
+        assert!(!can_listen(&modes, active));
+        modes.speech.entity = EntityEnum::Controller;
+        assert!(can_listen(&modes, active));
+        modes.phone_call = EntityEnum::Controller;
+        assert!(!can_listen(&modes, active));
+    }
 
     #[test]
     fn recovery_respects_calls_speech_and_screen_ownership() {

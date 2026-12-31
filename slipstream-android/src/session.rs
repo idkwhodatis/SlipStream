@@ -107,6 +107,7 @@ pub struct SessionCtl {
     dropped_audio_chunks: AtomicU64,
     playing: watch::Sender<bool>,
     output: watch::Sender<Output>,
+    pub microphone: libslipstream::vehicle_mic::VehicleMic,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,
 }
@@ -449,6 +450,7 @@ pub async fn run(
     .await?;
 
     conn.settings = ctl.settings.subscribe();
+    conn.microphone = ctl.microphone.clone();
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {

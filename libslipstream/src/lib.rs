@@ -10,3 +10,4 @@ pub mod media_audio;
 pub mod sdp;
 pub mod usb_schema;
 pub mod uuid;
+pub mod vehicle_mic;

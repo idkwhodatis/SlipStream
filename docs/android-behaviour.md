@@ -418,8 +418,16 @@ The process restart check does not exercise a phone reboot.
   both Back buttons. Compare HID, mapping, binding and AA send logs.
 - [ ] Test the steering-wheel voice key on and off the projected screen. AutoKit prewarm
   followed by release and a full press sequence should each trigger one mapped Voice tap.
-  In Android Auto the default is Search. Verify assistant selection and microphone routing
-  on the phone. Phone mic for Android Auto is off by default. Enable it while connected
-  and grant microphone access. Only an AA microphone request within eight seconds of a
-  Voice key can use it, once per press, for up to 20 seconds. Disable from settings or
-  the notification and verify that the mic stops. Reconnecting must require opting in again.
+  In Android Auto the default is Search. Check the selected assistant on the phone.
+- [ ] In the device display settings, Android Auto microphone defaults to Auto. It prefers
+  duplex CarPlay speech recognition, then a compatible vehicle input when speech is not
+  advertised in a supported format. Speech only forbids fallback. Disabled blocks both.
+  Check persistence after reconnect. There is no phone microphone permission or fallback.
+- [ ] With sound on the vehicle, start Gemini from the wheel and the AA screen. A voice
+  key or AA voice start permits one request within eight seconds, for up to 20 seconds.
+  Check the negotiated format, SETUP, first PCM delay, RTP underruns, silence, dropped
+  frames and AA end reason in the report. These diagnostics do not save microphone samples.
+- [ ] Test music playing, paused, and paused manually during Gemini. Confirm the media
+  stream returns when Android resumes playback, without a forced Play. Repeat with a
+  failed speech SETUP, missing PCM, an incoming call, another source and a disconnect.
+  Check the music restore log and verify the old reader stops before reconnecting.

@@ -193,6 +193,16 @@ message ByeByeResponse
 {
 }
 
+message VoiceSessionNotification
+{
+    enum Status {
+        UNKNOWN = 0;
+        START = 1;
+        END = 2;
+    }
+    optional Status status = 1;
+}
+
 message AudioFocusRequestNotification
 {
     enum AudioFocusRequestType

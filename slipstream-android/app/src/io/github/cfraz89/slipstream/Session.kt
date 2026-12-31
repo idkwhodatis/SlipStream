@@ -324,6 +324,21 @@ class Session(
         }
     }
 
+    internal fun openVehicleMic(id: Int): Long {
+        if (current !== this || manager.mode != AudioManager.MODE_NORMAL) return 0L
+        val selected = DevicePrefs.vehicleMic(context, socket.remoteDevice.address)
+        val owner = handle
+        Log.i(TAG, "Vehicle mic request id=$id mode=$selected")
+        if (selected == VehicleMicMode.OFF || owner == 0L) return 0L
+        return if (Native.openVehicleMic(owner, id, selected == VehicleMicMode.SPEECH)) owner else 0L
+    }
+
+    internal fun micSettingChanged(address: String) {
+        if (current === this && address.equals(socket.remoteDevice.address, ignoreCase = true)) {
+            AndroidAuto.micSettingChanged()
+        }
+    }
+
     /** Queued choices can be superseded while a previous connection is closing. */
     fun aaSettingsChanged(address: String) {
         handler.post {

@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::airplay::{MediaAudioConfig, MediaPcmRecorder};
+use crate::vehicle_mic::{Request, VehiclePlayer, speech_output};
 
 /// What an iPhone asks for on its media stream, far above the output latency in `/info`.
 const LATENCY: Duration = Duration::from_millis(1000);
@@ -76,6 +77,9 @@ impl Interruption {
 pub(crate) enum MainAudio {
     /// Answers whether the accessory allows it.
     Take(oneshot::Sender<bool>),
+    BeginVoice(oneshot::Sender<bool>),
+    EndVoice,
+    Restore(oneshot::Sender<bool>),
     Recover(oneshot::Sender<bool>),
     /// Back to whoever had it.
     Release,
@@ -86,6 +90,9 @@ enum Phase {
     /// Until playback next starts, so also after the accessory takes over.
     Closed,
     Checking,
+    Restoring,
+    /// The accessory borrowed audio during speech. Wait for return without sending Play.
+    VoiceBorrowed,
     Open,
     /// Open with nothing playing.
     Lingering,
@@ -109,6 +116,7 @@ enum Event {
 enum Action {
     Open,
     Reopen,
+    Restore,
     Close,
     Pause,
     Resume,
@@ -125,7 +133,7 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
         (Phase::OnPhone, Event::Accessory(Returned)) => (Phase::OnPhone, &[Close]),
         (Phase::OnPhone, _) => (Phase::OnPhone, &[]),
         // The accessory plays out what it has first, so the two are never heard at once.
-        (Phase::Open | Phase::Lingering, Event::Output(Output::Phone)) => {
+        (Phase::Open | Phase::Lingering | Phase::Restoring, Event::Output(Output::Phone)) => {
             (Phase::OnPhone, &[Close, LetGo])
         }
         (Phase::Borrowed { resume: true }, Event::Output(Output::Phone)) => {
@@ -133,6 +141,15 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
         }
         (_, Event::Output(Output::Phone)) => (Phase::OnPhone, &[LetGo]),
 
+        // Re-read playback after the switch. The player may have kept playing without any edge.
+        (Phase::Restoring, Event::Recover) => (Phase::Open, &[Action::Restore]),
+        (Phase::Restoring, Event::LingerOver) => (Phase::Closed, &[Close]),
+        (Phase::Restoring, Event::Accessory(Borrowed)) => (Phase::VoiceBorrowed, &[]),
+        (Phase::VoiceBorrowed, Event::Accessory(Returned)) => (Phase::Restoring, &[]),
+        (Phase::Restoring | Phase::VoiceBorrowed, Event::Accessory(Taken)) => (Phase::Closed, &[Close]),
+        (Phase::Restoring | Phase::VoiceBorrowed, Event::Accessory(Interruption::CheckPlayback)) => {
+            (Phase::Checking, &[Close])
+        }
         (Phase::Open, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Checking, &[Close]),
         (Phase::Lingering, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Closed, &[Close]),
         (Phase::Closed, Event::Accessory(Interruption::ProjectionVisible)) => (Phase::Checking, &[]),
@@ -175,6 +192,7 @@ pub(crate) async fn run(
     source: MediaSource,
     main_audio: mpsc::Sender<MainAudio>,
     mut interruptions: mpsc::UnboundedReceiver<Interruption>,
+    mut requests: watch::Receiver<Option<Arc<Request>>>,
 ) {
     let MediaSource { player, mut playing, mut output } = source;
     let mut phase = match *output.borrow_and_update() {
@@ -198,6 +216,26 @@ pub(crate) async fn run(
                     Some(interruption) => Event::Accessory(interruption),
                     None => return,
                 },
+                changed = requests.changed() => {
+                    if changed.is_err() { return; }
+                    let request = (*requests.borrow_and_update()).clone();
+                    let Some(request) = request else { continue };
+                    if matches!(phase, Phase::OnPhone | Phase::Borrowed { .. } | Phase::VoiceBorrowed)
+                        || *output.borrow() != Output::Accessory
+                    {
+                        tracing::info!(id = request.id, ?phase, "Vehicle mic blocked by media route");
+                        request.stop.cancel();
+                        continue;
+                    }
+                    if switch_to_voice(&tx, config, &mut stream, &main_audio, player.as_ref(), request).await {
+                        // A queued playing edge from Gemini must not take back a source the user selected.
+                        let active = *playing.borrow_and_update();
+                        phase = Phase::Restoring;
+                        linger_until = Instant::now() + Duration::from_millis(150);
+                        tracing::info!(active, "Vehicle mic ended, checking music route");
+                    }
+                    continue;
+                }
                 changed = playing.changed() => match changed {
                     Ok(()) if *playing.borrow_and_update() => Event::Playing,
                     Ok(()) => Event::Stopped,
@@ -212,6 +250,13 @@ pub(crate) async fn run(
                     }
                     Err(_) => return,
                 },
+                () = tokio::time::sleep_until(linger_until), if phase == Phase::Restoring => {
+                    if *playing.borrow() && *output.borrow() == Output::Accessory {
+                        Event::Recover
+                    } else {
+                        Event::LingerOver
+                    }
+                }
                 () = tokio::time::sleep_until(linger_until), if phase == Phase::Checking => {
                     if *playing.borrow() && *output.borrow() == Output::Accessory {
                         Event::Recover
@@ -226,6 +271,9 @@ pub(crate) async fn run(
             }
         };
         let (next, actions) = step(phase, event);
+        if next == Phase::Restoring && phase != next {
+            linger_until = Instant::now() + Duration::from_millis(150);
+        }
         if next == Phase::Checking && phase != next {
             // Start the grace period after TEARDOWN when a stream was open.
             let wait = if stream.is_some() { TEARDOWN } else { Duration::ZERO };
@@ -245,9 +293,11 @@ pub(crate) async fn run(
                     player.hold(&config);
                 }
                 Action::LetGo => player.release(),
-                Action::Open | Action::Reopen => {
-                    let recover = *action == Action::Reopen;
-                    stream = open(&tx, &config, player.as_ref(), &main_audio, recover).await;
+                Action::Open | Action::Reopen | Action::Restore => {
+                    stream = open(&tx, &config, player.as_ref(), &main_audio, *action, &playing, &output).await;
+                    if *action == Action::Restore {
+                        tracing::info!(restored = stream.is_some(), "Music stream after voice");
+                    }
                     if stream.is_none() {
                         phase = Phase::Closed;
                     }
@@ -267,51 +317,134 @@ pub(crate) async fn run(
     }
 }
 
+/// CatPlay has one main slot. Keep Android's playback mix and focus intact while swapping streams.
+async fn switch_to_voice(
+    tx: &AirPlayTransmitterProxyRef,
+    config: MediaAudioConfig,
+    stream: &mut Option<TeardownGuard<StreamType>>,
+    main: &mpsc::Sender<MainAudio>,
+    player: &dyn MediaPlayer,
+    request: Arc<Request>,
+) -> bool {
+    let _closed = request.stop.clone().drop_guard();
+    if request.stop.is_cancelled() { return false; }
+    let (reply, granted) = oneshot::channel();
+    if main.send(MainAudio::BeginVoice(reply)).await.is_err() || !granted.await.unwrap_or(false) {
+        return false;
+    }
+    let id = request.id;
+    let voice = request.format;
+    let started = Instant::now();
+    let had_media = stream.is_some();
+    tracing::info!(id, had_media, format = ?voice.audio_format, "Switching to duplex voice");
+    if stream.take().is_some() {
+        player.stop();
+        tokio::time::sleep(TEARDOWN).await;
+    }
+    if !request.stop.is_cancelled() {
+        player.hold(&config);
+        let output = speech_output(player.start(), config, &request);
+        let input = VehiclePlayer::new(request.clone());
+        let latency = Duration::from_millis(80);
+        let setup = tx.setup_audio(
+            latency, voice.stream_type, voice.audio_format, voice.audio_type,
+            Some(Box::new(input)), Box::new(output),
+        );
+        match tokio::time::timeout(Duration::from_secs(3), setup).await {
+            Ok(Ok(guard)) => {
+                tracing::info!(id, elapsed_ms = ?started.elapsed().as_millis(), "Vehicle speech SETUP accepted");
+                tokio::select! {
+                    () = request.stop.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(20)) => {
+                        tracing::warn!(id, "Vehicle speech safety timeout");
+                    }
+                }
+                drop(guard);
+            }
+            Ok(Err(e)) => tracing::warn!(id, "Vehicle speech SETUP failed: {e}"),
+            Err(_) => tracing::warn!(id, "Vehicle speech SETUP timed out"),
+        }
+        request.stop.cancel();
+        player.stop();
+        tokio::time::sleep(latency + Duration::from_millis(200)).await;
+    }
+    let _ = main.send(MainAudio::EndVoice).await;
+    tracing::info!(id, elapsed_ms = ?started.elapsed().as_millis(), "Vehicle speech released");
+    true
+}
+
 async fn open(
     tx: &AirPlayTransmitterProxyRef,
     config: &MediaAudioConfig,
     player: &dyn MediaPlayer,
     main_audio: &mpsc::Sender<MainAudio>,
-    recover: bool,
+    action: Action,
+    playing: &watch::Receiver<bool>,
+    output: &watch::Receiver<Output>,
 ) -> Option<TeardownGuard<StreamType>> {
-    let (reply, taken) = oneshot::channel();
-    let request = if recover { MainAudio::Recover(reply) } else { MainAudio::Take(reply) };
-    main_audio.send(request).await.ok()?;
-    if !taken.await.unwrap_or(false) {
-        if recover {
-            tracing::info!("Automatic audio recovery deferred by device");
-            player.pause();
+    let mut retry = action == Action::Restore;
+    loop {
+        if action == Action::Restore && (!*playing.borrow() || *output.borrow() != Output::Accessory) {
+            tracing::info!("Music restore cancelled: playback paused or output changed");
+            let _ = main_audio.send(MainAudio::Release).await;
             return None;
         }
-        tracing::warn!("The accessory won't give up main audio; the phone plays its own sound");
-        player.release();
-        return None;
-    }
-    // A refusal releases it.
-    player.hold(config);
-    // Ahead of SETUP, so less of the start is lost.
-    let samples = player.start();
-    match tx
-        .setup_audio(
-            LATENCY,
-            config.stream_type,
-            config.audio_format,
-            config.audio_type,
-            None,
-            Box::new(MediaPcmRecorder::new(samples)),
-        )
-        .await
-    {
-        Ok(stream) => {
-            tracing::info!(format = ?config.audio_format, "Media audio stream open");
-            Some(stream)
-        }
-        Err(e) => {
-            tracing::warn!("Media audio setup failed; the phone plays its own sound: {e}");
-            player.stop();
+        let (reply, taken) = oneshot::channel();
+        let request = match action {
+            Action::Restore => MainAudio::Restore(reply),
+            Action::Reopen => MainAudio::Recover(reply),
+            _ => MainAudio::Take(reply),
+        };
+        main_audio.send(request).await.ok()?;
+        if !taken.await.unwrap_or(false) {
+            if action == Action::Restore {
+                tracing::info!("Music restore deferred: route no longer owned");
+                let _ = main_audio.send(MainAudio::Release).await;
+                return None;
+            }
+            if action == Action::Reopen {
+                tracing::info!("Automatic audio recovery deferred by device");
+                player.pause();
+                return None;
+            }
+            tracing::warn!("The accessory won't give up main audio; the phone plays its own sound");
             player.release();
-            let _ = main_audio.send(MainAudio::Release).await;
-            None
+            return None;
+        }
+        // A refusal releases it.
+        player.hold(config);
+        // Ahead of SETUP, so less of the start is lost.
+        let samples = player.start();
+        match tx
+            .setup_audio(
+                LATENCY,
+                config.stream_type,
+                config.audio_format,
+                config.audio_type,
+                None,
+                Box::new(MediaPcmRecorder::new(samples)),
+            )
+            .await
+        {
+            Ok(stream) => {
+                tracing::info!(format = ?config.audio_format, "Media audio stream open");
+                return Some(stream);
+            }
+            Err(e) => {
+                player.stop();
+                if retry {
+                    retry = false;
+                    tracing::warn!("Media SETUP after voice failed, rechecking route in 500 ms: {e}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                tracing::warn!(?action, "Media audio setup failed: {e}");
+                if action != Action::Restore {
+                    player.release();
+                }
+                let _ = main_audio.send(MainAudio::Release).await;
+                return None;
+            }
         }
     }
 }
@@ -319,6 +452,27 @@ async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_restore_checks_playback_without_sending_media_keys() {
+        let (phase, actions) = step(Phase::Restoring, Event::Recover);
+        assert_eq!(phase, Phase::Open);
+        assert_eq!(actions, &[Action::Restore]);
+        for event in [Event::LingerOver, Event::Accessory(Interruption::Taken)] {
+            let (phase, actions) = step(Phase::Restoring, event);
+            assert_eq!(phase, Phase::Closed);
+            assert_eq!(actions, &[Action::Close]);
+        }
+        let (phase, actions) = step(Phase::Restoring, BORROWED);
+        assert_eq!(phase, Phase::VoiceBorrowed);
+        assert!(actions.is_empty());
+        let (phase, actions) = step(phase, RETURNED);
+        assert_eq!(phase, Phase::Restoring);
+        assert!(actions.is_empty());
+        let (phase, actions) = step(Phase::Restoring, Event::Output(Output::Phone));
+        assert_eq!(phase, Phase::OnPhone);
+        assert_eq!(actions, &[Action::Close, Action::LetGo]);
+    }
 
     /// The phase and every action after `events`.
     fn after(events: &[Event]) -> (Phase, Vec<Action>) {

@@ -75,6 +75,8 @@ message MicrophoneRequest
     optional int32 max_unacked = 4;
 }
 
+message Stop {}
+
 message MicrophoneResponse
 {
     required int32 status = 1;

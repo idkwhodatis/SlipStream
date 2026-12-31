@@ -274,6 +274,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startSession(
             Err(e) => tracing::error!("Session ended: {e}"),
             Ok(()) => {}
         }
+        ctl.microphone.interrupt("session ended");
         sessions().lock().unwrap().remove(&handle);
         let error = result.err().map(|e| e.to_string());
         platform.call_strings("ended", "(Ljava/lang/String;)V", &[error.as_deref()]);
@@ -302,6 +303,9 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_bridgeSettings(
     idle: jboolean,
 ) {
     if let Some(ctl) = session(handle) {
+        if idle == 0 {
+            ctl.microphone.interrupt("phone audio mode");
+        }
         ctl.settings.send_replace(libslipstream::airplay::BridgeSettings {
             pad_step: threshold.clamp(12, 40),
             auto_kit: auto_kit != 0,
@@ -357,6 +361,39 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(
     ctl.push_frame(data, keyframe != 0, codec_config != 0);
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_openVehicleMic(
+    _env: JNIEnv, _class: JClass, handle: jlong, id: jint, strict: jboolean,
+) -> jboolean {
+    session(handle).is_some_and(|ctl| {
+        !ctl.cancel.is_cancelled() && ctl.settings.borrow().phone_idle
+            && ctl.microphone.open(id, strict != 0)
+    }) as jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_readVehicleMic(
+    env: JNIEnv, _class: JClass, handle: jlong, id: jint, pcm: JShortArray,
+) -> jint {
+    let Some(ctl) = session(handle) else { return -1 };
+    let mut samples = [0i16; 320];
+    let count = ctl.microphone.read(id, &mut samples);
+    if count > 0 && env.set_short_array_region(&pcm, 0, &samples).is_err() {
+        tracing::warn!(id, "Vehicle PCM transfer failed");
+        return -1;
+    }
+    count
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_closeVehicleMic(
+    _env: JNIEnv, _class: JClass, handle: jlong, id: jint,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.microphone.close(id);
+    }
+}
+
 /// PCM16 samples captured by Android. Called from the audio capture thread.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushAudio(
@@ -409,6 +446,9 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_soundOnPhone(
     on_phone: jboolean,
 ) {
     if let Some(ctl) = session(handle) {
+        if on_phone != 0 {
+            ctl.microphone.interrupt("audio routed to phone");
+        }
         ctl.output_to(if on_phone != 0 { Output::Phone } else { Output::Accessory });
     }
 }

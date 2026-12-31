@@ -2,15 +2,7 @@
 
 package io.github.cfraz89.slipstream
 
-import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import io.github.cfraz89.slipstream.aa.AndroidAuto
-import io.github.cfraz89.slipstream.aa.AssistantMicService
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import android.graphics.Bitmap
@@ -140,32 +132,28 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
 
 @Composable
 private fun VoiceMicRow(context: Context, address: String) {
-    val enabled = AssistantMicService.enabled && address.equals(Profiles.activeDeviceAddress(), ignoreCase = true)
-    val intent = Intent(context, AssistantMicService::class.java).putExtra("device", address)
-    fun notifyUser(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-    fun enable() {
-        runCatching { context.startService(intent) }
-            .onFailure { notifyUser("Could not enable voice input. Reopen settings while connected.") }
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) enable() else notifyUser("Microphone access declined. Voice input remains off.")
-    }
+    val title = "Android Auto microphone"
+    var selected by remember(address) { mutableStateOf(DevicePrefs.vehicleMic(context, address)) }
+    var choosing by remember { mutableStateOf(false) }
     ListItem(
-        onClick = {
-            when {
-                enabled -> context.stopService(intent)
-                !AndroidAuto.streaming || !address.equals(Profiles.activeDeviceAddress(), ignoreCase = true) ->
-                    notifyUser("Connect this device to Android Auto first")
-                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED -> enable()
-                else -> permission.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        },
+        onClick = { choosing = true },
         leadingContent = { GlyphBadge(R.drawable.ic_sl_dial) },
-        supportingContent = { Text("This connection only. After Voice, share up to 20 seconds with Android Auto per press.") },
-        trailingContent = { Text(if (enabled) "On" else "Off") },
+        supportingContent = { Text(selected.detail) },
+        trailingContent = { Text(selected.label, style = MaterialTheme.typography.bodyMedium) },
         shapes = ListItemDefaults.segmentShapes(),
         colors = ListItemDefaults.segmentColors(),
-    ) { Text("Phone mic for Android Auto") }
+    ) { Text(title) }
+    if (choosing) {
+        val choices = VehicleMicMode.entries
+        ChoiceDialog(title, choices.map { it.label + " · " + it.detail }, choices.indexOf(selected), { choosing = false }) {
+            choosing = false
+            if (selected != choices[it]) {
+                selected = choices[it]
+                DevicePrefs.setVehicleMic(context, address, selected)
+                Session.current?.micSettingChanged(address)
+            }
+        }
+    }
 }
 
 @Composable

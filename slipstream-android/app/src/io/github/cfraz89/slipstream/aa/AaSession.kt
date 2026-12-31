@@ -51,7 +51,7 @@ class AaSession(
     @Volatile var handshook = false
         private set
 
-    internal val microphone = AaMicrophone { running && handshook && link.sendEncrypted(it) }
+    internal val microphone = AaMicrophone(keyHandler) { running && handshook && link.sendEncrypted(it) }
 
     /** Open until the handshake completes or the session ends. */
     private val handshake = CountDownLatch(1)
@@ -203,9 +203,19 @@ class AaSession(
                 end()
             }
             Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE -> end()
+            Control.ControlMsgType.MESSAGE_VOICE_SESSION_NOTIFICATION_VALUE -> {
+                val status = message.parse(Control.VoiceSessionNotification.newBuilder()).build().status
+                AaLog.i("Voice session $status")
+                when (status) {
+                    Control.VoiceSessionNotification.Status.START -> microphone.voiceKey()
+                    Control.VoiceSessionNotification.Status.END -> microphone.cancel("voice-end")
+                    else -> Unit
+                }
+            }
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
                 // Always granted; the phone plays it regardless.
                 val request = message.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
+                AaLog.i("Audio focus ${request.request}")
                 val state = when (request.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN
