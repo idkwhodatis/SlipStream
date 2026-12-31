@@ -18,7 +18,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** The coded frame requested from Android Auto; the picture is its centre inside the margins. */
-class AaGeometry(val picture: AaPicture, val density: Int) {
+class AaGeometry(val picture: AaPicture, val density: Int, val navigationPad: Pair<Int, Int>? = null) {
     val resolution get() = picture.codecResolution
     val frameWidth get() = picture.frameWidth
     val frameHeight get() = picture.frameHeight
@@ -305,6 +305,8 @@ class AaSession(
     private fun discovery(): AapMessage {
         val pcm16k = Media.AudioConfiguration.newBuilder()
             .setSampleRate(16000).setNumberOfBits(16).setNumberOfChannels(1).build()
+        val inputSource = AaInputs.source(controls, geometry)
+        AaLog.i("Input capability mode=$controls touchscreen=${inputSource.hasTouchscreen()} touchpad=${inputSource.hasTouchpad()}")
         val services = listOf(
             Control.Service.newBuilder().setId(Channel.SENSOR).setSensorSourceService(
                 Control.Service.SensorSourceService.newBuilder()
@@ -327,7 +329,7 @@ class AaSession(
                     ),
             ).build(),
             Control.Service.newBuilder().setId(Channel.INPUT).setInputSourceService(
-                AaInputs.source(controls, geometry),
+                inputSource,
             ).build(),
             // Android Auto drops a head unit with no audio sink or microphone.
             Control.Service.newBuilder().setId(Channel.AUDIO2).setMediaSinkService(

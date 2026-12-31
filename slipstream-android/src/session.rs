@@ -62,7 +62,7 @@ pub trait Platform: Send + Sync + 'static {
     fn play_media(&self, play: bool);
     /// Start encoding at the accessory's size, feeding [`SessionCtl::push_frame`].
     fn start_video(&self, video: &VideoConfig);
-    fn rotary_controller(&self, detected: bool);
+    fn rotary_controller(&self, detected: bool, pad: Option<(u32, u32)>);
     fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
     fn touch(&self, event: &TouchEvent);
@@ -529,7 +529,7 @@ pub async fn run(
     if let Some(value) = initial {
         platform.night_mode(value);
     }
-    platform.rotary_controller(conn.has_rotary());
+    platform.rotary_controller(conn.has_rotary(), conn.navigation_pad());
     platform.start_video(&video);
 
     let _keyframes = AbortOnDropHandle::new(tokio::spawn({

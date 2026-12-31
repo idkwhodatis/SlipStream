@@ -39,7 +39,7 @@ object Native {
         fun nightMode(night: Boolean)
 
         /** Reported before startVideo, for the Android Auto service announcement. */
-        fun rotaryController(detected: Boolean)
+        fun rotaryController(detected: Boolean, padWidth: Int, padHeight: Int)
 
         fun requestKeyframe()
 

@@ -49,6 +49,11 @@ a disposable Google APIs image and reinstall Slipstream.
   Check rotary detents, nudges, select and Back separately. Android Auto owns
   the focus groups; log actual transmitted relative/key events to identify
   whether a failure is inside Android Auto or the bridge.
+- [ ] **Vehicle** Compare Rotary only against Rotary + pad (test) at identical
+  resolution and DPI. The latter adds only the actually detected navigation
+  pad announcement, while preserving one wheel step per swipe. Confirm knob
+  rotation can focus an entire Coolwalk card and selecting it maximizes that
+  card; presence of a touchpad announcement alone does not pass this check.
 - [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
   buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
   Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.

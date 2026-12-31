@@ -111,7 +111,7 @@ object AndroidAuto {
         val detected = vehicle?.hasRotary == true
         val controls = DevicePrefs.aaControls(context).resolve(detected)
         AaLog.i("Controls=$controls rotaryDetected=$detected")
-        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls) { id ->
+        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls, vehicle?.navigationPad) { id ->
             vehicle?.openVehicleMic(id) ?: 0L
         }
         val g = owner.geometry

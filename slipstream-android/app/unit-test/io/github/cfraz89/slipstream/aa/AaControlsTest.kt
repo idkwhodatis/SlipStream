@@ -43,6 +43,26 @@ class AaControlsTest {
         assertTrue(65536 in dial.keycodesSupportedList)
     }
 
+    @Test
+    fun padDiagnosticOnlyAddsActualNavigationCapability() {
+        val withPad = AaGeometry(geometry.picture, geometry.density, 237 to 355)
+        val candidate = AaInputs.source(AaControls.PAD, withPad)
+        val baseline = AaInputs.source(AaControls.ROTARY, withPad)
+        assertTrue(candidate.hasTouchpad())
+        assertEquals(237, candidate.touchpad.width)
+        assertEquals(355, candidate.touchpad.height)
+        assertTrue(candidate.touchpad.uiNavigation)
+        assertFalse(candidate.touchpad.uiAbsolute)
+        assertFalse(candidate.touchpad.tapAsSelect)
+        assertEquals(baseline, candidate.toBuilder().clearTouchpad().build())
+        assertEquals(AaInputs.source(AaControls.ROTARY, geometry), AaInputs.source(AaControls.PAD, geometry))
+        for (code in listOf(65536, 65537, 65538, 65539, 65540, 65541, 19, 20, 21, 22, 23)) {
+            for (down in listOf(true, false)) {
+                assertEquals(wire(code, down, AaControls.ROTARY), wire(code, down, AaControls.PAD))
+            }
+        }
+    }
+
     private fun wire(code: Int, down: Boolean, mode: AaControls = AaControls.HYBRID): Wire.InputReport? {
         val action = Mappings.direct.action(requireNotNull(Input.of(code)))
         val event = AaInputs.report(mode, action, down) ?: return null

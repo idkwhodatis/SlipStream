@@ -115,6 +115,11 @@ impl AirPlayConnection {
             .any(|d| crate::hid::has_rotary(d.hid_descriptor.as_ref()))
     }
 
+    pub fn navigation_pad(&self) -> Option<(u32, u32)> {
+        self.tx.info_cached().hid_devices.iter()
+            .find_map(|d| crate::hid::navigation_pad(d.hid_descriptor.as_ref()))
+    }
+
     /// The accessory's /info value, then setNightMode commands. None leaves the choice to the phone.
     pub fn night_mode(&self) -> watch::Receiver<Option<bool>> {
         self.night.subscribe()

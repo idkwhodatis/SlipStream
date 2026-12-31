@@ -119,7 +119,15 @@ message Service
         }
         repeated uint32 keycodes_supported = 1;
         optional TouchConfig touchscreen = 2;
-        optional TouchConfig touchpad = 3;
+        message TouchPadConfig
+        {
+            required int32 width = 1;
+            required int32 height = 2;
+            optional bool ui_navigation = 3;
+            optional bool ui_absolute = 6;
+            optional bool tap_as_select = 7;
+        }
+        optional TouchPadConfig touchpad = 3;
     }
 
     message MediaSourceService

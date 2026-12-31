@@ -240,9 +240,13 @@ class Session(
     @Volatile var hasRotary = false
         private set
 
-    override fun rotaryController(detected: Boolean) {
+    @Volatile var navigationPad: Pair<Int, Int>? = null
+        private set
+
+    override fun rotaryController(detected: Boolean, padWidth: Int, padHeight: Int) {
         hasRotary = detected
-        Log.i(TAG, "Accessory rotary controller detected=$detected")
+        navigationPad = if (padWidth > 0 && padHeight > 0) padWidth to padHeight else null
+        Log.i(TAG, "Accessory rotary controller detected=$detected navigationPad=$navigationPad")
     }
 
     override fun nightMode(night: Boolean) {

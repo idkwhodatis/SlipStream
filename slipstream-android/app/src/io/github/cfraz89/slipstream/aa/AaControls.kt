@@ -10,6 +10,7 @@ enum class AaControls(val label: String, val detail: String, val rotary: Boolean
     AUTO("Auto", "Use rotary and touch when a knob is detected, otherwise touch and arrows", false, true),
     HYBRID("Rotary + touch", "Keep touch and use the dial for focus. If focus stays inside a split-screen card, try Rotary only.", true, true),
     ROTARY("Rotary only", "Prefer the controller layout. Touchscreen and phone touch input are disabled.", true, false),
+    PAD("Rotary + pad (test)", "Rotary only plus the real navigation-pad declaration. Try for split-card focus; gestures still step once.", true, false),
     TOUCH("Touch + arrows", "Use the original layout with arrow keys for dial steps. The taskbar may stay on the side.", false, true);
 
     fun resolve(detected: Boolean) = if (this == AUTO) {
@@ -34,6 +35,15 @@ internal object AaInputs {
                 Control.Service.InputSourceService.TouchConfig.newBuilder()
                     .setWidth(geometry.frameWidth).setHeight(geometry.frameHeight),
             )
+        }
+        if (mode == AaControls.PAD) {
+            geometry.navigationPad?.let { (width, height) ->
+                service.setTouchpad(
+                    Control.Service.InputSourceService.TouchPadConfig.newBuilder()
+                        .setWidth(width).setHeight(height).setUiNavigation(true)
+                        .setUiAbsolute(false).setTapAsSelect(false),
+                )
+            }
         }
         return service.build()
     }

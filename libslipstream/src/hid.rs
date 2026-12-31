@@ -79,6 +79,8 @@ struct Field {
     size: usize,
     relative: bool,
     signed: bool,
+    logical_min: i32,
+    logical_max: u32,
 }
 
 #[derive(Default)]
@@ -114,6 +116,20 @@ impl Layout {
 
 pub(crate) fn has_rotary(descriptor: &[u8]) -> bool {
     parse_descriptor(descriptor).rotary()
+}
+
+/// Only a recognized navigation pad with bounded zero-based coordinates.
+pub(crate) fn navigation_pad(descriptor: &[u8]) -> Option<(u32, u32)> {
+    let layout = parse_descriptor(descriptor);
+    if !layout.pad() {
+        return None;
+    }
+    let extent = |usage| {
+        layout.fields.iter().find(|f| f.page == 1 && f.usage == usage)
+            .filter(|f| f.logical_min == 0 && (1..65535).contains(&f.logical_max))
+            .map(|f| f.logical_max + 1)
+    };
+    Some((extent(0x30)?, extent(0x31)?))
 }
 
 pub(crate) fn is_touchscreen(descriptor: &[u8]) -> bool {
@@ -409,6 +425,8 @@ fn parse_descriptor(descriptor: &[u8]) -> Layout {
                             size,
                             relative,
                             signed: logical_min < 0,
+                            logical_min,
+                            logical_max,
                         });
                     }
                     bit += size;
@@ -520,6 +538,11 @@ mod tests {
         assert!(!has_rotary(KNOB));
         assert!(!has_rotary(AUTO_PAD));
         assert!(!has_rotary(AUTO_SCREEN));
+        assert_eq!(navigation_pad(AUTO_PAD), Some((237, 355)));
+        assert_eq!(navigation_pad(AUTO_SCREEN), None);
+        assert_eq!(navigation_pad(AUTO_KNOB), None);
+        assert_eq!(navigation_pad(AUTO_MEDIA), None);
+        assert_eq!(navigation_pad(&[]), None);
     }
 
     #[test]
