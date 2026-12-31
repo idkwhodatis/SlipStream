@@ -1,0 +1,72 @@
+name: AutoKit ARM64 diagnostics
+on:
+  push:
+    branches: ['test/autokit-setup-rx']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: idkwhodatis/CatPlay
+          ref: 74f962e77ae22d6af69607a2767db60572b52670
+          persist-credentials: false
+      - name: Exercise the pinned receiver metadata parser
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libdbus-1-dev libasound2-dev libavcodec-dev libavutil-dev libavformat-dev libudev-dev libswresample-dev libswscale-dev libclang-dev
+          cargo test -p catplay_carplay --lib --features setup-diagnostics info_accepts_an_omitted_manufacturer
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 slipstream-android/check-builds.py
+      - name: Free space on hosted runner
+        if: runner.environment == 'github-hosted'
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: slipstream-android
+          file: slipstream-android/Containerfile
+          tags: slipstream-android-build
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build, verify the signing certificate and check the ARM64 library
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.gradle ~/.cargo out
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/src" -w /src/slipstream-android -e GITHUB_SHA \
+            -e SLIPSTREAM_VERSION=autokit-debug \
+            -v ~/.gradle:/gradle -e GRADLE_USER_HOME=/gradle -e ANDROID_USER_HOME=/gradle/android \
+            -v ~/.cargo:/cargo -e CARGO_HOME=/cargo \
+            slipstream-android-build bash -ec '
+              gradle --no-daemon :slipstream:assembleDebug
+              apk=/src/target/gradle/slipstream/outputs/apk/debug/slipstream-debug.apk
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk"
+              cp "$apk" /src/out/Slipstream-AutoKit.apk
+            '
+          git diff --exit-code -- Cargo.lock
+          cd out
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("Slipstream-AutoKit.apk") as apk:
+              native = [n for n in apk.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+              assert any(b"SETUP_RX" in apk.read(n) for n in native), "missing ARM64 diagnostics"
+          PY
+          sha256sum Slipstream-AutoKit.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Slipstream-AutoKit-arm64
+          path: out/
+          if-no-files-found: error
+          retention-days: 14

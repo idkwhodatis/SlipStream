@@ -20,8 +20,8 @@ import io.github.cfraz89.slipstream.launcher.Prefs as LauncherPrefs
 /** What the device shows, and its input: the shell server's display in Slipstream mode, else Android Auto. */
 object DeviceDisplay {
     private const val TAG = "slipstream"
-    private const val PHONE_REMOTE = "$APP_ID/$APP_ID.PhoneRemoteActivity"
-    private const val LAUNCHER = "$APP_ID/$APP_ID.launcher.HomeActivity"
+    private const val PHONE_REMOTE = "$APP_ID/io.github.cfraz89.slipstream.PhoneRemoteActivity"
+    private const val LAUNCHER = "$APP_ID/io.github.cfraz89.slipstream.launcher.HomeActivity"
 
     private const val KEY_HOME_APP = "app"
     private const val PHONE_HOME = "@home"
