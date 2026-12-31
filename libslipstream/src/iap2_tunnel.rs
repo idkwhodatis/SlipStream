@@ -196,11 +196,11 @@ pub(crate) async fn run_with_metadata<S>(
             }
             if !subscription.wants_artwork() {
                 let (cancel, _) = artwork.replace(0, &[], false, entry.version, now);
-                if let Some(cancel) = cancel {
-                    if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await {
-                        tracing::warn!(?e, "iAP2 artwork cancellation failed");
-                        return;
-                    }
+                if let Some(cancel) = cancel
+                    && let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await
+                {
+                    tracing::warn!(?e, "iAP2 artwork cancellation failed");
+                    return;
                 }
             }
         }
@@ -212,11 +212,11 @@ pub(crate) async fn run_with_metadata<S>(
                     let (cancel, next) = artwork.replace(item.id(), &item.artwork,
                         subscription.wants_artwork(), entry.version, now);
                     setup = next;
-                    if let Some(cancel) = cancel {
-                        if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await {
-                            tracing::warn!(?e, "iAP2 artwork cancellation failed");
-                            return;
-                        }
+                    if let Some(cancel) = cancel
+                        && let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, cancel).await
+                    {
+                        tracing::warn!(?e, "iAP2 artwork cancellation failed");
+                        return;
                     }
                 }
                 let reference = artwork.reference();
@@ -253,11 +253,11 @@ pub(crate) async fn run_with_metadata<S>(
         if let Some(entry) = &file && artwork.sending() && iap2.can_send_now().await {
             let max = iap2.link.lock().await.params.max_length as usize;
             let capacity = max.saturating_sub(Packet::wire_len(2)).min(2000);
-            if let Some(payload) = artwork.chunk(capacity, tokio::time::Instant::now()) {
-                if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, payload).await {
-                    tracing::warn!(?e, "iAP2 artwork data failed");
-                    return;
-                }
+            if let Some(payload) = artwork.chunk(capacity, tokio::time::Instant::now())
+                && let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, payload).await
+            {
+                tracing::warn!(?e, "iAP2 artwork data failed");
+                return;
             }
         }
     }
