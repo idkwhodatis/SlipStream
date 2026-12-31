@@ -19,10 +19,10 @@ enum class Input(val code: Int, val title: String, val pulse: Action? = null) {
     // Private codes from libslipstream/hid.rs, converted to actions before entering AAP.
     DIAL_LEFT(65536, "Rotate counterclockwise", Action.PREVIOUS),
     DIAL_RIGHT(65537, "Rotate clockwise", Action.NEXT),
-    SWIPE_UP(65538, "Swipe up", Action.UP),
-    SWIPE_DOWN(65539, "Swipe down", Action.DOWN),
-    SWIPE_LEFT(65540, "Swipe left", Action.LEFT),
-    SWIPE_RIGHT(65541, "Swipe right", Action.RIGHT);
+    SWIPE_UP(65538, "Swipe up", Action.PREVIOUS),
+    SWIPE_DOWN(65539, "Swipe down", Action.NEXT),
+    SWIPE_LEFT(65540, "Swipe left", Action.PREVIOUS),
+    SWIPE_RIGHT(65541, "Swipe right", Action.NEXT);
 
     companion object {
         fun of(code: Int) = entries.firstOrNull { it.code == code }

@@ -435,6 +435,38 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushAudio(
 
 /// Whether the phone is playing anything the device's speakers should carry.
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_nowPlaying(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    title: JString,
+    artist: JString,
+    album: JString,
+    app: JString,
+    package: JString,
+    duration: jlong,
+    elapsed: jlong,
+    status: jint,
+) {
+    let Some(ctl) = session(handle) else { return };
+    if ctl.cancel.is_cancelled() || !ctl.settings.borrow().auto_kit {
+        return;
+    }
+    let mut field = |s: &JString| string(&mut env, s).unwrap_or_default();
+    let item = libslipstream::now_playing::NowPlaying {
+        title: field(&title),
+        artist: field(&artist),
+        album: field(&album),
+        app: field(&app),
+        package: field(&package),
+        duration_ms: duration.clamp(0, u32::MAX as i64) as u32,
+        elapsed_ms: elapsed.clamp(0, u32::MAX as i64) as u32,
+        status: status.clamp(0, 2) as u8,
+    };
+    ctl.now_playing.send_replace(Some(item));
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_mediaPlaying(
     _env: JNIEnv,
     _class: JClass,

@@ -98,6 +98,12 @@ object Native {
     @JvmStatic
     external fun wifiJoined(handle: Long, iface: String?, detail: String?)
 
+    @JvmStatic
+    external fun nowPlaying(
+        handle: Long, title: String, artist: String, album: String, app: String,
+        packageName: String, durationMs: Long, elapsedMs: Long, status: Int,
+    )
+
     /** Whether the phone is playing anything the device's speakers should carry. */
     @JvmStatic
     external fun mediaPlaying(handle: Long, playing: Boolean)

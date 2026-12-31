@@ -8,11 +8,13 @@ use catplay_carplay::carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef
 use catplay_carplay::msg::{Command, CommandIApSendMessage};
 use deku::prelude::*;
 use iap2_proto::iap2::Iap2;
-use iap2_proto::ops::control::{ControlMessage, ControlMessageId};
+use iap2_proto::ops::control::ControlMessageSet;
+use iap2_proto::packet::ControlByte;
+use crate::now_playing::{NowPlaying, Subscription};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -106,12 +108,25 @@ pub async fn start_session(
     Ok(iap2)
 }
 
-/// Drives the link layer for the AirPlay session's life. Control messages are only logged.
+/// Drives the link layer for the AirPlay session's life.
 pub async fn run<S>(iap2: Iap2<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    run_with_metadata(iap2, watch::channel(None).1).await;
+}
+
+pub(crate) async fn run_with_metadata<S>(
+    iap2: Iap2<S>,
+    mut playing: watch::Receiver<Option<NowPlaying>>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let control = iap2.control_session_id().await.ok();
+    let mut subscription = Subscription::default();
+    let mut connected = true;
     loop {
+        let mut publish = false;
         tokio::select! {
             received = iap2.receive_packet() => match received {
                 Ok(packet) => {
@@ -119,18 +134,16 @@ where
                         tracing::warn!("Accessory re-sent SYN on the tunnel; ending");
                         return;
                     }
-                    match ControlMessage::from_bytes((&packet.payload, 0)) {
-                        Ok((_, msg)) => tracing::info!(
-                            id = ?msg.message_id,
-                            params = msg.parameters.len(),
-                            payload = %loggable(msg.message_id, &packet.payload),
-                            "iAP2 tunnel: control message"
-                        ),
-                        Err(_) => tracing::info!(
-                            bytes = packet.payload.len(),
-                            payload = %hex(&packet.payload),
-                            "iAP2 tunnel: non-control session data"
-                        ),
+                    if Some(packet.header.session_id) == control
+                        && let Ok((_, set)) = ControlMessageSet::from_bytes((&packet.payload, 0))
+                    {
+                        for msg in set.messages {
+                            tracing::info!(id = ?msg.message_id, params = msg.parameters.len(),
+                                "iAP2 tunnel: control message");
+                            publish |= subscription.command(&msg);
+                        }
+                    } else {
+                        tracing::debug!(bytes = packet.payload.len(), "iAP2 tunnel: unhandled data");
                     }
                 }
                 Err(e) => {
@@ -138,25 +151,35 @@ where
                     return;
                 }
             },
+            changed = playing.changed(), if connected && subscription.active() => {
+                connected = changed.is_ok();
+                publish = connected;
+            }
             // Transmitting must stay outside the select; it isn't cancellation-safe.
             () = iap2.wait_for_link_work() => {}
+        }
+        if publish && connected && let Some(sid) = control {
+            let snapshot = playing.borrow_and_update().clone();
+            if let Some(item) = snapshot && let Some(update) = subscription.update(&item) {
+                match update.to_bytes() {
+                    Ok(bytes) => {
+                        let status = item.status;
+                        let groups = update.parameters.len();
+                        match iap2.send_packet(ControlByte::with_ack(), sid, bytes).await {
+                            Ok(()) => {
+                                tracing::info!(status, groups, "iAP2 NowPlayingUpdate queued");
+                                subscription.sent(item);
+                            }
+                            Err(e) => tracing::warn!(?e, "iAP2 NowPlayingUpdate failed"),
+                        }
+                    }
+                    Err(e) => tracing::warn!(?e, "Could not encode iAP2 NowPlayingUpdate"),
+                }
+            }
         }
         if let Err(e) = iap2.maintain().await {
             tracing::warn!(?e, "iAP2 tunnel maintenance failed");
             return;
         }
     }
-}
-
-/// Withholds messages carrying the WiFi password.
-fn loggable(id: ControlMessageId, payload: &[u8]) -> String {
-    match id {
-        ControlMessageId::AccessoryWiFiConfigurationInformation
-        | ControlMessageId::CarPlayStartSession => String::from("(withheld)"),
-        _ => hex(payload),
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

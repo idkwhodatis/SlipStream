@@ -60,6 +60,7 @@ class Session(
     private var layout: Navbar.Layout? = null
     private var stream: ScreenStream? = null
     private var audioCapture: ShellAudioCapture? = null
+    private val nowPlaying = VehicleNowPlaying(context, handler) { it.publish(handle) }
     private val playback = MediaPlayback(context, handler) { Native.mediaPlaying(handle, it) }
     private val settings = Profiles.global(context)
     private val manager = context.getSystemService(AudioManager::class.java)
@@ -279,6 +280,7 @@ class Session(
             AaNight.vehicle(vehicleNight)
             playback.start()
             open(v)
+            if (isAutoKit) nowPlaying.start()
         }
     }
 
@@ -445,6 +447,7 @@ class Session(
         val cleanup = Runnable {
             settings.unregisterOnSharedPreferenceChangeListener(settingsChanged)
             manager.removeOnModeChangedListener(modeListener)
+            nowPlaying.stop()
             playback.stop()
             audioCapture?.stop()
             audioCapture = null

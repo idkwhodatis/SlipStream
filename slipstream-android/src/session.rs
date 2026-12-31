@@ -109,6 +109,7 @@ pub struct SessionCtl {
     output: watch::Sender<Output>,
     pub microphone: libslipstream::vehicle_mic::VehicleMic,
     pub resync: Arc<tokio::sync::Notify>,
+    pub now_playing: watch::Sender<Option<libslipstream::now_playing::NowPlaying>>,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,
 }
@@ -473,6 +474,9 @@ pub async fn run(
 
     conn.settings = ctl.settings.subscribe();
     conn.resync = ctl.resync.clone();
+    if ctl.settings.borrow().auto_kit {
+        conn.now_playing = ctl.now_playing.subscribe();
+    }
     conn.microphone = ctl.microphone.clone();
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc

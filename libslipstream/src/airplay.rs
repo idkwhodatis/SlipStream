@@ -92,6 +92,7 @@ pub struct AirPlayConnection {
     pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
     pub resync: Arc<tokio::sync::Notify>,
+    pub now_playing: watch::Receiver<Option<crate::now_playing::NowPlaying>>,
     tx: AirPlayTransmitterProxyRef,
     night: watch::Sender<Option<bool>>,
     pub width: u32,
@@ -302,6 +303,7 @@ pub async fn connect_airplay(
         microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
         resync: Default::default(),
+        now_playing: watch::channel(None).1,
         night: accessory_night(info),
         tx,
         width,
@@ -406,6 +408,7 @@ pub async fn run_video_stream(
         microphone,
         settings,
         resync,
+        now_playing,
         tx,
         night,
         width,
@@ -428,7 +431,7 @@ pub async fn run_video_stream(
     let tunnel_used = tunnel.when_used();
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
-            Ok(iap2) => crate::iap2_tunnel::run(iap2).await,
+            Ok(iap2) => crate::iap2_tunnel::run_with_metadata(iap2, now_playing).await,
             Err(e) => tracing::warn!(?e, "iAP2 tunnel session did not come up"),
         }
     }));

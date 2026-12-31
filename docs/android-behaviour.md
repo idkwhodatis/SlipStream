@@ -11,8 +11,15 @@ a disposable Google APIs image and reinstall Slipstream.
 
 ## AutoKit diagnostics
 
-- [x] A rotary controller with X/Y tilt enables hybrid mode by default. Wheel events, key
-  releases, swipes and per-device overrides stay independent. [AaControlsTest]
+- [x] A rotary controller with X/Y tilt enables hybrid mode by default. With Direct,
+  a swipe up or left produces one counterclockwise step, down or right one clockwise
+  step. Tilting the knob still sends an arrow key. [AaControlsTest]
+- [x] Media session position tracks playback speed, respects pauses and stays within
+  the duration when known. [VehicleNowPlayingTest]
+- [ ] **Vehicle** On a subscribed AutoKit connection, play, pause, seek, switch apps
+  and skip to a different track. Check the device's title, artist, album, player and
+  progress. Verify stale fields clear on stop. The launcher media listener needs
+  notification access. Verify audio continues without it. Artwork is outside this test.
 - [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
   buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
   Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.
@@ -367,6 +374,7 @@ The process restart check does not exercise a phone reboot.
 [HomeNavigationTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeNavigationTest.kt
 [HomeStateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/HomeStateTest.kt
 [AaControlsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaControlsTest.kt
+[VehicleNowPlayingTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VehicleNowPlayingTest.kt
 [AaNightTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaNightTest.kt
 [ShizukuAccessTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ShizukuAccessTest.kt
 [AaResolutionPrefsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/aa/AaResolutionPrefsTest.kt
@@ -426,7 +434,7 @@ The process restart check does not exercise a phone reboot.
   Reopen only for continuing playback, with the screen, no call or speech, and low priority.
   Selecting another source or pausing must never cause an unsolicited Play.
 - [ ] Device display settings store Low, Normal or High touchpad sensitivity independently.
-  One contact generates at most one direction until lift. Check all four directions and
+  One contact generates at most one rotary step until lift. Check all four directions and
   both Back buttons. Compare HID, mapping, binding and AA send logs.
 - [ ] Test the steering-wheel voice key on and off the projected screen. AutoKit prewarm
   followed by release and a full press sequence should each trigger one mapped Voice tap.

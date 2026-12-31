@@ -65,14 +65,29 @@ class AaControlsTest {
     }
 
     @Test
-    fun backSelectNudgesAndSwipesStayIndependentOfScroll() {
-        val codes = listOf(4, 19, 20, 21, 22, 23)
-        for ((code, expected) in codes.map { it to it } + (65538..65541).zip(19..22)) {
+    fun eachSwipeMatchesOneWheelDetentIncludingTheTouchOnlyFallback() {
+        val directions = listOf(
+            Input.SWIPE_UP to Input.DIAL_LEFT,
+            Input.SWIPE_LEFT to Input.DIAL_LEFT,
+            Input.SWIPE_DOWN to Input.DIAL_RIGHT,
+            Input.SWIPE_RIGHT to Input.DIAL_RIGHT,
+        )
+        for ((swipe, dial) in directions) {
+            for (mode in listOf(AaControls.HYBRID, AaControls.ROTARY, AaControls.TOUCH)) {
+                assertEquals(requireNotNull(wire(dial.code, true, mode)), wire(swipe.code, true, mode))
+                assertEquals(wire(dial.code, false, mode), wire(swipe.code, false, mode))
+            }
+        }
+    }
+
+    @Test
+    fun backSelectAndNudgesStayIndependentOfScroll() {
+        for (code in listOf(4, 19, 20, 21, 22, 23)) {
             for (down in listOf(true, false)) {
                 val event = requireNotNull(wire(code, down))
                 assertFalse(event.hasRelativeEvent())
                 val key = event.keyEvent.keysList.single()
-                assertEquals(expected, key.keycode)
+                assertEquals(code, key.keycode)
                 assertEquals(down, key.down)
             }
         }
