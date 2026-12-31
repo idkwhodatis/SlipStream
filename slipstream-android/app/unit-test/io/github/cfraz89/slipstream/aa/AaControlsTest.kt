@@ -4,6 +4,7 @@ import android.app.Application
 import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.Input
+import io.github.cfraz89.slipstream.PadSensitivity
 import io.github.cfraz89.slipstream.Mappings
 import io.github.cfraz89.slipstream.aa.proto.Input as Wire
 import org.junit.Assert.assertEquals
@@ -72,6 +73,33 @@ class AaControlsTest {
         }
         assertNull(AaInputs.button(65536, true))
         assertNull(AaInputs.button(65541, true))
+    }
+
+    @Test
+    fun voiceAndBackHaveIndependentPressAndReleaseInEveryMode() {
+        for (mode in AaControls.entries) {
+            val declared = AaInputs.source(mode, geometry).keycodesSupportedList
+            for ((source, target) in listOf(231 to 84, 4 to 4)) {
+                assertTrue(target in declared)
+                for (down in listOf(true, false)) {
+                    val key = requireNotNull(wire(source, down, mode)).keyEvent.keysList.single()
+                    assertEquals(target, key.keycode)
+                    assertEquals(down, key.down)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sensitivityIsLivePerDeviceAndNormalByDefault() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "aa:bb:cc:11:00:01"
+        assertEquals(24, DevicePrefs.sensitivity(app, address).threshold)
+        DevicePrefs.setSensitivity(app, address, PadSensitivity.HIGH)
+        assertEquals(12, DevicePrefs.sensitivity(app, address.uppercase()).threshold)
+        assertEquals(24, DevicePrefs.sensitivity(app, "aa:bb:cc:11:00:02").threshold)
+        DevicePrefs.setSensitivity(app, address, PadSensitivity.LOW)
+        assertEquals(40, DevicePrefs.sensitivity(app, address).threshold)
     }
 
     @Test

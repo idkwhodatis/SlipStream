@@ -292,6 +292,24 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_stopSession(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_bridgeSettings(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    threshold: jint,
+    auto_kit: jboolean,
+    idle: jboolean,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.settings.send_replace(libslipstream::airplay::BridgeSettings {
+            pad_step: threshold.clamp(12, 40),
+            auto_kit: auto_kit != 0,
+            phone_idle: idle != 0,
+        });
+    }
+}
+
 /// `iface` null means the join failed, with `detail` saying why; otherwise `detail` is the MAC
 /// the interface joined with.
 #[unsafe(no_mangle)]

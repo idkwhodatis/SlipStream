@@ -76,6 +76,9 @@ object Native {
     ): Long
 
     @JvmStatic
+    external fun bridgeSettings(handle: Long, threshold: Int, autoKit: Boolean, idle: Boolean)
+
+    @JvmStatic
     external fun stopSession(handle: Long)
 
     /** Null [iface] means the join failed, with [detail] the reason; else [detail] is the MAC. */

@@ -5,6 +5,10 @@ import io.github.cfraz89.slipstream.aa.AaControls
 import io.github.cfraz89.slipstream.aa.AaResolution
 import org.json.JSONObject
 
+enum class PadSensitivity(val label: String, val threshold: Int) {
+    LOW("Low", 40), NORMAL("Normal", 24), HIGH("High", 12)
+}
+
 /** Settings of a device's screen, by its address. */
 object DevicePrefs {
     private const val KEY = "unit_settings"
@@ -25,6 +29,16 @@ object DevicePrefs {
     }
 
     private const val AA_RESOLUTION = "aa_resolution"
+    private const val PAD = "pad_sensitivity"
+
+    fun sensitivity(context: Context, address: String): PadSensitivity {
+        val saved = get(context, address, PAD, "")
+        return PadSensitivity.entries.firstOrNull { it.name == saved } ?: PadSensitivity.NORMAL
+    }
+
+    fun setSensitivity(context: Context, address: String, value: PadSensitivity) =
+        put(context, address, PAD, value.name)
+
     private const val AA_CONTROLS = "aa_controls"
 
     fun aaControls(context: Context, address: String? = current(context)): AaControls =

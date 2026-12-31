@@ -55,6 +55,8 @@ fn key_for(page: u16, usage: u16) -> Option<u32> {
         (0x01, 0x91) => key::DPAD_DOWN,
         (0x01, 0x92) => key::DPAD_RIGHT,
         (0x01, 0x93) => key::DPAD_LEFT,
+        // Consumer Voice Command and AC Search.
+        (0x0c, 0xcf | 0x221) => key::VOICE_ASSIST,
         (0x0c, 0x223) => key::HOME,
         (0x0c, 0x224) => key::BACK,
         (0x0c, 0xb0) => key::MEDIA_PLAY,
@@ -141,7 +143,7 @@ fn tap(events: &mut Vec<KeyEvent>, code: u32) {
 enum Controls {
     Buttons,
     Rotary,
-    Pad { anchor: Option<(i32, i32)> },
+    Pad(Contact),
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +169,7 @@ impl Device {
             .filter(|f| key_for(f.page, f.usage).is_some() || is_dial(f) || (rotary && is_nudge(f)))
             .collect();
         let controls = if pad {
-            Controls::Pad { anchor: None }
+            Controls::Pad(Contact::Idle)
         } else if rotary {
             Controls::Rotary
         } else if !fields.is_empty() {
@@ -186,14 +188,18 @@ impl Device {
     pub(crate) fn navigation_source(&self) -> Option<&'static str> {
         match self.controls {
             Controls::Rotary => Some("knob"),
-            Controls::Pad { .. } => Some("pad"),
+            Controls::Pad(_) => Some("pad"),
             Controls::Buttons => None,
         }
     }
 
     pub fn decode(&mut self, report: &[u8]) -> Vec<KeyEvent> {
-        if let Controls::Pad { anchor } = &mut self.controls {
-            return swipe(anchor, report);
+        self.decode_at(report, 24)
+    }
+
+    pub(crate) fn decode_at(&mut self, report: &[u8], threshold: i32) -> Vec<KeyEvent> {
+        if let Controls::Pad(contact) = &mut self.controls {
+            return swipe(contact, report, threshold);
         }
         let mut events = Vec::new();
         if self.fields.iter().any(|f| f.bit + f.size > report.len() * 8) {
@@ -234,34 +240,41 @@ impl Device {
     }
 }
 
-fn swipe(anchor: &mut Option<(i32, i32)>, report: &[u8]) -> Vec<KeyEvent> {
-    // 24 logical units are about 4 mm on the 236 × 354 pad.
-    const STEP: i32 = 24;
+#[derive(Debug, Clone, Copy)]
+enum Contact {
+    Idle,
+    Tracking(i32, i32),
+    Fired,
+}
+
+fn swipe(contact: &mut Contact, report: &[u8], threshold: i32) -> Vec<KeyEvent> {
     let mut events = Vec::new();
-    let [status, x0, x1, y0, y1, ..] = *report else {
-        return events;
-    };
+    let [status, x0, x1, y0, y1, ..] = *report else { return events };
     if status & 1 == 0 {
-        *anchor = None;
+        *contact = Contact::Idle;
         return events;
     }
     let x = i32::from(u16::from_le_bytes([x0, x1]));
     let y = i32::from(u16::from_le_bytes([y0, y1]));
-    let (start_x, start_y) = *anchor.get_or_insert((x, y));
-    let (dx, dy) = (x - start_x, y - start_y);
+    let (dx, dy) = match *contact {
+        Contact::Idle => {
+            *contact = Contact::Tracking(x, y);
+            return events;
+        }
+        Contact::Tracking(x0, y0) => (x - x0, y - y0),
+        Contact::Fired => return events,
+    };
     let horizontal = dx.abs() >= dy.abs();
     let delta = if horizontal { dx } else { dy };
-    if delta.abs() >= STEP {
-        *anchor = Some((x, y));
+    if delta.abs() >= threshold {
+        *contact = Contact::Fired;
         let code = match (horizontal, delta > 0) {
             (true, false) => key::SWIPE_LEFT,
             (true, true) => key::SWIPE_RIGHT,
             (false, false) => key::SWIPE_UP,
             (false, true) => key::SWIPE_DOWN,
         };
-        for _ in 0..(delta.abs() / STEP).min(4) {
-            tap(&mut events, code);
-        }
+        tap(&mut events, code);
     }
     events
 }
@@ -515,7 +528,30 @@ mod tests {
             assert!(pad.decode(&[0; 19]).is_empty());
         }
         assert!(pad.decode(&[1, 0, 0, 0, 0]).is_empty());
-        assert_eq!(pad.decode(&[1, 0, 0, 0x62, 1]), [press(65539), release(65539)].repeat(4));
+        assert_eq!(pad.decode(&[1, 0, 0, 0x62, 1]), [press(65539), release(65539)]);
+        assert!(pad.decode(&[1, 230, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn a_contact_can_fire_only_once_even_if_sensitivity_changes() {
+        let mut pad = Device::new("TouchPad", AUTO_PAD).unwrap();
+        for threshold in [12, 24, 40] {
+            assert!(pad.decode_at(&[1, 0, 0, 0, 0], threshold).is_empty());
+            assert!(pad.decode_at(&[1, threshold as u8 - 1, 0, 0, 0], threshold).is_empty());
+            assert_eq!(pad.decode_at(&[1, threshold as u8, 0, 0, 0], threshold),
+                [press(65541), release(65541)]);
+            assert!(pad.decode_at(&[1, 0, 0, 250, 0], 12).is_empty());
+            assert!(pad.decode(&[0; 19]).is_empty());
+        }
+    }
+
+    #[test]
+    fn voice_command_has_a_release_and_is_not_a_call_key() {
+        let descriptor = [0x05,0x0c,0x09,1,0xa1,1,0x09,0xcf,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,0xc0];
+        let mut voice = Device::new("Voice", &descriptor).unwrap();
+        assert_eq!(voice.decode(&[1]), [voice_assist(true)]);
+        assert!(voice.decode(&[1]).is_empty());
+        assert_eq!(voice.decode(&[0]), [voice_assist(false)]);
     }
 
     #[test]

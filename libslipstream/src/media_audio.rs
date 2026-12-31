@@ -54,6 +54,8 @@ pub struct MediaSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interruption {
     Taken,
+    CheckPlayback,
+    ProjectionVisible,
     Borrowed,
     Returned,
 }
@@ -74,6 +76,7 @@ impl Interruption {
 pub(crate) enum MainAudio {
     /// Answers whether the accessory allows it.
     Take(oneshot::Sender<bool>),
+    Recover(oneshot::Sender<bool>),
     /// Back to whoever had it.
     Release,
 }
@@ -82,6 +85,7 @@ pub(crate) enum MainAudio {
 enum Phase {
     /// Until playback next starts, so also after the accessory takes over.
     Closed,
+    Checking,
     Open,
     /// Open with nothing playing.
     Lingering,
@@ -96,6 +100,7 @@ enum Event {
     Playing,
     Stopped,
     LingerOver,
+    Recover,
     Accessory(Interruption),
     Output(Output),
 }
@@ -103,6 +108,7 @@ enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Open,
+    Reopen,
     Close,
     Pause,
     Resume,
@@ -127,6 +133,12 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
         }
         (_, Event::Output(Output::Phone)) => (Phase::OnPhone, &[LetGo]),
 
+        (Phase::Open, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Checking, &[Close]),
+        (Phase::Lingering, Event::Accessory(Interruption::CheckPlayback)) => (Phase::Closed, &[Close]),
+        (Phase::Closed, Event::Accessory(Interruption::ProjectionVisible)) => (Phase::Checking, &[]),
+        (Phase::Checking, Event::Recover) => (Phase::Open, &[Action::Reopen]),
+        (Phase::Checking, Event::Stopped | Event::Accessory(Taken)) => (Phase::Closed, &[]),
+        (Phase::Checking, Event::Accessory(Borrowed)) => (Phase::Borrowed { resume: false }, &[]),
         (Phase::Closed, Event::Playing) => (Phase::Open, &[Open]),
         (Phase::Lingering, Event::Playing) => (Phase::Open, &[]),
         (Phase::Borrowed { .. }, Event::Playing) => (Phase::Borrowed { resume: true }, &[]),
@@ -180,7 +192,9 @@ pub(crate) async fn run(
             Event::Playing
         } else {
             tokio::select! {
+                biased;
                 interruption = interruptions.recv() => match interruption {
+                    Some(Interruption::ProjectionVisible) if !*playing.borrow() => continue,
                     Some(interruption) => Event::Accessory(interruption),
                     None => return,
                 },
@@ -198,6 +212,13 @@ pub(crate) async fn run(
                     }
                     Err(_) => return,
                 },
+                () = tokio::time::sleep_until(linger_until), if phase == Phase::Checking => {
+                    if *playing.borrow() && *output.borrow() == Output::Accessory {
+                        Event::Recover
+                    } else {
+                        Event::Stopped
+                    }
+                }
                 () = tokio::time::sleep_until(linger_until), if phase == Phase::Lingering => {
                     // Playback the accessory interrupted may never have stopped.
                     if *playing.borrow() { Event::Playing } else { Event::LingerOver }
@@ -205,6 +226,11 @@ pub(crate) async fn run(
             }
         };
         let (next, actions) = step(phase, event);
+        if next == Phase::Checking && phase != next {
+            // Start the grace period after TEARDOWN when a stream was open.
+            let wait = if stream.is_some() { TEARDOWN } else { Duration::ZERO };
+            linger_until = Instant::now() + wait + Duration::from_millis(800);
+        }
         if next != phase {
             tracing::info!(?event, from = ?phase, to = ?next, "Media audio");
         }
@@ -219,8 +245,9 @@ pub(crate) async fn run(
                     player.hold(&config);
                 }
                 Action::LetGo => player.release(),
-                Action::Open => {
-                    stream = open(&tx, &config, player.as_ref(), &main_audio).await;
+                Action::Open | Action::Reopen => {
+                    let recover = *action == Action::Reopen;
+                    stream = open(&tx, &config, player.as_ref(), &main_audio, recover).await;
                     if stream.is_none() {
                         phase = Phase::Closed;
                     }
@@ -245,10 +272,17 @@ async fn open(
     config: &MediaAudioConfig,
     player: &dyn MediaPlayer,
     main_audio: &mpsc::Sender<MainAudio>,
+    recover: bool,
 ) -> Option<TeardownGuard<StreamType>> {
     let (reply, taken) = oneshot::channel();
-    main_audio.send(MainAudio::Take(reply)).await.ok()?;
+    let request = if recover { MainAudio::Recover(reply) } else { MainAudio::Take(reply) };
+    main_audio.send(request).await.ok()?;
     if !taken.await.unwrap_or(false) {
+        if recover {
+            tracing::info!("Automatic audio recovery deferred by device");
+            player.pause();
+            return None;
+        }
         tracing::warn!("The accessory won't give up main audio; the phone plays its own sound");
         player.release();
         return None;
@@ -327,6 +361,20 @@ mod tests {
             after(&[&taken[..], &[Event::Playing]].concat()),
             (Phase::Open, vec![Open, Pause, Close, Open])
         );
+    }
+
+    #[test]
+    fn adapter_recovery_needs_no_playback_edge_and_never_sends_play() {
+        let check = Event::Accessory(Interruption::CheckPlayback);
+        let visible = Event::Accessory(Interruption::ProjectionVisible);
+        let active = [Event::Playing, check, Event::Recover];
+        assert_eq!(after(&active), (Phase::Open, vec![Action::Open, Action::Close, Action::Reopen]));
+        assert_eq!(after(&[Event::Playing, check, Event::Stopped, Event::Recover]).0, Phase::Closed);
+        assert_eq!(after(&[Event::Playing, check, TO_PHONE, Event::Recover]).0, Phase::OnPhone);
+        assert_eq!(after(&[Event::Playing, check, BORROWED, Event::Recover]).0,
+            Phase::Borrowed { resume: false });
+        assert_eq!(after(&[Event::Playing, TAKEN, visible, Event::Recover]).0, Phase::Open);
+        assert_eq!(after(&[Event::Playing, visible]).1, [Action::Open]);
     }
 
     #[test]

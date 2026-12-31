@@ -374,7 +374,11 @@ object AndroidAuto {
             if (input == null) {
                 owner.key(if (code == KeyEvent.KEYCODE_ASSIST) KeyEvent.KEYCODE_SEARCH else code, down)
             } else {
-                owner.presses.press(Mappings.active(context), input, down)
+                val mapping = Mappings.active(context)
+                if (input == Input.BACK || input == Input.VOICE) {
+                    AaLog.i("Control source=$input down=$down single=${mapping.action(input)}")
+                }
+                owner.presses.press(mapping, input, down)
             }
         }
     }

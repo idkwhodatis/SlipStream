@@ -401,3 +401,22 @@ The process restart check does not exercise a phone reboot.
 [VersionsScreenTest]: ../slipstream-android/app/android-test/io/github/cfraz89/slipstream/VersionsScreenTest.kt
 [OlderBuildTest]: ../slipstream-android/app/scenarios/io/github/cfraz89/slipstream/scenarios/OlderBuildTest.kt
 [WirelessPairingTest]: ../slipstream-android/app/scenarios/io/github/cfraz89/slipstream/scenarios/WirelessPairingTest.kt
+
+### AutoKit projection checks
+
+- [ ] Keep the native picture and run a static map, then navigation. A burst of refresh
+  requests shares a 500 ms minimum interval with recovery after dropped frames. After a
+  drop, wait for the queue to drain and a new keyframe before forwarding deltas.
+- [ ] After six seconds without screen transport progress or an unexpected screen socket
+  close on AutoKit, retry iAP before joining WiFi early. Stop the extra attempts after
+  three windows, on a new session, or when disabled. A manual disconnect stays disconnected.
+- [ ] During music playback, a nonexclusive AutoKit takeover can be rechecked after teardown.
+  Reopen only for continuing playback, with the screen, no call or speech, and low priority.
+  Selecting another source or pausing must never cause an unsolicited Play.
+- [ ] Device display settings store Low, Normal or High touchpad sensitivity independently.
+  One contact generates at most one direction until lift. Check all four directions and
+  both Back buttons. Compare HID, mapping, binding and AA send logs.
+- [ ] Test the steering-wheel voice key on and off the projected screen. AutoKit prewarm
+  followed by release and a full press sequence should each trigger one mapped Voice tap.
+  In Android Auto the default is Search. Verify assistant selection and microphone routing
+  on the phone. No microphone recording permission is requested by Slipstream.

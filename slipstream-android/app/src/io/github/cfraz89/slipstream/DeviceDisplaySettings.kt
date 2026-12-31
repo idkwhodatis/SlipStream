@@ -113,6 +113,7 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
         }
     }
 
+    PadSensitivityRow(context, address)
     val density = ScreenStream.density(context, address, scale)
     val noKeyboard = !SlipstreamMode.isOn(profile) && picture?.hasKeyboard(density) == false
     if (noKeyboard) {
@@ -126,6 +127,29 @@ fun DeviceDisplaySettings(context: Context, device: KnownDevice) {
     }
 
     VideoInsetsRow(address) {}
+}
+
+@Composable
+private fun PadSensitivityRow(context: Context, address: String) {
+    val title = "Touchpad sensitivity"
+    var selected by remember(address) { mutableStateOf(DevicePrefs.sensitivity(context, address)) }
+    var choosing by remember { mutableStateOf(false) }
+    ListItem(
+        onClick = { choosing = true },
+        leadingContent = { GlyphBadge(R.drawable.ic_sl_dial) },
+        supportingContent = { Text("One step per swipe. Higher sensitivity needs less movement.") },
+        trailingContent = { Text(selected.label, style = MaterialTheme.typography.bodyMedium) },
+        shapes = ListItemDefaults.segmentShapes(),
+        colors = ListItemDefaults.segmentColors(),
+    ) { Text(title) }
+    if (choosing) {
+        val choices = PadSensitivity.entries
+        ChoiceDialog(title, choices.map { it.label }, choices.indexOf(selected), { choosing = false }) {
+            choosing = false
+            selected = choices[it]
+            DevicePrefs.setSensitivity(context, address, selected)
+        }
+    }
 }
 
 @Composable

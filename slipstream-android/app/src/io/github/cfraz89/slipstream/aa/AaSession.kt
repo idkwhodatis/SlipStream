@@ -2,6 +2,7 @@
 // aap/AapMessageHandlerType.kt, protocol/messages/ServiceDiscoveryResponse.kt, aa/AaInput.kt.
 package io.github.cfraz89.slipstream.aa
 
+import android.view.KeyEvent
 import android.os.Handler
 import android.os.SystemClock
 import io.github.cfraz89.slipstream.Action
@@ -154,7 +155,7 @@ class AaSession(
             Channel.INPUT -> if (type == Input.MsgType.BINDINGREQUEST_VALUE) {
                 val requested = runCatching { message.parse(Input.KeyBindingRequest.newBuilder()).build().keycodesList }.getOrNull()
                 if (requested != null) {
-                    AaLog.i("Input binding rotary=${AaInputs.ROTARY in requested} back=${4 in requested} arrows=${(19..23).all { it in requested }}")
+                    AaLog.i("Input binding rotary=${AaInputs.ROTARY in requested} back=${4 in requested} voice=${84 in requested} arrows=${(19..23).all { it in requested }}")
                 }
                 send(
                     AapMessage(
@@ -242,6 +243,10 @@ class AaSession(
 
     private fun media(message: AapMessage) {
         when (message.type) {
+            Media.MsgType.MEDIA_MESSAGE_MICROPHONE_REQUEST_VALUE -> if (message.channel == Channel.MIC) {
+                val request = message.parse(Media.MicrophoneRequest.newBuilder()).build()
+                AaLog.i("Assistant requested external microphone open=${request.open}")
+            }
             Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
                 send(
                     AapMessage(
@@ -340,12 +345,21 @@ class AaSession(
 
     fun key(code: Int, down: Boolean) {
         if (!running || !handshook) return
-        AaInputs.button(code, down)?.let { send(input(it)) }
+        AaInputs.button(code, down)?.let { sendControl(it) }
     }
 
     fun perform(action: Action, down: Boolean) {
         if (!running || !handshook) return
-        AaInputs.report(controls, action, down)?.let { send(input(it)) }
+        AaInputs.report(controls, action, down)?.let { sendControl(it) }
+    }
+
+    private fun sendControl(report: Input.InputReport.Builder) {
+        val sent = running && handshook && link.sendEncrypted(input(report))
+        if (!report.hasKeyEvent()) return
+        val key = report.keyEvent.keysList.firstOrNull() ?: return
+        if (key.keycode == KeyEvent.KEYCODE_BACK || key.keycode == KeyEvent.KEYCODE_SEARCH) {
+            AaLog.i("Control key=${key.keycode} down=${key.down} sent=$sent")
+        }
     }
 
     /** In content pixels, excluding the margins. Every event carries all pointers, so Maps can pinch. */

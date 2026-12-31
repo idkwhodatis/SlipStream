@@ -3,6 +3,7 @@ package io.github.cfraz89.slipstream
 import android.graphics.Rect
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioManager
 import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -61,7 +62,18 @@ class Session(
     private var audioCapture: ShellAudioCapture? = null
     private val playback = MediaPlayback(context, handler) { Native.mediaPlaying(handle, it) }
     private val settings = Profiles.global(context)
-    private val settingsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> sendSoundOutput() }
+    private val manager = context.getSystemService(AudioManager::class.java)
+    private val modeListener = AudioManager.OnModeChangedListener { sendBridgeSettings() }
+    private val settingsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        sendSoundOutput()
+        sendBridgeSettings()
+    }
+
+    private fun sendBridgeSettings() {
+        val step = DevicePrefs.sensitivity(context, socket.remoteDevice.address).threshold
+        val autoKit = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
+        Native.bridgeSettings(handle, step, autoKit, manager.mode == AudioManager.MODE_NORMAL)
+    }
     @Volatile private var touch: Touch? = null
     @Volatile private var identity: DeviceIdentity? = null
     /** Video started at some point. */
@@ -88,6 +100,8 @@ class Session(
         pump("slipstream-iap-tx", FileInputStream(ours.fileDescriptor), socket.outputStream, ours)
         handle = Native.startSession(this, pair[1].detachFd(), name, address, codec)
         settings.registerOnSharedPreferenceChangeListener(settingsChanged)
+        manager.addOnModeChangedListener(context.mainExecutor, modeListener)
+        sendBridgeSettings()
         sendSoundOutput()
     }
 
@@ -400,6 +414,7 @@ class Session(
         status("Session ended")
         val cleanup = Runnable {
             settings.unregisterOnSharedPreferenceChangeListener(settingsChanged)
+            manager.removeOnModeChangedListener(modeListener)
             playback.stop()
             audioCapture?.stop()
             audioCapture = null

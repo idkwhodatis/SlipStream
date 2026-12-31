@@ -128,6 +128,7 @@ class SlipstreamService : Service() {
     /** Relink times within [RELINK_WINDOW_MS], oldest first. */
     private val relinks = ArrayDeque<Long>()
     private var pendingRelink: Runnable? = null
+    private var screenRetry: Runnable? = null
     private var pendingDial: Runnable? = null
     private var linkWait: Runnable? = null
     /** Address of a device whose link we reset, until it links again. */
@@ -477,7 +478,33 @@ class SlipstreamService : Service() {
         return true
     }
 
+    private fun cancelScreenRetry() {
+        screenRetry?.let(handler::removeCallbacks)
+        screenRetry = null
+    }
+
+    /** A failed outbound RFCOMM connect has no silent-channel callback. */
+    private fun retryScreen(device: BluetoothDevice, attempt: Int = 0) {
+        cancelScreenRetry()
+        val delay = Reconnects.screenDelay(attempt) ?: return
+        screenRetry = Runnable {
+            screenRetry = null
+            if (!running || session != null || gaveUpOn != null || held() || holdsOff(device) ||
+                !Profiles.accepts(this, device.address) || Bluetooth.turn.paused != null
+            ) return@Runnable
+            if (pendingRelink == null && !bluetooth.renewing && !bluetooth.dialledIn(device) && !blocked(device)) {
+                Log.i(TAG, "Screen recovery iAP attempt ${attempt + 1}")
+                waitingSince = now()
+                holdScanning()
+                status("Reconnecting to ${shown(device)}")
+                bluetooth.dial(device) { unused(device) }
+            }
+            retryScreen(device, attempt + 1)
+        }.also { handler.postDelayed(it, delay) }
+    }
+
     private fun retry() {
+        cancelScreenRetry()
         heldUntil = 0
         handler.removeCallbacks(endHold)
         cyclesLeft = MAX_CYCLES
@@ -652,6 +679,7 @@ class SlipstreamService : Service() {
             return
         }
         if (refused(socket.remoteDevice)) return bluetooth.close(socket)
+        cancelScreenRetry()
         endEarlyWifi()
         offerWait = OFFER_WAIT_MS
         val device = socket.remoteDevice
@@ -675,7 +703,9 @@ class SlipstreamService : Service() {
             session = null
             sessionDevice = null
             wifi.leaveUnclaimed()
-            if (ended.streamed) noEarlyWifi.remove(device.address) else noEarlyWifi.add(device.address)
+            val recover = Reconnects.recoverScreen(name(device), ended.streamed, ended.error)
+            // An early WiFi join can strand the adapter without an iAP invitation.
+            if (ended.streamed && !recover) noEarlyWifi.remove(device.address) else noEarlyWifi.add(device.address)
             Profiles.disconnected(this)
             show()
             waitingSince = now()
@@ -694,7 +724,15 @@ class SlipstreamService : Service() {
             }
             // A device that stays linked after a session only dials iAP on a fresh link.
             val switchingOff = ended.closedByDevice && !bluetooth.hasLink(device.address)
-            if (Profiles.accepts(this, device.address)) relinkAfterSession(device, if (switchingOff) SWITCH_OFF_MS else 0L)
+            if (Profiles.accepts(this, device.address)) {
+                val wait = when {
+                    recover -> 2_000L
+                    switchingOff -> SWITCH_OFF_MS
+                    else -> 0L
+                }
+                relinkAfterSession(device, wait)
+                if (recover) retryScreen(device)
+            }
         }
         session = started
         sessionDevice = device
@@ -722,7 +760,9 @@ class SlipstreamService : Service() {
         cancelRelink()
         val relink = Runnable {
             pendingRelink = null
-            if (session != null) return@Runnable
+            if (!running || session != null || held() || holdsOff(device) ||
+                !Profiles.accepts(this, device.address) || Bluetooth.turn.paused != null
+            ) return@Runnable
             relinks.addLast(now())
             status("Resetting connection to ${shown(device)}")
             relink(device)
@@ -774,6 +814,7 @@ class SlipstreamService : Service() {
         cancelDial()
         cancelRelink()
         handler.post {
+            cancelScreenRetry()
             sharedWatch?.stop()
             setupWatch.stop()
             disconnected(null)

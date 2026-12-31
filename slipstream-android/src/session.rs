@@ -107,6 +107,7 @@ pub struct SessionCtl {
     dropped_audio_chunks: AtomicU64,
     playing: watch::Sender<bool>,
     output: watch::Sender<Output>,
+    pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,
 }
 
@@ -439,7 +440,7 @@ pub async fn run(
     let (endpoint, remote_homekit_id) =
         discover_airplay_endpoint(airplay_hint, &wifi.iface, &params.bluetooth_id).await?;
     let endpoint = with_scope_id(endpoint, &wifi.iface);
-    let conn = connect_airplay_endpoint(
+    let mut conn = connect_airplay_endpoint(
         endpoint,
         remote_homekit_id,
         params.bluetooth_id.clone(),
@@ -447,6 +448,7 @@ pub async fn run(
     )
     .await?;
 
+    conn.settings = ctl.settings.subscribe();
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {
