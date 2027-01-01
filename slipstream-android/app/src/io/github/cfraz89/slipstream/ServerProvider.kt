@@ -21,9 +21,9 @@ import java.util.concurrent.TimeUnit
 class ServerProvider : ContentProvider() {
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method != ShellServer.METHOD || Binder.getCallingUid() != ShellServer.SHELL_UID) return null
-        // A server with no token predates them, and is kept.
+        // Earlier shell binaries cannot implement the new display protocol safely.
         val token = extras?.getString(ShellServer.EXTRA_TOKEN)
-        if (token != null && token != Server.token(context!!)) {
+        if (token != Server.token(context!!)) {
             Log.i("slipstream", "Refused a server from an earlier install")
             return Bundle().apply { putBoolean(ShellServer.EXTRA_REFUSED, true) }
         }
@@ -42,6 +42,7 @@ class ServerProvider : ContentProvider() {
 /** The app's end of [ShellServer]. */
 object Server {
     private const val TAG = "slipstream"
+    internal const val PROTOCOL_VERSION = 76
     private const val KNOCK_MS = 500
     private const val WAIT_S = 3L
     private const val ASK_EVERY_MS = 5_000L
@@ -58,8 +59,11 @@ object Server {
      */
     fun token(context: Context): String = synchronized(tokenLock) {
         val prefs = context.getSharedPreferences("server", 0)
-        prefs.getString("token", null)
-            ?: UUID.randomUUID().toString().also { prefs.edit().putString("token", it).commit() }
+        val existing = prefs.getString("token", null)
+        if (existing != null && prefs.getInt("protocol", 0) == PROTOCOL_VERSION) existing
+        else UUID.randomUUID().toString().also {
+            prefs.edit().putString("token", it).putInt("protocol", PROTOCOL_VERSION).commit()
+        }
     }
 
     /** Off the binder thread, for each server that arrives. */

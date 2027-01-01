@@ -24,7 +24,7 @@ internal object ShizukuAccess {
     private val main by lazy { Handler(Looper.getMainLooper()) }
     private val args by lazy {
         Shizuku.UserServiceArgs(ComponentName(APP_ID, DisplayService::class.java.name))
-            .daemon(false).processNameSuffix("display").debuggable(false).version(68)
+            .daemon(false).processNameSuffix("display").debuggable(false).version(Server.PROTOCOL_VERSION)
     }
 
     enum class State(val summary: String) {

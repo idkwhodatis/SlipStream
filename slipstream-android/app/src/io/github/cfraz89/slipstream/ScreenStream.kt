@@ -62,10 +62,8 @@ class ScreenStream(
         const val STALL_MS = 10_000L
         const val WATCHDOG_INTERVAL_MS = 2_000L
         const val STATS_INTERVAL_MS = 5_000L
-        /** Fractions of the view's height. */
+        /** Of the view's height. */
         const val CUE_FRACTION = 0.14f
-        const val LABEL_FRACTION = 0.09f
-        const val FLASH_MS = 1200L
         /** So a quick tap still shows. */
         /** Encoder buffers saved from each session's start: the config and ~6 s. */
         const val SAMPLE_BUFFERS = 60
@@ -327,7 +325,7 @@ class ScreenStream(
         encoderStarted = true
 
         // The relay also keeps a still screen sending.
-        val bars = if (DeviceDisplay.barsInDisplay(context)) emptyList() else layout.bars.map { it to Navbar.strip(context, it) }
+        val bars = if (DeviceDisplay.barsInDisplay) emptyList() else layout.bars.map { it to Navbar.strip(context, it) }
         val overlays = bars.map { (_, strip) ->
             Relay.Overlay(strip, Bitmap.createBitmap(strip.width(), strip.height(), Bitmap.Config.ARGB_8888))
         }
@@ -350,7 +348,6 @@ class ScreenStream(
         val cueSize = (viewHeight * CUE_FRACTION).roundToInt()
         backCue = Cues.back(cueSize)
         selectCue = Cues.select(cueSize)
-        labelHeight = (viewHeight * LABEL_FRACTION).roundToInt()
         reopen = reopen@{
             if (stopping.get() || reopenFailed) return@reopen
             val previous = retireDisplay()
@@ -367,13 +364,7 @@ class ScreenStream(
             val now = density(context)
             val target = newInputSurface() ?: return@reopen
             closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, target)
-            if (closeDisplay != null) closeBars = DeviceDisplay.showBars(context, layout)
-        }
-        reshowBars = {
-            if (closeDisplay != null) {
-                closeBars?.run()
-                closeBars = DeviceDisplay.showBars(context, layout)
-            }
+            if (closeDisplay != null && SlipstreamMode.isOn(context)) closeBars = DeviceDisplay.showHome(context, layout)
         }
         // Set before opening: Android Auto crops through it on connect.
         current = this
@@ -408,12 +399,6 @@ class ScreenStream(
         reopen?.invoke()
     }
 
-    private var reshowBars: (() -> Unit)? = null
-
-    /** Bars and docks again, on the same display. */
-    fun reshowBars() {
-        reshowBars?.invoke()
-    }
 
     fun newInputSurface(): Surface? = newInput(false)?.surface
 
@@ -439,7 +424,6 @@ class ScreenStream(
         relay?.cue(badge)
     }
 
-    private var labelHeight = 0
     private val barsLock = Any()
     private var showBars: () -> Map<Navbar.Kind, PresentedBar> = { emptyMap() }
     /** Empty with the bars in the display. */
@@ -472,11 +456,6 @@ class ScreenStream(
         val shown = relayBars[bar] ?: return false
         shown.touch(action, pointer, panelX, panelY)
         return true
-    }
-
-    fun flash(text: String) {
-        if (labelHeight == 0) return
-        relay?.cue(Cues.label(text, labelHeight), FLASH_MS)
     }
 
     private fun intSetting(key: String, fallback: Int): Int =
@@ -537,7 +516,6 @@ class ScreenStream(
             relayBars.also { relayBars = emptyMap() }
         }
         reopen = null
-        reshowBars = null
         val r = relay
         relay = null
         val c = codec

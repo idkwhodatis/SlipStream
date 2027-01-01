@@ -94,7 +94,7 @@ object LogBundle {
 
     private fun info(context: Context) = buildString {
         try {
-            append("Slipstream ").append(Updates.label(context)).append('\n')
+            append("Slipstream ").append(Updates.label(context.inEnglish())).append('\n')
         } catch (ignored: Exception) {
         }
         append(Build.MANUFACTURER).append(' ').append(Build.MODEL)

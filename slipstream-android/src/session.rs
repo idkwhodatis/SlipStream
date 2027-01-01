@@ -52,6 +52,8 @@ pub trait Platform: Send + Sync + 'static {
     fn identified(&self, accessory: &Accessory);
     /// Join the accessory's AP, answering through [`SessionCtl::wifi_joined`].
     fn join_wifi(&self, creds: &WifiCredentials);
+    /// The Android key codes the accessory's controls can send. Called before `start_video`.
+    fn controls(&self, codes: &[u32]);
     /// Whether the accessory offers a format for the phone's sound.
     fn takes_sound(&self, takes: bool);
     /// Ask the platform to capture media playback, if it isn't already, and feed samples to
@@ -610,6 +612,7 @@ pub async fn run(
         platform.night_mode(value);
     }
     platform.rotary_controller(conn.has_rotary(), conn.navigation_pad());
+    platform.controls(&conn.key_codes());
     platform.start_video(&video);
 
     let _keyframes = AbortOnDropHandle::new(tokio::spawn({

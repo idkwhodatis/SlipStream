@@ -2,6 +2,7 @@ package io.github.cfraz89.slipstream.aa
 
 import android.view.KeyEvent
 import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.ActionGroup
 import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.aa.proto.Input
 
@@ -31,7 +32,8 @@ enum class AaVehicleType(val wireValue: Int) {
 internal object AaInputs {
     // AAP relative axis, never sent in a key_event.
     const val ROTARY = 0x10000
-    val keys = listOf(3, 4, 19, 20, 21, 22, 23, 84, 85, 87, 88, 126, 127)
+    val keys = listOf(3, 4, 19, 20, 21, 22, 23, 84, 85, 87, 88, 126, 127) +
+        Action.entries.filter { it.group == ActionGroup.APP }.mapNotNull { it.key }
 
     fun source(mode: AaControls, geometry: AaGeometry): Control.Service.InputSourceService {
         val service = Control.Service.InputSourceService.newBuilder().addAllKeycodesSupported(keys)
@@ -77,9 +79,9 @@ internal object AaInputs {
             Action.RIGHT -> KeyEvent.KEYCODE_DPAD_RIGHT
             Action.SELECT -> KeyEvent.KEYCODE_DPAD_CENTER
             Action.BACK -> KeyEvent.KEYCODE_BACK
-            Action.HOME -> KeyEvent.KEYCODE_HOME
+            Action.DASH -> KeyEvent.KEYCODE_HOME
             Action.VOICE -> KeyEvent.KEYCODE_SEARCH
-            Action.NAVBAR, Action.NONE -> return null
+            else -> action.key ?: return null
         }
         return button(code, down)
     }

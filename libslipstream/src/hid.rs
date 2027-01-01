@@ -184,7 +184,7 @@ impl Device {
         }
         let fields: Vec<Field> = layout.fields
             .into_iter()
-            .filter(|f| key_for(f.page, f.usage).is_some() || is_dial(f) || (rotary && is_nudge(f)))
+            .filter(|f| key_for(f.page, f.usage).is_some() || is_dial(f) || stick_keys(f).is_some())
             .collect();
         let controls = if let Some(codes) = layout.media_selector {
             Controls::MediaSelector { codes, active: None }
@@ -212,6 +212,28 @@ impl Device {
             Controls::MediaSelector { .. } => Some("media"),
             Controls::Buttons => None,
         }
+    }
+
+    /// Every key code this device can actually emit, including the private bridge codes.
+    pub fn codes(&self) -> impl Iterator<Item = u32> + '_ {
+        let codes = match &self.controls {
+            Controls::Pad(_) => vec![key::SWIPE_UP, key::SWIPE_DOWN, key::SWIPE_LEFT, key::SWIPE_RIGHT],
+            Controls::MediaSelector { codes, .. } => codes.iter().flatten().copied().collect(),
+            _ => self.fields.iter().flat_map(|f| {
+                if is_dial(f) {
+                    if matches!(self.controls, Controls::Rotary) {
+                        vec![key::ROTARY_NEGATIVE, key::ROTARY_POSITIVE]
+                    } else {
+                        vec![key::DPAD_UP, key::DPAD_DOWN]
+                    }
+                } else if let Some(keys) = stick_keys(f) {
+                    keys.to_vec()
+                } else {
+                    key_for(f.page, f.usage).into_iter().collect()
+                }
+            }).collect(),
+        };
+        codes.into_iter()
     }
 
     pub fn decode(&mut self, report: &[u8]) -> Vec<KeyEvent> {
@@ -263,7 +285,7 @@ impl Device {
                     tap(&mut events, direction(false, value > 0));
                 }
                 pulses.extend_from_slice(&events[first..]);
-            } else if is_nudge(field) {
+            } else if matches!(self.controls, Controls::Rotary) && is_nudge(field) {
                 let old = self.last[i];
                 if old.signum() != value.signum() {
                     let horizontal = field.usage == 0x30;
@@ -273,6 +295,12 @@ impl Device {
                     if value != 0 {
                         events.push(KeyEvent { code: direction(horizontal, value > 0), down: true });
                     }
+                }
+            } else if let Some(keys) = stick_keys(field) {
+                let (was, is) = (tilt(field, self.last[i]), tilt(field, value));
+                if was != is {
+                    events.extend(was.map(|way| KeyEvent { code: keys[way], down: false }));
+                    events.extend(is.map(|way| KeyEvent { code: keys[way], down: true }));
                 }
             } else if let Some(code) = key_for(field.page, field.usage) {
                 let (was, is) = (self.last[i] != 0, value != 0);
@@ -294,8 +322,10 @@ impl Device {
         let fields = self.fields.iter().zip(&self.last).filter_map(|(field, &value)| {
             if value == 0 || is_dial(field) { return None; }
             if matches!(self.controls, Controls::Pad(_) | Controls::MediaSelector { .. }) { return None; }
-            if is_nudge(field) {
+            if matches!(self.controls, Controls::Rotary) && is_nudge(field) {
                 Some(direction(field.usage == 0x30, value > 0))
+            } else if let Some(keys) = stick_keys(field) {
+                tilt(field, value).map(|way| keys[way])
             } else {
                 key_for(field.page, field.usage)
             }
@@ -398,6 +428,24 @@ fn is_dial(field: &Field) -> bool {
     field.page == 0x01 && matches!(field.usage, 0x37 | 0x38) && field.relative
 }
 
+/// A stick axis's keys, negative first; a touchscreen's axes are unsigned.
+fn stick_keys(field: &Field) -> Option<[u32; 2]> {
+    if field.relative || field.logical_min >= 0 {
+        return None;
+    }
+    match (field.page, field.usage) {
+        (0x01, 0x30) => Some([key::DPAD_LEFT, key::DPAD_RIGHT]),
+        (0x01, 0x31) => Some([key::DPAD_UP, key::DPAD_DOWN]),
+        _ => None,
+    }
+}
+
+/// Which of its [`stick_keys`] a stick at `value` holds, from halfway out.
+fn tilt(field: &Field, value: i32) -> Option<usize> {
+    let held = i64::from(value).abs() * 2 >= i64::from(field.logical_min).abs();
+    held.then_some(usize::from(value > 0))
+}
+
 /// Keyed by the `uuid` reports carry.
 pub fn devices<'a>(
     declared: impl IntoIterator<Item = (&'a str, &'a str, &'a [u8])>,
@@ -419,7 +467,7 @@ fn read(report: &[u8], field: &Field) -> i32 {
             value |= 1 << i;
         }
     }
-    if field.signed && field.size > 0 && field.size < 32 && value >> (field.size - 1) & 1 != 0 {
+    if field.logical_min < 0 && field.size > 0 && field.size < 32 && value >> (field.size - 1) & 1 != 0 {
         (value | !0u32 << field.size) as i32
     } else {
         value as i32
@@ -537,6 +585,14 @@ mod tests {
         0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x0c, 0x0a, 0x24, 0x02, 0x95, 0x01, 0x81, 0x02, 0x95,
         0x06, 0x81, 0x01, 0x05, 0x01, 0x09, 0x37, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01,
         0x81, 0x06, 0xc0,
+    ];
+    /// The AUTO BOX's "Knob & Buttons": select, home and back, a stick, then a dial.
+    const STICK: &[u8] = &[
+        0x05, 0x01, 0x09, 0x08, 0xa1, 0x01, 0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,
+        0x01, 0x95, 0x01, 0x81, 0x02, 0x05, 0x0c, 0x0a, 0x23, 0x02, 0x0a, 0x24, 0x02, 0x95, 0x02,
+        0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0x05, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x09, 0x30, 0x09,
+        0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, 0xc0, 0x09, 0x38, 0x15,
+        0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0,
     ];
     /// CFMOTO "Media Buttons".
     const MEDIA: &[u8] = &[
@@ -795,6 +851,33 @@ mod tests {
     }
 
     #[test]
+    fn a_device_lists_the_keys_it_can_send() {
+        let knob = Device::new("Knob & Buttons", KNOB).unwrap();
+        assert_eq!(
+            knob.codes().collect::<Vec<_>>(),
+            vec![key::DPAD_CENTER, key::BACK, key::DPAD_UP, key::DPAD_DOWN]
+        );
+    }
+
+    #[test]
+    fn declaration_includes_actual_autokit_codes() {
+        let knob = Device::new("My Knob", AUTO_KNOB).unwrap();
+        assert_eq!(knob.codes().collect::<Vec<_>>(), [
+            key::DPAD_CENTER, key::HOME, key::BACK,
+            key::DPAD_LEFT, key::DPAD_RIGHT, key::DPAD_UP, key::DPAD_DOWN,
+            key::ROTARY_NEGATIVE, key::ROTARY_POSITIVE,
+        ]);
+        let pad = Device::new("TouchPad", AUTO_PAD).unwrap();
+        assert_eq!(pad.codes().collect::<Vec<_>>(), [
+            key::SWIPE_UP, key::SWIPE_DOWN, key::SWIPE_LEFT, key::SWIPE_RIGHT,
+        ]);
+        let media = Device::new("Music Control", AUTO_MEDIA).unwrap();
+        assert_eq!(media.codes().collect::<Vec<_>>(), [
+            key::MEDIA_PLAY, key::MEDIA_PAUSE, key::MEDIA_PLAY_PAUSE, key::MEDIA_NEXT, key::MEDIA_PREVIOUS,
+        ]);
+    }
+
+    #[test]
     fn knob_press_and_back_go_down_and_up() {
         let mut knob = Device::new("Knob & Buttons", KNOB).unwrap();
         assert_eq!(knob.decode(&[0b01, 0]), vec![KeyEvent { code: key::DPAD_CENTER, down: true }]);
@@ -819,6 +902,53 @@ mod tests {
                 KeyEvent { code: key::DPAD_UP, down: true },
                 KeyEvent { code: key::DPAD_UP, down: false },
             ]
+        );
+    }
+
+    #[test]
+    fn a_stick_holds_an_arrow_until_it_leaves_it() {
+        let mut descriptor = STICK.to_vec();
+        descriptor[3] = 0x04; // generic joystick, not the multi-axis rotary application
+        let mut stick = Device::new("Joystick", &descriptor).unwrap();
+        assert_eq!(
+            stick.codes().collect::<Vec<_>>(),
+            vec![
+                key::DPAD_CENTER,
+                key::HOME,
+                key::BACK,
+                key::DPAD_LEFT,
+                key::DPAD_RIGHT,
+                key::DPAD_UP,
+                key::DPAD_DOWN,
+                key::DPAD_UP,
+                key::DPAD_DOWN,
+            ]
+        );
+        assert_eq!(stick.decode(&[0, 20, 0, 0]), vec![]);
+        assert_eq!(stick.held().count(), 0);
+        assert_eq!(
+            stick.decode(&[0, 127, 0, 0]),
+            vec![KeyEvent { code: key::DPAD_RIGHT, down: true }]
+        );
+        assert_eq!(stick.decode(&[0, 127, 0, 0]), vec![]);
+        assert_eq!(stick.held().collect::<Vec<_>>(), [key::DPAD_RIGHT]);
+        assert_eq!(
+            stick.decode(&[0, 129, 0, 0]),
+            vec![
+                KeyEvent { code: key::DPAD_RIGHT, down: false },
+                KeyEvent { code: key::DPAD_LEFT, down: true },
+            ]
+        );
+        assert_eq!(
+            stick.decode(&[0, 0, 129, 0]),
+            vec![
+                KeyEvent { code: key::DPAD_LEFT, down: false },
+                KeyEvent { code: key::DPAD_UP, down: true },
+            ]
+        );
+        assert_eq!(
+            stick.decode(&[0, 0, 0, 0]),
+            vec![KeyEvent { code: key::DPAD_UP, down: false }]
         );
     }
 

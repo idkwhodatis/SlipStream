@@ -25,7 +25,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.Input
-import io.github.cfraz89.slipstream.Mappings
+import io.github.cfraz89.slipstream.Scheme
+import io.github.cfraz89.slipstream.Schemes
+import android.media.AudioManager
 import io.github.cfraz89.slipstream.Session
 import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.R
@@ -405,7 +407,9 @@ object AndroidAuto {
                 if (owner.session === started) wait = silent(context, owner, silentMs)
             }
             wait
-        }, vehicleType = owner.vehicleType) { handshook ->
+        }, vehicleType = owner.vehicleType, onPhoneKey = { code, down ->
+            if (session === started) onPhone(context, code, down)
+        }) { handshook ->
             owner.whileOpen {
                 if (owner.session === started) {
                     if (handshook && decoder.stable) owner.startup.reset()
@@ -465,7 +469,7 @@ object AndroidAuto {
             if (input == null) {
                 owner.key(if (code == KeyEvent.KEYCODE_ASSIST) KeyEvent.KEYCODE_SEARCH else code, down)
             } else {
-                val mapping = Mappings.active(context)
+                val mapping = Schemes.aaScheme(context)
                 if (input == Input.BACK || input == Input.VOICE) {
                     AaLog.i("Control source=$input down=$down single=${mapping.action(input)}")
                 }
@@ -474,13 +478,28 @@ object AndroidAuto {
         }
     }
 
-    /** Always [Mappings.direct]. */
+    /** AA accepts only its advertised keys; other mapped media controls stay on the phone. */
+    private fun onPhone(context: Context, code: Int, down: Boolean) {
+        val audio = context.getSystemService(AudioManager::class.java) ?: return
+        val adjust = when (code) {
+            KeyEvent.KEYCODE_VOLUME_UP -> AudioManager.ADJUST_RAISE
+            KeyEvent.KEYCODE_VOLUME_DOWN -> AudioManager.ADJUST_LOWER
+            KeyEvent.KEYCODE_VOLUME_MUTE -> AudioManager.ADJUST_TOGGLE_MUTE
+            else -> null
+        }
+        when {
+            adjust != null -> if (down) audio.adjustVolume(adjust, AudioManager.FLAG_SHOW_UI)
+            KeyEvent.isMediaSessionKey(code) -> audio.dispatchMediaKeyEvent(KeyEvent(if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, code))
+        }
+    }
+
+    /** Always [Scheme.DPAD]. */
     fun remote(code: Int, down: Boolean) {
         val owner = session ?: return
         keys.post {
             if (session !== owner) return@post
             val input = Input.of(code)
-            if (input == null) owner.key(code, down) else owner.perform(Mappings.direct.action(input), down)
+            if (input == null) owner.key(code, down) else owner.perform(Scheme.DPAD.action(input), down)
         }
     }
 }

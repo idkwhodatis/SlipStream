@@ -11,8 +11,9 @@ import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.aa.proto.Media
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.PadSensitivity
-import io.github.cfraz89.slipstream.Mapping
-import io.github.cfraz89.slipstream.Mappings
+import io.github.cfraz89.slipstream.Scheme
+import io.github.cfraz89.slipstream.Schemes
+import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.aa.proto.Input as Wire
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -69,7 +70,7 @@ class AaControlsTest {
         code: Int,
         down: Boolean,
         mode: AaControls = AaControls.HYBRID,
-        mapping: Mapping = Mappings.direct,
+        mapping: Scheme = Scheme.DPAD,
     ): Wire.InputReport? {
         val action = mapping.action(requireNotNull(Input.of(code)))
         val event = AaInputs.report(mode, action, down) ?: return null
@@ -116,7 +117,7 @@ class AaControlsTest {
         for (mode in AaControls.entries) {
             for ((swipe, target) in directions) {
                 for (down in listOf(true, false)) {
-                    val report = requireNotNull(wire(swipe.code, down, mode, Mappings.mercedes))
+                    val report = requireNotNull(wire(swipe.code, down, mode, Scheme.MERCEDES))
                     assertFalse(report.hasRelativeEvent())
                     val key = report.keyEvent.keysList.single()
                     assertEquals(target, key.keycode)
@@ -127,7 +128,7 @@ class AaControlsTest {
         for (dial in listOf(Input.DIAL_LEFT, Input.DIAL_RIGHT)) {
             for (down in listOf(true, false)) {
                 assertEquals(wire(dial.code, down, AaControls.PAD),
-                    wire(dial.code, down, AaControls.PAD, Mappings.mercedes))
+                    wire(dial.code, down, AaControls.PAD, Scheme.MERCEDES))
             }
         }
     }
@@ -344,12 +345,12 @@ class AaControlsTest {
     fun mercedesMappingIsOptInAndNegotiationFollowsMappingOnlyInAutoMode() {
         val app = RuntimeEnvironment.getApplication()
         val address = "aa:bb:cc:42:00:01"
-        Mappings.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
-        assertTrue(Mappings.forDevice(app, address).any { it.id == Mappings.mercedes.id })
-        assertEquals(Mappings.direct, Mappings.automatic(app, address))
+        Schemes.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
+        assertTrue(Schemes.controls(app, address).schemes.any { it.id == Scheme.MERCEDES.id })
+        assertEquals(Scheme.DPAD, Schemes.aaScheme(app, address))
         assertEquals(AaVehicleType.MOTORCYCLE, DevicePrefs.resolvedAaVehicleType(app, address))
         assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
-        Mappings.choose(app, address, Mappings.mercedes.id)
+        Schemes.use(app, address, null, Scheme.MERCEDES.id)
         val controls = DevicePrefs.resolvedAaControls(app, address, true)
         assertEquals(AaControls.ROTARY, controls)
         assertEquals(AaVehicleType.CAR, DevicePrefs.resolvedAaVehicleType(app, address))
@@ -361,23 +362,40 @@ class AaControlsTest {
         assertFalse(source.hasTouchscreen())
         assertTrue((19..23).all { it in source.keycodesSupportedList })
         assertEquals(AaControls.TOUCH, DevicePrefs.resolvedAaControls(app, address, false))
-        assertEquals(Action.DOWN, Mappings.of(app, address).action(Input.SWIPE_DOWN))
-        assertEquals(Action.LEFT, Mappings.of(app, address).action(Input.LEFT))
+        assertEquals(Action.DOWN, Schemes.aaScheme(app, address).action(Input.SWIPE_DOWN))
+        assertEquals(Action.LEFT, Schemes.aaScheme(app, address).action(Input.LEFT))
         DevicePrefs.setAaControls(app, address, AaControls.HYBRID)
         assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
         assertEquals(AaVehicleType.CAR, DevicePrefs.resolvedAaVehicleType(app, address))
         DevicePrefs.setAaControls(app, address, AaControls.AUTO)
-        val custom = Mappings.copyOf(Mappings.mercedes)
-        Mappings.save(app, custom)
-        val saved = Mappings.custom(app).single { it.id == custom.id }
+        val custom = Schemes.add(app, address, Scheme.MERCEDES)
+        val saved = Schemes.custom(app).single { it.id == custom.id }
         assertEquals(AaControls.ROTARY, saved.preferredAaControls)
         assertEquals(AaVehicleType.CAR, saved.aaVehicleType)
-        Mappings.choose(app, address, custom.id)
+        Schemes.use(app, address, null, custom.id)
         assertEquals(AaControls.ROTARY, DevicePrefs.resolvedAaControls(app, address, true))
         assertEquals(AaVehicleType.CAR, DevicePrefs.resolvedAaVehicleType(app, address))
-        Mappings.delete(app, custom.id)
+        Schemes.delete(app, saved)
+        // Upstream restores the scheme that the deleted copy was based on.
+        assertEquals(AaControls.ROTARY, DevicePrefs.resolvedAaControls(app, address, true))
+        Schemes.use(app, address, null, Scheme.DPAD.id)
         assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))
         assertEquals(AaVehicleType.MOTORCYCLE, DevicePrefs.resolvedAaVehicleType(app, address))
+    }
+
+    @Test
+    fun importsExistingForkPresetBeforeFirstReconnect() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "AA:BB:CC:42:00:03"
+        Profiles.global(app).edit()
+            .putString("switchgear_choices", """{"$address":"mercedes-comand-autokit"}""")
+            .remove("switchgear_modes_carried").remove("switchgear_fork_choices_carried").apply()
+        assertEquals(Scheme.MERCEDES.id, Schemes.aaScheme(app, address).id)
+        Schemes.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
+        Schemes.declared(app, address, intArrayOf(19, 20, 21, 22, 23, 65536, 65537, 65538, 65539, 65540, 65541))
+        assertEquals(Scheme.MERCEDES.id, Schemes.aaScheme(app, address).id)
+        assertEquals(AaVehicleType.CAR, DevicePrefs.resolvedAaVehicleType(app, address))
+        assertEquals(AaControls.ROTARY, DevicePrefs.resolvedAaControls(app, address, true))
     }
 
     @Test
@@ -388,13 +406,13 @@ class AaControlsTest {
         assertEquals(AaControls.ROTARY, DevicePrefs.aaControls(app, address.uppercase()))
         assertEquals(AaControls.AUTO, DevicePrefs.aaControls(app, "aa:bb:cc:10:00:02"))
         assertEquals(AaControls.AUTO, AaControls.fromPreference("unknown"))
-        val custom = Mappings.copyOf(Mappings.direct)
-        Mappings.save(app, custom.copy(actions = custom.actions + (Input.SWIPE_LEFT to Action.BACK)))
-        val saved = Mappings.custom(app).single { it.id == custom.id }
+        val custom = Schemes.add(app, address, Scheme.DPAD)
+        Schemes.save(app, custom.copy(actions = custom.actions + (Input.SWIPE_LEFT to Action.BACK)))
+        val saved = Schemes.custom(app).single { it.id == custom.id }
         assertEquals(Action.BACK, saved.action(Input.SWIPE_LEFT))
         assertEquals(Action.LEFT, saved.action(Input.LEFT))
         assertEquals(Action.BACK, saved.action(Input.BACK))
         assertEquals(Action.NEXT, saved.action(Input.DIAL_RIGHT))
-        Mappings.delete(app, saved.id)
+        Schemes.delete(app, saved)
     }
 }

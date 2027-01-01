@@ -41,6 +41,7 @@ class AaSession(
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
     private val vehicleType: AaVehicleType = AaVehicleType.MOTORCYCLE,
+    private val onPhoneKey: (Int, Boolean) -> Unit = { _, _ -> },
     /** Whether the handshake completed. */
     private val onEnded: (handshook: Boolean) -> Unit,
 ) {
@@ -388,7 +389,9 @@ class AaSession(
 
     fun perform(action: Action, down: Boolean) {
         if (!running || !handshook) return
-        AaInputs.report(controls, action, down)?.let { sendControl(it) }
+        val report = AaInputs.report(controls, action, down)
+        if (report != null) sendControl(report)
+        else action.key?.takeIf { it !in AaInputs.keys }?.let { onPhoneKey(it, down) }
     }
 
     private var navDiagnostics = 100

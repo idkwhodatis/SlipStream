@@ -66,13 +66,13 @@ object DevicePrefs {
     fun resolvedAaControls(context: Context, address: String?, detectedRotary: Boolean): AaControls {
         val chosen = aaControls(context, address)
         if (chosen != AaControls.AUTO) return chosen.resolve(detectedRotary)
-        val preferred = address?.let { Mappings.of(context, it).preferredAaControls }
+        val preferred = address?.let { Schemes.aaScheme(context, it).preferredAaControls }
         if (preferred != null && (!preferred.rotary || detectedRotary)) return preferred.resolve(detectedRotary)
         return AaControls.AUTO.resolve(detectedRotary)
     }
 
     fun resolvedAaVehicleType(context: Context, address: String?): AaVehicleType =
-        address?.let { Mappings.of(context, it).aaVehicleType } ?: AaVehicleType.MOTORCYCLE
+        address?.let { Schemes.aaScheme(context, it).aaVehicleType } ?: AaVehicleType.MOTORCYCLE
 
     fun setAaControls(context: Context, address: String, controls: AaControls) =
         put(context, address, AA_CONTROLS, controls.name)
@@ -90,6 +90,12 @@ object DevicePrefs {
         val device = all.optJSONObject(address.uppercase()) ?: JSONObject()
         if (value == null) device.remove(key) else device.put(key, value)
         all.put(address.uppercase(), device)
+        Profiles.global(context).edit().putString(KEY, all.toString()).apply()
+    }
+
+    @Synchronized
+    fun forget(context: Context, address: String) {
+        val all = read(context).apply { remove(address.uppercase()) }
         Profiles.global(context).edit().putString(KEY, all.toString()).apply()
     }
 
