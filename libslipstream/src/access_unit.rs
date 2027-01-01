@@ -28,6 +28,36 @@ pub struct AccessUnit {
     pub parameter_sets: Vec<u8>,
 }
 
+/// MediaCodec can split a single configuration across buffers. Keep at most
+/// one pending NAL per kind and emit a complete set in decode order.
+#[derive(Default)]
+pub struct PendingConfig([Vec<u8>; 3]);
+
+impl PendingConfig {
+    pub fn collect(&mut self, data: &[u8], codec: VideoCodec) -> Option<Vec<u8>> {
+        let count = if codec.is_hevc() { 3 } else { 2 };
+        let mut cursor = next_start_code(data, 0);
+        while let Some((start, prefix)) = cursor {
+            let payload = start + prefix;
+            cursor = next_start_code(data, payload);
+            let end = cursor.map_or(data.len(), |(at, _)| at);
+            let header = *data.get(payload)?;
+            if !is_parameter_set(header, codec) {
+                continue;
+            }
+            let slot = match codec {
+                VideoCodec::Hevc => ((header >> 1) & 0x3f) - 32,
+                VideoCodec::H264 => (header & 0x1f) - 7,
+            };
+            self.0[slot as usize] = data[start..end].to_vec();
+        }
+        if self.0[..count].iter().any(Vec::is_empty) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.0).concat())
+    }
+}
+
 /// Drops AUDs and SEI.
 pub fn split_access_unit(data: &[u8], codec: VideoCodec) -> AccessUnit {
     let mut au = AccessUnit {
@@ -180,6 +210,16 @@ mod tests {
         for nal in [EXYNOS_VPS, LINUX_VPS, EXYNOS_SPS_HEAD] {
             assert_eq!(escape(&unescape(nal)), nal);
         }
+    }
+
+    #[test]
+    fn avc_configuration_needs_both_parts_and_does_not_reuse_a_previous_pps() {
+        let mut pending = PendingConfig::default();
+        let sps = [0, 0, 1, 0x67, 2];
+        let pps = [0, 0, 1, 0x68, 3];
+        assert!(pending.collect(&sps, VideoCodec::H264).is_none());
+        assert_eq!(pending.collect(&pps, VideoCodec::H264).unwrap(), [sps, pps].concat());
+        assert!(pending.collect(&sps, VideoCodec::H264).is_none());
     }
 
     #[test]

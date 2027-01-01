@@ -70,16 +70,19 @@ class Session(
         sendBridgeSettings()
     }
 
-    private var lastRefreshMs: Long? = null
-    var reconnectRequested = false
+    private val projection = Projection()
+    internal val endReason get() = projection.reason
+    private var generation = 0L
+    var stable = false
         private set
-    val canRefresh get() = streamed && isAutoKit && !reconnectRequested
+    private var lastRefreshMs: Long? = null
+    val reconnectRequested get() = endReason == Projection.End.RECONNECT
+    val canRefresh get() = streamed && isAutoKit && projection.active
 
     fun requestReconnect(): Boolean {
         if (!canRefresh || current !== this || handle == 0L) return false
-        reconnectRequested = true
-        Log.i(TAG, "Reopening AutoKit projection")
-        stop()
+        Log.i(TAG, "Reopening projection")
+        stop(Projection.End.RECONNECT)
         return true
     }
     private val isAutoKit get() = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
@@ -125,6 +128,10 @@ class Session(
         pump("slipstream-iap-rx", channel.input, FileOutputStream(ours.fileDescriptor), ours)
         pump("slipstream-iap-tx", FileInputStream(ours.fileDescriptor), socket.outputStream, ours)
         handle = Native.startSession(this, pair[1].detachFd(), name, address, codec)
+        if (handle == 0L) {
+            ours.close()
+            throw IOException("Could not open the native session")
+        }
         settings.registerOnSharedPreferenceChangeListener(settingsChanged)
         manager.addOnModeChangedListener(context.mainExecutor, modeListener)
         sendBridgeSettings()
@@ -155,14 +162,15 @@ class Session(
         thread.start()
     }
 
-    fun stop() {
-        Native.stopSession(handle)
+    internal fun stop(why: Projection.End = Projection.End.DISCONNECT) {
+        if (projection.stop(why)) Native.stopSession(handle)
     }
 
     override fun identified(
         name: String, model: String?, manufacturer: String?, vehicle: String?, firmware: String?,
         hardware: String?,
     ) {
+        if (!projection.active) return
         val bluetoothName = try {
             socket.remoteDevice.name
         } catch (e: SecurityException) {
@@ -186,6 +194,7 @@ class Session(
     }
 
     override fun takesSound(takes: Boolean) {
+        if (!projection.active) return
         val address = socket.remoteDevice.address
         Devices.edit(context, address, address) { it.copy(takesSound = takes) }
     }
@@ -197,12 +206,12 @@ class Session(
     }
 
     override fun joinWifi(ssid: String, passphrase: String?, bssid: String?) {
-        status("Joining $ssid")
         val details = WifiDetails(ssid, passphrase)
         val saved = SavedWifi(context)
         val address = socket.remoteDevice.address
         val result = object : AccessoryWifi.Result {
             override fun joined(iface: String, mac: String?) {
+                if (joining !== this || !projection.advance(Projection.Phase.AIRPLAY)) return
                 status("Starting the stream")
                 // Some devices stream to the placeholder; others hang up, the CFMOTO doing either.
                 if (mac == null) failure = "Couldn't read this phone's Wi-Fi address"
@@ -213,13 +222,20 @@ class Session(
             }
 
             override fun failed(reason: String) {
+                if (joining !== this || projection.phase != Projection.Phase.JOINING) return
                 status("Couldn't join $ssid")
                 failure = "Couldn't join $ssid"
                 Native.wifiJoined(handle, null, reason)
                 saved.forget(address)
             }
+
+            override fun lost() {
+                if (joining === this) stop(Projection.End.TRANSPORT)
+            }
         }
         handler.post {
+            if (!projection.advance(Projection.Phase.JOINING)) return@post
+            status("Joining $ssid")
             joining = result
             wifi.join(details, bssid, result)
         }
@@ -227,6 +243,7 @@ class Session(
 
     override fun startAudio(sampleRate: Int, channels: Int) {
         val posted = handler.post {
+            if (!projection.active) return@post
             if (audioCapture?.running == true) return@post
             audioCapture?.stop()
             val capture = ShellAudioCapture(handle, sampleRate, channels)
@@ -239,13 +256,16 @@ class Session(
 
     override fun stopAudio() {
         val release = Runnable {
+            if (!projection.active) return@Runnable
             audioCapture?.release()
             audioCapture = null
         }
         if (!handler.post(release)) release.run()
     }
 
-    override fun playMedia(play: Boolean) = playback.press(play)
+    override fun playMedia(play: Boolean) {
+        if (projection.active) playback.press(play)
+    }
 
     @Volatile var hasRotary = false
         private set
@@ -262,6 +282,7 @@ class Session(
     override fun nightMode(night: Boolean) {
         // The initial callback precedes startVideo on this handler.
         handler.post {
+            if (!projection.active) return@post
             vehicleNight = night
             if (current === this) AaNight.vehicle(night)
         }
@@ -271,8 +292,7 @@ class Session(
         width: Int, height: Int, fps: Int, viewX: Int, viewY: Int, viewWidth: Int,
         viewHeight: Int, hevc: Boolean, dpi: Float,
     ) {
-        streamed = true
-        Log.i(TAG, "Streaming at ${width}x$height, ${dpi.roundToInt()} dpi")
+        Log.i(TAG, "Encoding at ${width}x$height, ${dpi.roundToInt()} dpi")
         Reports.context(
             "display",
             mapOf(
@@ -280,21 +300,31 @@ class Session(
                 "view_width" to viewWidth, "view_height" to viewHeight, "hevc" to hevc, "dpi" to dpi,
             ),
         )
-        val device = try {
-            socket.remoteDevice.name
-        } catch (e: SecurityException) {
-            null
-        } ?: socket.remoteDevice.address
-        status("Connected to $device")
-        streaming(true)
         val v = Video(width, height, fps, viewX, viewY, viewWidth, viewHeight, hevc, dpi)
         handler.post {
+            if (!projection.advance(Projection.Phase.ENCODING)) return@post
             video = v
             current = this
             AaNight.vehicle(vehicleNight)
             playback.start()
             open(v)
             if (isAutoKit) nowPlaying.start()
+        }
+    }
+
+    override fun relayProgress(stable: Boolean) {
+        handler.post {
+            if (current !== this) return@post
+            val next = if (stable) Projection.Phase.STABLE else Projection.Phase.RELAYING
+            if (!projection.advance(next)) return@post
+            Log.i(TAG, "projection phase=$next generation=$generation presentation=unknown")
+            if (stable) {
+                this.stable = true
+            } else {
+                streamed = true
+                status("Connected to ${SlipstreamService.name(socket.remoteDevice)}")
+                streaming(true)
+            }
         }
     }
 
@@ -324,16 +354,21 @@ class Session(
         val l = barLayout(v)
         layout = l
         touch = touchFor(l)
-        val s = ScreenStream(context, handle) { stop() }
+        val owner = ++generation
+        val s = ScreenStream(context, handle, owner) {
+            handler.post {
+                if (generation == owner && current === this) stop(Projection.End.ENCODER)
+            }
+        }
         stream = s
         try {
             s.start(v.width, v.height, v.fps, l, v.hevc)
         } catch (e: IOException) {
             Log.e(TAG, "Could not start the screen stream", e)
-            stop()
+            stop(Projection.End.ENCODER)
         } catch (e: RuntimeException) {
             Log.e(TAG, "Could not start the screen stream", e)
-            stop()
+            stop(Projection.End.ENCODER)
         }
     }
 
@@ -356,7 +391,7 @@ class Session(
     }
 
     internal fun openVehicleMic(id: Int): Long {
-        if (current !== this || manager.mode != AudioManager.MODE_NORMAL) return 0L
+        if (!projection.active || current !== this || manager.mode != AudioManager.MODE_NORMAL) return 0L
         val selected = DevicePrefs.vehicleMic(context, socket.remoteDevice.address)
         val owner = handle
         Log.i(TAG, "Vehicle mic request id=$id mode=$selected")
@@ -385,6 +420,7 @@ class Session(
     /** Rebuilds the stream if the view or the bar's layout changes, since they resize the display. */
     fun layoutChanged() {
         handler.post {
+            if (!projection.active) return@post
             val raw = video ?: return@post
             val v = overridden(raw)
             val l = barLayout(v)
@@ -407,6 +443,7 @@ class Session(
 
     fun barsChanged() {
         handler.post {
+            if (!projection.active) return@post
             val raw = video ?: return@post
             val v = overridden(raw)
             val l = barLayout(v)
@@ -432,17 +469,18 @@ class Session(
     }
 
     override fun requestKeyframe() {
-        stream?.requestKeyframe()
+        if (projection.active) stream?.requestKeyframe()
     }
 
     override fun touch(action: Int, pointer: Int, x: Float, y: Float) {
+        if (!projection.active) return
         val from = SystemClock.uptimeMillis()
         val delivered = touch?.touch(action, pointer, x, y) == true
         stream?.stats?.touch(action, delivered, from, SystemClock.uptimeMillis())
     }
 
     override fun key(code: Int, down: Boolean) {
-        DeviceDisplay.switchgear(context, code, down)
+        if (projection.active) DeviceDisplay.switchgear(context, code, down)
     }
 
     override fun authenticationFailed() {
@@ -455,10 +493,11 @@ class Session(
         val elapsed = SystemClock.elapsedRealtime() - startedAt
         Log.i(TAG, "AutoKit elapsedMs=$elapsed streamed=$streamed wifiConnected=${wifi.connected} shizuku=${ShizukuAccess.state}")
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
-        this.error = error
-        streaming(false)
-        status("Session ended")
         val cleanup = Runnable {
+            if (!projection.finish()) return@Runnable
+            this.error = error
+            streaming(false)
+            status("Session ended")
             settings.unregisterOnSharedPreferenceChangeListener(settingsChanged)
             manager.removeOnModeChangedListener(modeListener)
             nowPlaying.stop()

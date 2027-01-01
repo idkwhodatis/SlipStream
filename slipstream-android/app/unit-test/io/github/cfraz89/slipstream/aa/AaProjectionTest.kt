@@ -12,6 +12,20 @@ import kotlin.concurrent.thread
 
 class AaProjectionTest {
     @Test
+    fun acceptedSocketsCannotLoopWithoutDecodedProgress() {
+        val retry = AaRedial()
+        repeat(4) { retry.ended(100, false, 5) }
+        assertEquals(24_105L, retry.due)
+        retry.ended(100, false, 5)
+        assertEquals(Long.MAX_VALUE, retry.due)
+        retry.resume()
+        assertEquals(0L, retry.due)
+        retry.ended(100, false, 5)
+        retry.ended(200, true, 50)
+        assertEquals(2250L, retry.due)
+    }
+
+    @Test
     fun slowVersionExchangeGetsOnlyOneFreshSocket() {
         val startup = AaStartup()
         assertEquals(AaStartup.Action.WAIT, startup.silence(9_000, false))

@@ -553,7 +553,7 @@ class Bluetooth(
         NearbyDevices.put(NearbyDevice(device.address, SlipstreamService.name(device), state))
 
     /** A [renew] under way. */
-    private inner class Renewal(val device: BluetoothDevice, val done: (Boolean) -> Unit) {
+    private inner class Renewal(val device: BluetoothDevice, val wanted: () -> Boolean, val done: (Boolean) -> Unit) {
         val stuck = Runnable {
             Log.w(TAG, "${device.address}'s link didn't drop")
             finish(false)
@@ -574,12 +574,13 @@ class Bluetooth(
             down = true
             handler.removeCallbacks(stuck)
             Log.i(TAG, "${device.address}'s link is down; reconnecting")
-            handler.postDelayed({ shell({ Shell.connectDevice(device.address) }, ::finish) }, SETTLE_MS)
+            handler.postDelayed({
+                if (wanted()) shell({ Shell.connectDevice(device.address) }, ::finish) else finish(false)
+            }, SETTLE_MS)
         }
 
         private fun finish(renewed: Boolean) {
-            renewals.remove(this)
-            done(renewed)
+            if (renewals.remove(this)) done(renewed)
         }
 
         private fun shell(ask: () -> Boolean, then: (Boolean) -> Unit) = Thread({
@@ -596,15 +597,15 @@ class Bluetooth(
     val renewing get() = renewals.isNotEmpty()
 
     /** For a fresh iAP channel. On the handler, as is [done]. */
-    fun renew(device: BluetoothDevice, done: (Boolean) -> Unit) {
-        Renewal(device, done).also { renewals += it }.drop()
+    fun renew(device: BluetoothDevice, wanted: () -> Boolean, done: (Boolean) -> Unit) {
+        Renewal(device, wanted, done).also { renewals += it }.drop()
     }
 
     /**
      * For devices that don't dial in. If the device doesn't speak on the channel, [onSilent] runs on
      * the handler and the channel stays open.
      */
-    fun dial(device: BluetoothDevice, onSilent: () -> Unit = {}) {
+    fun dial(device: BluetoothDevice, expireSilent: Boolean = false, onSilent: () -> Unit = {}) {
         synchronized(channelLock) {
             if (!running || dialling) return
             dialling = true
@@ -613,7 +614,9 @@ class Bluetooth(
             dialling = false
             probeNext()
         }
+        var outgoing: BluetoothSocket? = null
         val silent = Runnable {
+            if (expireSilent && !inSession()) outgoing?.let(::close)
             Log.i(TAG, "${device.address} didn't use the channel we dialled")
             dialled()
             onSilent()
@@ -628,6 +631,7 @@ class Bluetooth(
                 if (track(created, Opener.PHONE)) {
                     created.connect()
                     Log.i(TAG, "iAP channel dialled to ${device.address}")
+                    outgoing = created
                     handler.postDelayed(silent, SPEAK_MS)
                     val dropped = hear(created)
                     handler.post {
@@ -662,12 +666,21 @@ class Bluetooth(
     fun dialledIn(device: BluetoothDevice) =
         channels.any { (socket, opener) -> opener == Opener.DEVICE && socket.remoteDevice == device }
 
+    fun tracked(socket: BluetoothSocket) = channels.containsKey(socket)
+
+    /** Keep at most one spare alongside the channel used for negotiation. */
+    fun hasSpare(device: BluetoothDevice) = channels.keys.count { it.remoteDevice == device } >= 2
+
     fun close(socket: BluetoothSocket) {
         channels.remove(socket)
         closeQuietly(socket)
     }
 
     fun closeChannels() = channels.keys.toList().forEach(::close)
+
+    fun closeIdle(device: BluetoothDevice) {
+        if (!inSession()) channels.keys.filter { it.remoteDevice == device }.forEach(::close)
+    }
 
     private fun track(socket: BluetoothSocket, opener: Opener): Boolean = synchronized(channelLock) {
         if (running) channels[socket] = opener else closeQuietly(socket)

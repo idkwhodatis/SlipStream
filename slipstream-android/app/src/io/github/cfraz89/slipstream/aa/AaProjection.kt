@@ -14,6 +14,7 @@ internal class AaProjection(
     @Volatile var session: AaSession? = null
     private var cancelled = false
     val startup = AaStartup()
+    val redial = AaRedial()
 
     fun needsResolution(choice: AaResolution) = geometry.picture != AaPicture.of(width, height, choice)
 
@@ -62,5 +63,24 @@ internal class AaStartup {
         if (retried || ms - lastBlockedMs < 30_000L) return Action.WAIT
         retried = true
         return Action.REDIAL
+    }
+}
+
+/** Accepted sockets that close repeatedly are distinct from an absent server or an approval prompt. */
+internal class AaRedial {
+    private var failures = 0
+    @Volatile var due = 0L
+        private set
+
+    fun ended(now: Long, stable: Boolean, jitterMs: Long) {
+        if (stable) failures = 0
+        val delay = listOf(2_000L, 5_000L, 12_000L, 24_000L).getOrNull(failures)
+        due = if (delay == null) Long.MAX_VALUE else now + delay + jitterMs.coerceIn(0, 500)
+        if (delay != null) failures++
+    }
+
+    fun resume() {
+        failures = 0
+        due = 0
     }
 }

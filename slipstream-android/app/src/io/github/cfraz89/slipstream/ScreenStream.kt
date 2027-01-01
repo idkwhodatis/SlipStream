@@ -35,6 +35,7 @@ import kotlin.math.roundToInt
 class ScreenStream(
     private val context: Context,
     private val session: Long,
+    private val generation: Long,
     private val onError: Runnable,
 ) {
     companion object {
@@ -297,6 +298,7 @@ class ScreenStream(
         val bitrate = intSetting("bitrate", if (hevc) HEVC_BITRATE else DEFAULT_BITRATE)
         val format = format(mime, width, height, fps, bitrate)
 
+        Native.startEncoder(session, generation)
         thread.start()
         val c = configured(format, mime, width, height, hevc, callback, Handler(thread.looper))
         codec = c
@@ -515,7 +517,7 @@ class ScreenStream(
                 if (info.size > 0) {
                     c.getOutputBuffer(index)?.let {
                         Native.pushFrame(
-                            session, it, info.offset, info.size, keyframe,
+                            session, generation, it, info.offset, info.size, keyframe,
                             info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0,
                         )
                     }
@@ -526,6 +528,7 @@ class ScreenStream(
         }
 
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
+            if (c !== codec) return
             Log.e(TAG, "Encoder error", e)
             onError.run()
         }

@@ -89,6 +89,8 @@ impl Default for BridgeSettings {
 }
 
 pub struct AirPlayConnection {
+    /// Android's relay keeps encoding even a still picture. Other producers can be idle.
+    pub relay_progress: Option<Box<dyn Fn(bool) + Send + Sync>>,
     pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
     pub resync: Arc<tokio::sync::Notify>,
@@ -191,6 +193,41 @@ pub fn init_homekit_storage(path: &Path) -> Result<()> {
     );
     let _ = HOMEKIT.set(storage);
     Ok(())
+}
+
+/// Pairing refusals require intervention. Timeouts and socket loss remain retryable.
+pub fn authentication_refused(error: &eyre::Report) -> bool {
+    use catplay_carplay::carplay_tx::AirPlayTransmitterBootstrapError as Bootstrap;
+    use catplay_carplay::pairing::PairingErrorTx as Pair;
+    use catplay_carplay::rtsp_frame::RtspError;
+    use catplay_hap::tlv::Error as Tlv;
+
+    let denied = |error: &RtspError| matches!(error, RtspError::Code(HttpStatus::Unauthorized | HttpStatus::Forbidden));
+    if let Some(reason) = error.downcast_ref::<RtspError>() {
+        return denied(reason);
+    }
+    use catplay_carplay::carplay_tx::{AirPlayTransmitterSessionError as Session, StreamStateError};
+    if let Some(reason) = error.downcast_ref::<Session>() {
+        return match reason {
+            Session::Disconnected(e) | Session::EventsDisconnected(e) | Session::KeepAliveDisconnected(e)
+            | Session::TimingDisconnected(e) | Session::Teardown(e)
+            | Session::StreamDisconnected(_, StreamStateError::Socket(e) | StreamStateError::Teardown(e)) => denied(e),
+            Session::StreamDisconnected(_, StreamStateError::Rtp(_)) => false,
+        };
+    }
+    match error.downcast_ref::<Bootstrap>() {
+        Some(Bootstrap::Pair(pair) | Bootstrap::AuthSetup(pair)) => match pair {
+            Pair::PairVerifyRemote(code) | Pair::PairSetupRemote(code)
+            | Pair::PairVerifyLocal(code) | Pair::PairSetupLocal(code) =>
+                matches!(code, Tlv::Authentication | Tlv::Backoff | Tlv::MaxPeers | Tlv::MaxTries),
+            Pair::PairVerifyRemoteHTTPStatus(error) | Pair::PairSetupRemoteHTTPStatus(error)
+            | Pair::AuthSetupRemoteHTTPStatus(error) => denied(error),
+            Pair::PairVerifyMismatchUuid { .. } | Pair::PairSetupMismatchUuid { .. } | Pair::AuthSetupLocal(_) => true,
+            _ => false,
+        },
+        Some(Bootstrap::FailedInitialSetup(error) | Bootstrap::FailedInfo(error)) => denied(error),
+        _ => false,
+    }
 }
 
 pub async fn connect_airplay(
@@ -307,6 +344,7 @@ pub async fn connect_airplay(
     );
 
     Ok(AirPlayConnection {
+        relay_progress: None,
         microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
         resync: Default::default(),
@@ -392,7 +430,11 @@ fn presentation_time(
     let Some(last) = previous else { return target };
     let next = last + period;
     if !auto_kit {
-        return if next > now && next <= target + Duration::from_millis(200) { next } else { target };
+        return if next > now && next <= target + Duration::from_millis(200) {
+            next
+        } else {
+            target.max(last + Duration::from_micros(1))
+        };
     }
     if next <= now {
         return target;
@@ -402,7 +444,83 @@ fn presentation_time(
         .max(last + Duration::from_millis(1))
 }
 
+const STALL: Duration = Duration::from_secs(6);
+
+/// Only a configured IDR repairs a lost reference chain. Keep the original stall
+/// deadline across drops and requests, even if the encoder keeps producing deltas.
+#[derive(Default)]
+struct VideoHealth {
+    synced: bool,
+    since: Option<Duration>,
+    stable: bool,
+}
+
+impl VideoHealth {
+    fn lose_reference(&mut self) {
+        self.synced = false;
+        self.since = None;
+    }
+
+    fn accepted(&mut self, now: Duration) -> Option<bool> {
+        self.synced = true;
+        let since = *self.since.get_or_insert(now);
+        if self.stable {
+            return None;
+        }
+        if now - since >= Duration::from_secs(30) {
+            self.stable = true;
+            Some(true)
+        } else {
+            (since == now).then_some(false)
+        }
+    }
+}
+
+async fn next_video(
+    rx: &mut mpsc::Receiver<EncodedFrame>,
+    deadline: tokio::time::Instant,
+    keyframes: &mpsc::Sender<()>,
+) -> Result<Option<EncodedFrame>> {
+    let probe = deadline - Duration::from_secs(4);
+    if tokio::time::Instant::now() < probe {
+        if let Ok(frame) = tokio::time::timeout_at(probe, rx.recv()).await {
+            return Ok(frame);
+        }
+        let _ = keyframes.try_send(());
+    }
+    tokio::time::timeout_at(deadline, rx.recv()).await.map_err(|_| eyre!("Screen transmit stalled"))
+}
+
 pub async fn run_video_stream(
+    conn: AirPlayConnection,
+    codec: VideoCodec,
+    video_rx: mpsc::Receiver<EncodedFrame>,
+    media: Option<MediaSource>,
+    touch_tx: mpsc::Sender<TouchEvent>,
+    key_tx: Option<mpsc::Sender<crate::hid::KeyEvent>>,
+    keyframe_tx: mpsc::Sender<()>,
+    handover: CancellationToken,
+) -> Result<()> {
+    let control = conn.tx.clone();
+    let projection = project(conn, codec, video_rx, media, touch_tx, key_tx, keyframe_tx, handover);
+    // CatPlay subscribes on the first poll. Arm before starting SETUP.
+    tokio::select! {
+        biased;
+        reason = control.closed() => {
+            use catplay_carplay::carplay_tx::AirPlayTransmitterSessionError::StreamDisconnected;
+            let screen = matches!(reason, StreamDisconnected(StreamType::Screen, _));
+            let error = eyre::Report::new(reason);
+            if screen && !authentication_refused(&error) {
+                Err(eyre!("Screen socket closed by accessory"))
+            } else {
+                Err(error)
+            }
+        }
+        result = projection => result,
+    }
+}
+
+async fn project(
     conn: AirPlayConnection,
     codec: VideoCodec,
     mut video_rx: mpsc::Receiver<EncodedFrame>,
@@ -413,6 +531,7 @@ pub async fn run_video_stream(
     handover: CancellationToken,
 ) -> Result<()> {
     let AirPlayConnection {
+        relay_progress,
         microphone,
         settings,
         resync,
@@ -432,8 +551,14 @@ pub async fn run_video_stream(
 
     // Before the screen stream, or the accessory tears the session down when video arrives.
     let mut modes = ResourceController::from_change_modes(&tx.info_cached().modes);
+    if relay_progress.is_some() && !projection_available(&modes, *settings.borrow()) {
+        return Err(eyre!("Projection resources busy"));
+    }
     take_screen(&mut modes);
-    tx.assert_modes(modes.serialize_to_state()).await?;
+    if modes.screen.entity() != EntityEnum::Controller {
+        return Err(eyre!("Projection screen unavailable"));
+    }
+    tokio::time::timeout(STALL, tx.assert_modes(modes.serialize_to_state())).await??;
     tracing::info!(main_audio = ?modes.main_audio.entity(), "Asserted screen modes (controller owns screen)");
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
@@ -465,11 +590,11 @@ pub async fn run_video_stream(
     let latency = Duration::from_millis(100);
 
     // Accessories give up if SETUP doesn't follow promptly.
-    let mut screen_guard = tx.setup_screen(latency).await?;
+    let mut screen_guard = tokio::time::timeout(STALL, tx.setup_screen(latency)).await??;
 
     let first_frame = wait_for_first_keyframe(&mut video_rx, &keyframe_tx).await?;
 
-    tx.record().await?;
+    tokio::time::timeout(STALL, tx.record()).await??;
     tracing::info!("RECORD sent, streaming video");
 
     // Some accessories hang up 6 s after pairing without it.
@@ -493,7 +618,7 @@ pub async fn run_video_stream(
         )))
     });
 
-    let mut sent_keyframe = false;
+    let mut health = VideoHealth::default();
     let clock = std::time::Instant::now();
     let mut last_progress = clock;
     let mut refresh = Refresh::default();
@@ -513,35 +638,33 @@ pub async fn run_video_stream(
 
     let mut pending = Some(first_frame);
     loop {
-        let encoded = match pending.take() {
-            Some(frame) => frame,
-            None => match video_rx.recv().await {
-                Some(frame) => frame,
-                None => break,
-            },
+        let deadline = tokio::time::Instant::from_std(last_progress + STALL);
+        let next = match pending.take() {
+            Some(frame) => Some(frame),
+            None if relay_progress.is_some() => next_video(&mut video_rx, deadline, &keyframe_tx).await?,
+            None => video_rx.recv().await,
         };
+        let Some(encoded) = next else { break };
         let data_len = encoded.data.len();
         let is_keyframe = encoded.keyframe;
-
+        let configured = is_keyframe && encoded.config.is_some();
         let now = std::time::Instant::now();
-        if now.duration_since(last_progress) >= Duration::from_secs(6) {
+        if screen_guard.is_closed() {
+            return Err(eyre!("Screen socket closed by accessory"));
+        }
+        if now.duration_since(last_progress) >= STALL {
             return Err(eyre!("Screen transmit stalled"));
         }
         let queued = screen_guard.queue_len();
         let requested = refresh_rx.try_recv().is_ok();
-        let send = can_send(queued, sent_keyframe, is_keyframe);
-        if !send {
-            if sent_keyframe {
-                tracing::warn!(queued, "Screen congested, waiting for drain before recovery");
-            }
-            dropped_full += 1;
-            sent_keyframe = false;
+        let gap = now.duration_since(last_progress) >= Duration::from_secs(2);
+        if health.synced && (gap || queued >= 3) {
+            tracing::warn!(queued, gap, "Screen reference lost");
+            health.lose_reference();
         }
-        let configured = is_keyframe && encoded.config.is_some();
-        refresh.pending |= requested || (!send && configured);
-        if !(send && configured)
-            && refresh.due(clock.elapsed(), queued, !sent_keyframe && !is_keyframe)
-        {
+        let send = can_send(queued, health.synced, configured);
+        refresh.pending |= requested || !send;
+        if !(send && configured) && refresh.due(clock.elapsed(), queued, false) {
             if keyframe_tx.try_send(()).is_ok() {
                 forced += 1;
             } else {
@@ -549,6 +672,7 @@ pub async fn run_video_stream(
             }
         }
         if !send {
+            dropped_full += 1;
             continue;
         }
 
@@ -574,17 +698,17 @@ pub async fn run_video_stream(
             chacha_tag_buf: BytesMut::new(),
         };
 
-        let pushed = tokio::time::timeout(Duration::from_secs(6), screen_guard.push_frame(frame))
+        let pushed = tokio::time::timeout_at(deadline, screen_guard.push_frame(frame))
             .await.map_err(|_| eyre!("Screen transmit stalled"))?;
         if let Err((err, _)) = pushed {
             if matches!(err, ScreenTransmitError::Closed) {
                 return Err(eyre!("Screen socket closed by accessory"));
             }
-            if sent_keyframe {
+            if health.synced {
                 tracing::warn!("Screen frame rejected: {err}");
             }
-            refresh.pending |= configured;
-            sent_keyframe = false;
+            refresh.pending = true;
+            health.lose_reference();
         } else {
             last_progress = std::time::Instant::now();
             last_pts = Some(pts_instant);
@@ -594,7 +718,11 @@ pub async fn run_video_stream(
                 refresh.pending = false;
                 tracing::info!(frames_sent, queued, "Configured keyframe queued");
             }
-            sent_keyframe = true;
+            if let Some(stable) = health.accepted(clock.elapsed())
+                && let Some(report) = &relay_progress
+            {
+                report(stable);
+            }
         }
 
         let elapsed = last_heartbeat.elapsed();
@@ -617,6 +745,7 @@ pub async fn run_video_stream(
 }
 
 pub(crate) struct MediaPcmRecorder {
+    clock: Option<crate::media_audio::PcmClock>,
     rx: Arc<AsyncMutex<mpsc::Receiver<Vec<i16>>>>,
     sink: Arc<Mutex<Option<AudioSinkBox<i16>>>>,
     task: Option<JoinHandle<()>>,
@@ -626,11 +755,17 @@ pub(crate) struct MediaPcmRecorder {
 impl MediaPcmRecorder {
     pub(crate) fn new(rx: mpsc::Receiver<Vec<i16>>) -> Self {
         Self {
+            clock: None,
             rx: Arc::new(AsyncMutex::new(rx)),
             sink: Arc::new(Mutex::new(None)),
             task: None,
             cancel: None,
         }
+    }
+
+    pub(crate) fn monitor(mut self, clock: crate::media_audio::PcmClock) -> Self {
+        self.clock = Some(clock);
+        self
     }
 }
 
@@ -647,6 +782,8 @@ impl AudioRecorder for MediaPcmRecorder {
             return;
         }
 
+        let mut clock = self.clock.take();
+        let start = tokio::time::Instant::now();
         let rx = self.rx.clone();
         let sink = self.sink.clone();
         let cancel = CancellationToken::new();
@@ -656,10 +793,19 @@ impl AudioRecorder for MediaPcmRecorder {
                 let samples = tokio::select! {
                     () = task_cancel.cancelled() => break,
                     samples = async { rx.lock().await.recv().await } => samples,
+                    () = tokio::time::sleep(Duration::from_secs(3)), if clock.is_some() => {
+                        if let Some(clock) = &mut clock {
+                            clock.silent();
+                        }
+                        continue;
+                    }
                 };
                 let Some(samples) = samples else {
                     break;
                 };
+                if let Some(clock) = &mut clock {
+                    clock.observe(start.elapsed(), samples.len());
+                }
                 if let Some(sink) = sink.lock().unwrap().as_mut() {
                     sink.write(&samples);
                 }
@@ -707,20 +853,28 @@ async fn wait_for_first_keyframe(
         loop {
             let next = tokio::time::timeout(Duration::from_secs(1), video_rx.recv()).await;
             match next {
-                Ok(Some(frame)) if frame.config.is_some() => {
+                Ok(Some(frame)) if frame.keyframe && frame.config.is_some() => {
                     tracing::info!(
                         "First keyframe after {:?} ({deltas} delta frames skipped)",
-                        started.elapsed()
+                            started.elapsed()
                     );
                     return Ok(frame);
                 }
-                Ok(Some(_)) => deltas += 1,
+                Ok(Some(_)) => {
+                    deltas += 1;
+                    if deltas == 1 {
+                        let _ = keyframe_tx.try_send(());
+                    }
+                }
                 Ok(None) => return Err(eyre!("encoder stopped before producing a keyframe")),
-                Err(_) => tracing::warn!(
-                    "Still waiting for the encoder's first keyframe after {:?} ({deltas} delta \
+                Err(_) => {
+                    let _ = keyframe_tx.try_send(());
+                    tracing::warn!(
+                        "Still waiting for the encoder's first keyframe after {:?} ({deltas} delta \
                      frames so far) - the accessory tears the session down ~2s from here",
                     started.elapsed()
-                ),
+                    );
+                }
             }
         }
     };
@@ -782,7 +936,12 @@ fn can_listen(modes: &ResourceController, settings: BridgeSettings) -> bool {
 }
 
 fn manual_refresh_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
-    settings.auto_kit && settings.phone_idle
+    settings.auto_kit && projection_available(modes, settings)
+}
+
+fn projection_available(modes: &ResourceController, settings: BridgeSettings) -> bool {
+    settings.phone_idle
+        && modes.screen.state() != catplay_carplay::modes::ResourceState::AccessoryBorrowed
         && modes.phone_call == EntityEnum::None
         && modes.speech.entity == EntityEnum::None
         && modes.turn_by_turn != EntityEnum::Accessory
@@ -1023,8 +1182,8 @@ async fn handle_accessory_commands(
                 tracing::info!(from_screen = ?screen, to_screen = ?modes.screen.entity(),
                     from_audio = ?before, to_audio = ?modes.main_audio.state(), call = ?modes.phone_call,
                     speech = ?modes.speech, navigation = ?modes.turn_by_turn, "Accessory modes");
-                if screen != EntityEnum::Controller {
-                    refresh_projection(&refresh_tx, &modes, *settings.borrow(), "screen returned");
+                if screen != EntityEnum::Controller && modes.screen.entity() == EntityEnum::Controller {
+                    let _ = refresh_tx.try_send(());
                 }
                 if !can_listen(&modes, *settings.borrow()) || modes.main_audio.entity() != EntityEnum::Controller {
                     microphone.interrupt("accessory ownership");
@@ -1167,7 +1326,7 @@ async fn handle_accessory_commands(
                 cmd.respond_ok();
                 if assert_requested_screen(&tx, &mut modes).await {
                     let current = *settings.borrow();
-                    refresh_projection(&refresh_tx, &modes, current, "RequestUI");
+                    let _ = refresh_tx.try_send(());
                     if audio_taken && recovery_allowed(&modes, current) {
                         audio_taken = false;
                         let _ = interruptions.send(Interruption::ProjectionVisible);
@@ -1268,6 +1427,77 @@ mod tests {
         assert!(can_listen(&modes, active));
         modes.phone_call = EntityEnum::Controller;
         assert!(!can_listen(&modes, active));
+    }
+
+    #[test]
+    fn authentication_refusal_is_distinct_from_a_transport_timeout() {
+        use catplay_carplay::carplay_tx::AirPlayTransmitterBootstrapError::Pair;
+        use catplay_carplay::pairing::PairingErrorTx::{PairVerifyRemote, PairVerifyTimeout};
+        use catplay_hap::tlv::Error;
+        use catplay_carplay::rtsp_frame::RtspError;
+        assert!(authentication_refused(&RtspError::Code(HttpStatus::Forbidden).into()));
+        assert!(!authentication_refused(&RtspError::Closed.into()));
+        for code in [Error::Authentication, Error::Backoff, Error::MaxTries] {
+            assert!(authentication_refused(&Pair(PairVerifyRemote(code)).into()));
+        }
+        assert!(!authentication_refused(&Pair(PairVerifyTimeout(Duration::from_secs(1))).into()));
+    }
+
+    #[test]
+    fn projection_start_waits_for_call_speech_and_navigation_on_any_device() {
+        let idle = BridgeSettings { phone_idle: true, ..Default::default() };
+        let mut modes = ResourceController::default();
+        assert!(projection_available(&modes, idle));
+        assert!(!projection_available(&modes, BridgeSettings::default()));
+        modes.phone_call = EntityEnum::Accessory;
+        assert!(!projection_available(&modes, idle));
+        modes.phone_call = EntityEnum::None;
+        modes.speech.entity = EntityEnum::Controller;
+        assert!(!projection_available(&modes, idle));
+        modes.speech.entity = EntityEnum::None;
+        modes.turn_by_turn = EntityEnum::Accessory;
+        assert!(!projection_available(&modes, idle));
+        modes.turn_by_turn = EntityEnum::None;
+        modes.screen = ResourceManager::new(catplay_carplay::modes::ResourceState::AccessoryBorrowed,
+            ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        assert!(!projection_available(&modes, idle));
+    }
+
+    #[test]
+    fn generic_bursts_do_not_reverse_the_clock() {
+        let now = std::time::Instant::now();
+        let mut last = now;
+        for _ in 0..1000 {
+            let next = presentation_time(now, Some(last), Duration::from_millis(33), Duration::from_millis(100), false);
+            assert!(next > last);
+            assert!(next - now < Duration::from_millis(305));
+            last = next;
+        }
+    }
+
+    #[test]
+    fn resync_needs_configuration_and_stability_after_the_last_drop() {
+        let mut video = VideoHealth::default();
+        assert_eq!(video.accepted(Duration::ZERO), Some(false));
+        video.lose_reference();
+        assert!(!can_send(0, video.synced, false));
+        assert!(!can_send(2, video.synced, true));
+        assert!(can_send(1, video.synced, true));
+        assert_eq!(video.accepted(Duration::from_secs(29)), Some(false));
+        assert_eq!(video.accepted(Duration::from_secs(30)), None);
+        assert_eq!(video.accepted(Duration::from_secs(59)), Some(true));
+        assert_eq!(video.accepted(Duration::from_secs(60)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_relay_probes_once_and_expires_without_another_frame() {
+        let (_tx, mut rx) = mpsc::channel(1);
+        let (request, mut requests) = mpsc::channel(2);
+        let deadline = tokio::time::Instant::now() + STALL;
+        assert!(next_video(&mut rx, deadline, &request).await.is_err());
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert_eq!(requests.try_recv(), Ok(()));
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

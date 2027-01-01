@@ -41,6 +41,8 @@ object Native {
         /** Reported before startVideo, for the Android Auto service announcement. */
         fun rotaryController(detected: Boolean, padWidth: Int, padHeight: Int)
 
+        fun relayProgress(stable: Boolean)
+
         fun requestKeyframe()
 
         /** [action]: 0 down, 1 up, 2 move. Panel pixels. */
@@ -119,8 +121,11 @@ object Native {
     external fun pushAudio(handle: Long, samples: ShortArray, length: Int)
 
     @JvmStatic
+    external fun startEncoder(handle: Long, generation: Long)
+
+    @JvmStatic
     external fun pushFrame(
-        handle: Long, buffer: ByteBuffer, offset: Int, size: Int, keyframe: Boolean,
+        handle: Long, generation: Long, buffer: ByteBuffer, offset: Int, size: Int, keyframe: Boolean,
         codecConfig: Boolean,
     )
 }

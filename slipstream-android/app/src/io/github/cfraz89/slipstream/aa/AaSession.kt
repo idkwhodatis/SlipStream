@@ -67,6 +67,7 @@ class AaSession(
     fun start() {
         running = true
         decoder.onNeedKeyframe = ::refocus
+        decoder.onFailure = { if (running) link.close() }
         Thread({
             // Always ends, or the dialler waits on this session forever.
             try {
@@ -131,11 +132,19 @@ class AaSession(
     }
 
     /** Toggling video focus makes Android Auto send a keyframe. */
+    private val refocusing = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun refocus() {
-        send(videoFocus(gain = false, unsolicited = false))
+        if (!running || !handshook || !refocusing.compareAndSet(false, true)) return
+        if (!send(videoFocus(gain = false, unsolicited = false))) {
+            refocusing.set(false)
+            return
+        }
         Thread {
             SystemClock.sleep(100)
             send(videoFocus(gain = true, unsolicited = true))
+            SystemClock.sleep(400)
+            refocusing.set(false)
         }.start()
     }
 

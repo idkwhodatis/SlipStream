@@ -9,7 +9,12 @@ import android.view.Surface
 import java.nio.ByteBuffer
 
 /** Reassembles Android Auto's H.264 fragments and decodes onto [surface], asked for at the first frame. */
-class VideoDecoder(private val surface: () -> Surface?, private val width: Int, private val height: Int) {
+class VideoDecoder(
+    private val surface: () -> Surface?,
+    private val width: Int,
+    private val height: Int,
+    private val handler: android.os.Handler,
+) {
     private companion object {
         const val TIMEOUT_US = 10_000L
         /** Fragment flags, including the encrypted bit. */
@@ -22,13 +27,18 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
 
     private val assembly = ByteBuffer.allocate(AapMessage.BUFFER_LENGTH * 16)
     private var corrupt = false
-    private var codec: MediaCodec? = null
+    @Volatile private var codec: MediaCodec? = null
     private var output: Thread? = null
     @Volatile private var running = false
     @Volatile private var lastInputMs = 0L
     @Volatile private var lastRenderedMs = 0L
     @Volatile private var rendered = 0L
     private var startNs = 0L
+    private var restarts = 0
+    private var deadline: Runnable? = null
+    private var firstRenderedMs = 0L
+    var onFailure: (() -> Unit)? = null
+    val stable get() = rendered >= 30 && lastRenderedMs - firstRenderedMs >= 30_000L
 
     internal fun progress(): String {
         val now = SystemClock.elapsedRealtime()
@@ -91,8 +101,16 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
     @Synchronized
     private fun decode(buf: ByteArray, offset: Int, size: Int) {
         val types = nalTypes(buf, offset, size)
-        if (codec == null && types.none { it == 5 || it == 7 }) return
-        val c = codec ?: start() ?: return
+        if (codec == null && types.none { it == 5 || it == 7 }) {
+            if (1 in types && deadline == null) failed()
+            return
+        }
+        // A full input queue can itself be the symptom of a wedged decoder.
+        if (types.any { it == 1 || it == 5 }) lastInputMs = SystemClock.elapsedRealtime()
+        val c = codec ?: start() ?: run {
+            failed()
+            return
+        }
         try {
             val index = c.dequeueInputBuffer(TIMEOUT_US * 30)
             if (index < 0) {
@@ -108,11 +126,9 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
                 index, 0, n, (System.nanoTime() - startNs) / 1000,
                 if (config) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
             )
-            // Android Auto sends pictureless units while its screen is still.
-            if (types.any { it == 1 || it == 5 }) lastInputMs = SystemClock.elapsedRealtime()
         } catch (e: IllegalStateException) {
             AaLog.e("Decoder input failed", e)
-            restart()
+            restart(c)
         }
     }
 
@@ -164,7 +180,7 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
             codec = c
             startNs = System.nanoTime()
             running = true
-            output = Thread(::drain, "slipstream-aa-decoder").apply { start() }
+            output = Thread({ drain(c) }, "slipstream-aa-decoder").apply { start() }
             c
         } catch (e: Exception) {
             AaLog.e("Could not start the decoder", e)
@@ -173,11 +189,10 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
     }
 
     /** Restarts a decoder that takes input but outputs nothing. */
-    private fun drain() {
+    private fun drain(c: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         var lastOutputMs = SystemClock.elapsedRealtime()
-        while (running) {
-            val c = codec ?: break
+        while (running && codec === c) {
             try {
                 val index = c.dequeueOutputBuffer(info, TIMEOUT_US)
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -193,30 +208,64 @@ class VideoDecoder(private val surface: () -> Surface?, private val width: Int, 
                     // On the relay's clock, or the encoder drops it as older than the redraws.
                     c.releaseOutputBuffer(index, System.nanoTime())
                     lastOutputMs = SystemClock.elapsedRealtime()
+                    if (codec !== c) return
+                    if (rendered == 0L) firstRenderedMs = lastOutputMs
                     lastRenderedMs = lastOutputMs
                     rendered++
                 }
             } catch (e: IllegalStateException) {
-                if (running) AaLog.w("Decoder output failed: ${e.message}")
+                if (running && codec === c) {
+                    AaLog.w("Decoder output failed: ${e.message}")
+                    Thread { restart(c) }.start()
+                }
                 break
             }
             val now = SystemClock.elapsedRealtime()
             if (now - lastOutputMs > STALL_MS && now - lastInputMs < 1000) {
                 AaLog.w("Decoder stalled; restarting")
-                Thread { restart() }.start()
+                Thread { restart(c) }.start()
                 break
             }
         }
     }
 
     @Synchronized
-    private fun restart() {
+    private fun restart(owner: MediaCodec) {
+        if (codec !== owner || !running) return
         stop()
+        failed()
+    }
+
+    private fun failed() {
+        if (stable) restarts = 0
+        firstRenderedMs = 0
+        lastRenderedMs = 0
+        rendered = 0
+        if (deadline != null) return
+        if (++restarts > 2) {
+            onFailure?.invoke()
+            return
+        }
+        // An ignored focus request leaves no decoder thread to observe a stall.
+        val wait = object : Runnable {
+            override fun run(): Unit = synchronized(this@VideoDecoder) {
+                if (deadline !== this) return@synchronized
+                deadline = null
+                if (rendered == 0L) {
+                    stop()
+                    failed()
+                }
+            }
+        }
+        deadline = wait
+        handler.postDelayed(wait, STALL_MS)
         onNeedKeyframe?.invoke()
     }
 
     @Synchronized
     fun stop() {
+        deadline?.let(handler::removeCallbacks)
+        deadline = null
         running = false
         val t = output
         output = null

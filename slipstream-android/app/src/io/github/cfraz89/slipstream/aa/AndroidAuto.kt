@@ -206,6 +206,12 @@ object AndroidAuto {
         try {
             while (projection === owner) {
                 if (owner.session == null) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val due = owner.redial.due
+                    if (now < due) {
+                        Thread.sleep(minOf(RETRY_MS, due - now))
+                        continue
+                    }
                     val socket = Socket()
                     try {
                         socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
@@ -237,6 +243,7 @@ object AndroidAuto {
                     } catch (e: Exception) {
                         AaLog.e("Couldn't start a session", e)
                         socket.close()
+                        owner.whileOpen { redial(owner, false) }
                     }
                 } else if (stuck && owner.session?.handshook == true) {
                     owner.whileOpen {
@@ -246,6 +253,14 @@ object AndroidAuto {
                 Thread.sleep(RETRY_MS)
             }
         } catch (ignored: InterruptedException) {
+        }
+    }
+
+    private fun redial(owner: AaProjection, stable: Boolean) {
+        owner.redial.ended(android.os.SystemClock.elapsedRealtime(), stable, kotlin.random.Random.nextLong(501))
+        if (owner.redial.due == Long.MAX_VALUE) {
+            stuck = true
+            notice("Android Auto disconnected", "When parked, check the phone and reconnect the projection.")
         }
     }
 
@@ -353,7 +368,7 @@ object AndroidAuto {
 
     private fun start(context: Context, socket: Socket, owner: AaProjection, crop: (Float, Float) -> Unit) {
         val g = owner.geometry
-        val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight)
+        val decoder = VideoDecoder({ decoderSurface(owner) }, g.frameWidth, g.frameHeight, keys)
         lateinit var started: AaSession
         started = AaSession(AapLink(socket, context), decoder, g, owner.controls, keys, { id ->
             if (session === started) owner.openVehicleMic(id) else 0L
@@ -370,7 +385,8 @@ object AndroidAuto {
         }) { handshook ->
             owner.whileOpen {
                 if (owner.session === started) {
-                    if (handshook) owner.startup.reset()
+                    if (handshook && decoder.stable) owner.startup.reset()
+                    redial(owner, decoder.stable)
                     owner.session = null
                 }
             }
@@ -400,7 +416,12 @@ object AndroidAuto {
     internal fun videoProgress(): String = session?.videoProgress().orEmpty()
 
     internal fun refreshVideo() {
-        val owner = session ?: return
+        val display = projection ?: return
+        val owner = display.session
+        if (owner == null) {
+            display.whileOpen { if (display.session == null) display.redial.resume() }
+            return
+        }
         keys.post {
             if (session === owner && owner.handshook) owner.refreshVideo()
         }

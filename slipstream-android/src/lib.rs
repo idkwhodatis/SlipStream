@@ -130,6 +130,10 @@ impl Platform for JavaPlatform {
         self.call("playMedia", "(Z)V", &[JValue::Bool(play as jboolean)]);
     }
 
+    fn relay_progress(&self, stable: bool) {
+        self.call("relayProgress", "(Z)V", &[JValue::Bool(stable as jboolean)]);
+    }
+
     fn start_video(&self, video: &VideoConfig) {
         let (vx, vy, vw, vh) = video.view;
         self.call(
@@ -348,12 +352,25 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_wifiJoined(
     ctl.wifi_joined(result);
 }
 
-/// One encoder output buffer. Blocks while the accessory is behind.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startEncoder(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    generation: jlong,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.start_encoder(generation);
+    }
+}
+
+/// One encoder output buffer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(
     env: JNIEnv,
     _class: JClass,
     handle: jlong,
+    generation: jlong,
     buffer: JByteBuffer,
     offset: jint,
     size: jint,
@@ -373,7 +390,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(
     }
     // SAFETY: a direct buffer of `capacity` bytes that the encoder keeps until this returns.
     let data = unsafe { std::slice::from_raw_parts(ptr.add(offset), size) };
-    ctl.push_frame(data, keyframe != 0, codec_config != 0);
+    ctl.encoder_frame(generation, data, keyframe != 0, codec_config != 0);
 }
 
 #[unsafe(no_mangle)]

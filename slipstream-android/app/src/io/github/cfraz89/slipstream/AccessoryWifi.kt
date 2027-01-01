@@ -34,6 +34,8 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
         fun joined(iface: String, mac: String?)
 
         fun failed(reason: String)
+
+        fun lost() = Unit
     }
 
     /** A session waiting on the join. */
@@ -243,10 +245,11 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
             }
 
             override fun onLost(network: Network) {
-                if ((started.stage as? Stage.Joined)?.network != network) return
+                if (attempt !== started || (started.stage as? Stage.Joined)?.network != network) return
                 Log.w(TAG, "Lost the accessory's WiFi")
-                // So the session joins afresh.
-                if (attempt === started && started.claim == null) leave()
+                val owner = started.claim?.result
+                leave()
+                owner?.lost()
             }
         }
         started.stage = Stage.Connecting(cb, primary)

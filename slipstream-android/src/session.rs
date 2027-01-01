@@ -11,7 +11,7 @@ use catplay_carplay::video::AvccConfig;
 use eyre::{Result, eyre};
 use iap2_proto::error::Iap2Error;
 use iap2_proto::iap2::Iap2;
-use libslipstream::access_unit::{NAL_SIZE_LEN, split_access_unit};
+use libslipstream::access_unit::{NAL_SIZE_LEN, PendingConfig, split_access_unit};
 use libslipstream::airplay::{AirPlayConnection, EncodedFrame, MediaAudioConfig, VideoCodec};
 use libslipstream::carplay_ctrl::wait_for_carplay_ctrl_probe;
 use libslipstream::carplay_init::{
@@ -60,8 +60,9 @@ pub trait Platform: Send + Sync + 'static {
     fn stop_audio(&self);
     /// Press play or pause for whatever has the phone's media keys.
     fn play_media(&self, play: bool);
-    /// Start encoding at the accessory's size, feeding [`SessionCtl::push_frame`].
+    /// Start encoding at the accessory's size, feeding [`SessionCtl::encoder_frame`].
     fn start_video(&self, video: &VideoConfig);
+    fn relay_progress(&self, stable: bool);
     fn rotary_controller(&self, detected: bool, pad: Option<(u32, u32)>);
     fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
@@ -90,12 +91,16 @@ pub struct JoinedWifi {
 }
 
 struct FrameSink {
+    generation: i64,
+    need_sync: bool,
+    request: mpsc::Sender<()>,
     tx: mpsc::Sender<EncodedFrame>,
     codec: VideoCodec,
     /// Set by a keyframe request: the next keyframe carries the parameter sets.
     answer_with_config: watch::Sender<bool>,
     /// The encoder's last parameter sets, for a keyframe that arrives without its own.
     parameter_sets: Vec<u8>,
+    pending: PendingConfig,
 }
 
 /// The app's handle on a running session.
@@ -259,42 +264,59 @@ impl SessionCtl {
         *self.audio.lock().unwrap() = CapturedAudio::default();
     }
 
-    /// One encoder output buffer, Annex-B. Blocks while the stream is backed up, which is the
-    /// encoder's cue to drop frames.
-    pub fn push_frame(&self, data: &[u8], keyframe: bool, codec_config: bool) {
-        let (tx, frame) = {
-            let mut video = self.video.lock().unwrap();
-            let Some(sink) = video.as_mut() else { return };
-            let au = split_access_unit(data, sink.codec);
-            if !au.parameter_sets.is_empty() {
-                if au.parameter_sets != sink.parameter_sets {
-                    // To set against a reference stream when a device shows nothing.
-                    tracing::info!(sets = ?au.parameter_sets, "Encoder parameter sets");
-                }
-                sink.parameter_sets = au.parameter_sets;
+    pub fn start_encoder(&self, generation: i64) {
+        if let Some(sink) = self.video.lock().unwrap().as_mut()
+            && generation > sink.generation
+        {
+            sink.generation = generation;
+            sink.need_sync = true;
+            sink.parameter_sets.clear();
+            sink.pending = PendingConfig::default();
+            sink.answer_with_config.send_replace(true);
+        }
+    }
+
+    #[cfg(test)]
+    fn push_frame(&self, data: &[u8], keyframe: bool, codec_config: bool) {
+        self.encoder_frame(0, data, keyframe, codec_config);
+    }
+
+    pub fn encoder_frame(&self, generation: i64, data: &[u8], keyframe: bool, codec_config: bool) {
+        let mut video = self.video.lock().unwrap();
+        let Some(sink) = video.as_mut() else { return };
+        if generation != sink.generation {
+            return;
+        }
+        let au = split_access_unit(data, sink.codec);
+        if !au.parameter_sets.is_empty() {
+            let sets = sink.pending.collect(&au.parameter_sets, sink.codec).unwrap_or_default();
+            if sets != sink.parameter_sets {
+                tracing::info!(generation, complete = !sets.is_empty(), "Encoder configuration changed");
+                sink.need_sync = true;
+                sink.parameter_sets = sets;
+                sink.answer_with_config.send_replace(true);
             }
-            if codec_config || au.data.is_empty() {
-                return;
-            }
-            let config = (keyframe
-                && !sink.parameter_sets.is_empty()
-                && sink.answer_with_config.send_if_modified(std::mem::take))
-            .then(|| AvccConfig {
-                nal_size_len: NAL_SIZE_LEN,
-                sps_pps: sink.parameter_sets.clone(),
-            });
-            if config.is_some() {
-                tracing::debug!("Keyframe sent with the parameter sets");
-            }
-            let frame = EncodedFrame {
-                data: au.data,
-                nals: au.nals,
-                keyframe,
-                config,
-            };
-            (sink.tx.clone(), frame)
-        };
-        let _ = tx.blocking_send(frame);
+        }
+        if codec_config || au.data.is_empty() {
+            return;
+        }
+        if sink.need_sync && (!keyframe || sink.parameter_sets.is_empty()) {
+            let _ = sink.request.try_send(());
+            return;
+        }
+        let config = (keyframe && !sink.parameter_sets.is_empty()
+            && sink.answer_with_config.send_if_modified(std::mem::take))
+        .then(|| AvccConfig {
+            nal_size_len: NAL_SIZE_LEN,
+            sps_pps: sink.parameter_sets.clone(),
+        });
+        let frame = EncodedFrame { data: au.data, nals: au.nals, keyframe, config };
+        // A blocking JNI callback can hold MediaCodec.stop behind a wedged receiver.
+        sink.need_sync = sink.tx.try_send(frame).is_err();
+        if sink.need_sync {
+            sink.answer_with_config.send_replace(true);
+            let _ = sink.request.try_send(());
+        }
     }
 }
 
@@ -349,9 +371,16 @@ async fn connect_airplay_endpoint(
             .with_delay(AIRPLAY_CONNECT_DELAY)
             .with_max_times(AIRPLAY_CONNECT_ATTEMPTS),
     )
+    .when(|e| !libslipstream::airplay::authentication_refused(e))
     .notify(|e, delay| tracing::warn!("AirPlay connect to {addr} failed ({e}); retry in {delay:?}"))
     .await
-    .map_err(|e| eyre!("AirPlay endpoint {addr} never came up: {e}"))
+    .map_err(|e| {
+        if libslipstream::airplay::authentication_refused(&e) {
+            Unauthenticated.into()
+        } else {
+            eyre!("AirPlay endpoint {addr} never came up: {e}")
+        }
+    })
 }
 
 /// The endpoint the accessory named over iAP2, or the one it invites us to on its network.
@@ -388,6 +417,12 @@ pub struct SessionParams {
     pub codec: Option<VideoCodec>,
 }
 
+async fn stage<T>(name: &'static str, seconds: u64, work: impl Future<Output = T>) -> Result<T> {
+    tracing::info!(stage = name, seconds, "Projection negotiation");
+    tokio::time::timeout(Duration::from_secs(seconds), work)
+        .await.map_err(|_| Ended(format!("{name} timed out")).into())
+}
+
 /// Run a session to its end. `iap` is the app's end of the RFCOMM relay.
 pub async fn run(
     platform: Arc<dyn Platform>,
@@ -397,11 +432,10 @@ pub async fn run(
 ) -> Result<()> {
     let (accessory_tx, mut accessory_rx) = mpsc::channel::<Accessory>(4);
     let (creds_tx, mut creds_rx) = mpsc::channel::<WifiCredentials>(4);
-    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+    let (ready_tx, mut ready_rx) = oneshot::channel::<()>();
     let handover = CancellationToken::new();
 
-    let iap2 = Iap2::start(iap)
-        .await
+    let iap2 = stage("iap2", 15, Iap2::start(iap)).await?
         .map_err(|e| Ended(format!("iAP2 link did not come up: {e:?}")))?;
     tracing::info!("iAP2 link established");
 
@@ -428,11 +462,13 @@ pub async fn run(
             *join = Some(rx);
         }
     };
-    let mut ready_rx = Some(ready_rx);
+    let negotiation = tokio::time::sleep(Duration::from_secs(45));
+    tokio::pin!(negotiation);
     let mut now_playing_supported = false;
     loop {
         tokio::select! {
             biased;
+            () = &mut negotiation => return Err(Ended("iAP2 negotiation timed out".into()).into()),
             // Ahead of the end, whose report carries it.
             Some(accessory) = accessory_rx.recv() => {
                 now_playing_supported = accessory.now_playing_supported;
@@ -440,7 +476,10 @@ pub async fn run(
             },
             result = &mut carplay => return Err(carplay_ended(result)),
             Some(creds) = creds_rx.recv() => offer(creds, &mut join),
-            _ = async { ready_rx.as_mut()?.await.ok() } => {
+            ready = &mut ready_rx => {
+                if ready.is_err() {
+                    return Err(carplay_ended(stage("iap2_end", 2, &mut carplay).await?));
+                }
                 tracing::info!("EA session ready");
                 break;
             }
@@ -448,6 +487,8 @@ pub async fn run(
     }
     if join.is_none() {
         let creds = tokio::select! {
+            biased;
+            () = &mut negotiation => return Err(Ended("WiFi credentials timed out".into()).into()),
             result = &mut carplay => return Err(carplay_ended(result)),
             creds = creds_rx.recv() => {
                 creds.ok_or_else(|| eyre!("No WiFi credentials received from accessory"))?
@@ -456,10 +497,8 @@ pub async fn run(
         offer(creds, &mut join);
     }
     // With the credentials in hand the join outlives the iAP link, which some devices reset here.
-    let wifi = join
-        .take()
-        .ok_or_else(|| eyre!("No WiFi join started"))?
-        .await
+    let join = join.take().ok_or_else(|| eyre!("No WiFi join started"))?;
+    let wifi = stage("wifi", 45, join).await?
         .map_err(|_| Ended("WiFi join abandoned".into()))?
         .map_err(|e| Ended(format!("WiFi join failed: {e}")))?;
     tracing::info!(iface = %wifi.iface, mac = %wifi.mac, "On the accessory's WiFi");
@@ -468,14 +507,15 @@ pub async fn run(
     let (endpoint, remote_homekit_id) =
         discover_airplay_endpoint(airplay_hint, &wifi.iface, &params.bluetooth_id).await?;
     let endpoint = with_scope_id(endpoint, &wifi.iface);
-    let mut conn = connect_airplay_endpoint(
+    let mut conn = stage("airplay", 35, connect_airplay_endpoint(
         endpoint,
         remote_homekit_id,
         params.bluetooth_id.clone(),
         wifi.mac.clone(),
-    )
-    .await?;
+    )).await??;
 
+    let reporter = platform.clone();
+    conn.relay_progress = Some(Box::new(move |stable| reporter.relay_progress(stable)));
     conn.settings = ctl.settings.subscribe();
     conn.resync = ctl.resync.clone();
     if ctl.settings.borrow().auto_kit {
@@ -517,10 +557,14 @@ pub async fn run(
     let (key_tx, mut key_rx) = mpsc::channel::<libslipstream::hid::KeyEvent>(64);
     let answer_with_config = watch::Sender::new(true);
     *ctl.video.lock().unwrap() = Some(FrameSink {
+        generation: 0,
+        need_sync: true,
+        request: keyframe_tx.clone(),
         tx: video_tx,
         codec,
         answer_with_config: answer_with_config.clone(),
         parameter_sets: Vec::new(),
+        pending: PendingConfig::default(),
     });
     // Deliver /info before Android Auto can subscribe to its NIGHT sensor.
     let mut night = conn.night_mode();
@@ -598,7 +642,13 @@ pub async fn run(
     // The platform still holds the sound, to pause what's playing before it lets go.
     ctl.discard_audio();
     // Once streaming, an end is the accessory's.
-    result.map_err(|e| Ended(e.to_string()).into())
+    result.map_err(|e| {
+        if libslipstream::airplay::authentication_refused(&e) {
+            Unauthenticated.into()
+        } else {
+            Ended(e.to_string()).into()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -618,10 +668,14 @@ mod tests {
         let answer = watch::Sender::new(true);
         let ctl = SessionCtl::default();
         *ctl.video.lock().unwrap() = Some(FrameSink {
+            generation: 0,
+            need_sync: true,
+            request: mpsc::channel(1).0,
             tx,
             codec: VideoCodec::Hevc,
             answer_with_config: answer.clone(),
             parameter_sets: Vec::new(),
+            pending: PendingConfig::default(),
         });
         (ctl, rx, answer)
     }
@@ -637,6 +691,55 @@ mod tests {
         let frame = rx.try_recv().unwrap();
         assert_eq!(frame.config.unwrap().sps_pps, &KEYFRAME[..21]);
         assert_eq!(frame.data, BARE_KEYFRAME);
+    }
+
+    #[test]
+    fn split_hevc_config_waits_for_all_three_parts() {
+        let (ctl, mut rx, _) = ctl_with_sink();
+        ctl.push_frame(&KEYFRAME[..7], false, true);
+        ctl.push_frame(&KEYFRAME[7..14], false, true);
+        ctl.push_frame(BARE_KEYFRAME, true, false);
+        assert!(rx.try_recv().is_err());
+        ctl.push_frame(&KEYFRAME[14..21], false, true);
+        ctl.push_frame(BARE_KEYFRAME, true, false);
+        assert_eq!(rx.try_recv().unwrap().config.unwrap().sps_pps, &KEYFRAME[..21]);
+    }
+
+    #[test]
+    fn encoder_replacement_rejects_late_output_and_reconfigures_after_a_drop() {
+        let (ctl, mut rx, _) = ctl_with_sink();
+        ctl.start_encoder(1);
+        ctl.encoder_frame(0, KEYFRAME, true, false);
+        ctl.encoder_frame(1, BARE_KEYFRAME, true, false);
+        assert!(rx.try_recv().is_err());
+        ctl.encoder_frame(1, KEYFRAME, true, false);
+        assert!(rx.try_recv().unwrap().config.is_some());
+        let mut updated = KEYFRAME.to_vec();
+        updated[6] ^= 1;
+        ctl.encoder_frame(1, &updated[..21], false, true);
+        ctl.encoder_frame(1, BARE_KEYFRAME, false, false);
+        assert!(rx.try_recv().is_err());
+        ctl.encoder_frame(1, BARE_KEYFRAME, true, false);
+        assert_eq!(rx.try_recv().unwrap().config.unwrap().sps_pps, updated[..21]);
+        for _ in 0..9 {
+            ctl.encoder_frame(1, BARE_KEYFRAME, false, false);
+        }
+        assert_eq!(rx.len(), 8);
+        while rx.try_recv().is_ok() {}
+        ctl.encoder_frame(1, BARE_KEYFRAME, false, false);
+        assert!(rx.try_recv().is_err());
+        ctl.encoder_frame(1, BARE_KEYFRAME, true, false);
+        assert!(rx.try_recv().unwrap().config.is_some());
+    }
+
+    #[test]
+    fn wifi_completion_is_consumed_once() {
+        let ctl = SessionCtl::default();
+        let (tx, mut rx) = oneshot::channel();
+        *ctl.wifi.lock().unwrap() = Some(tx);
+        ctl.wifi_joined(Err("lost".into()));
+        ctl.wifi_joined(Ok(JoinedWifi { iface: String::new(), mac: String::new() }));
+        assert!(matches!(rx.try_recv(), Ok(Err(_))));
     }
 
     fn queued(rx: &mut mpsc::Receiver<Vec<i16>>) -> Vec<i16> {

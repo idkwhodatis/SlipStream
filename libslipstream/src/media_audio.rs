@@ -190,6 +190,91 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClockEvent {
+    Drift,
+    Stable,
+}
+
+/// Local PCM delivery vs monotonic time. RTP timing belongs to CatPlay.
+pub(crate) struct PcmClock {
+    rate: u64,
+    samples: u64,
+    origin: Option<Duration>,
+    strikes: u8,
+    events: mpsc::Sender<ClockEvent>,
+}
+
+impl PcmClock {
+    fn new(config: &MediaAudioConfig, events: mpsc::Sender<ClockEvent>) -> Self {
+        Self {
+            rate: u64::from(config.sample_rate) * u64::from(config.channels),
+            samples: 0,
+            origin: None,
+            strikes: 0,
+            events,
+        }
+    }
+
+    pub(crate) fn silent(&mut self) {
+        self.origin = None;
+        self.samples = 0;
+        self.strikes = 0;
+        let _ = self.events.try_send(ClockEvent::Drift);
+    }
+
+    pub(crate) fn observe(&mut self, now: Duration, count: usize) {
+        // The initial queue includes pre-roll and the time spent in SETUP.
+        if now < Duration::from_secs(2) || self.rate == 0 {
+            return;
+        }
+        let elapsed = now - *self.origin.get_or_insert(now);
+        self.samples += count as u64;
+        let pcm = Duration::from_micros(self.samples * 1_000_000 / self.rate);
+        let skew = elapsed.abs_diff(pcm);
+        // A burst of queued chunks can catch up after a scheduler pause.
+        if skew >= Duration::from_millis(500) {
+            self.strikes += 1;
+            if self.strikes < 50 {
+                return;
+            }
+            tracing::warn!(skew_ms = skew.as_millis() as u64, "PCM delivery drift");
+            let _ = self.events.try_send(ClockEvent::Drift);
+        } else {
+            self.strikes = 0;
+            if elapsed < Duration::from_secs(30) {
+                return;
+            }
+            let _ = self.events.try_send(ClockEvent::Stable);
+        }
+        self.strikes = 0;
+        self.samples = 0;
+        self.origin = None;
+    }
+}
+
+#[derive(Default)]
+struct AudioRecovery(u8);
+
+impl AudioRecovery {
+    const MAX: u8 = 2;
+
+    fn due(&mut self, event: ClockEvent, active: bool) -> bool {
+        if !active {
+            return false;
+        }
+        match event {
+            ClockEvent::Stable => self.0 = 0,
+            ClockEvent::Drift if self.0 < Self::MAX => {
+                self.0 += 1;
+                return true;
+            }
+            ClockEvent::Drift => {}
+        }
+        false
+    }
+}
+
 pub(crate) async fn run(
     tx: AirPlayTransmitterProxyRef,
     config: MediaAudioConfig,
@@ -207,6 +292,8 @@ pub(crate) async fn run(
         Output::Phone => Phase::OnPhone,
     };
     let mut stream: Option<TeardownGuard<StreamType>> = None;
+    let mut clock = mpsc::channel(1).1;
+    let mut recovery = AudioRecovery::default();
     let mut linger_until = Instant::now();
     let mut started = *playing.borrow_and_update();
     loop {
@@ -256,6 +343,28 @@ pub(crate) async fn run(
                     }
                     Err(_) => return,
                 },
+                Some(signal) = clock.recv(), if phase == Phase::Open => {
+                    let active = *playing.borrow() && *output.borrow() == Output::Accessory && requests.borrow().is_none();
+                    if !active || signal == ClockEvent::Stable {
+                        recovery.due(signal, active);
+                        continue;
+                    }
+                    if recovery.0 >= AudioRecovery::MAX {
+                        continue;
+                    }
+                    let (reply, owned) = oneshot::channel();
+                    let allowed = async {
+                        main_audio.send(MainAudio::Restore(reply)).await.is_ok() && owned.await.unwrap_or(false)
+                    };
+                    if !tokio::time::timeout(Duration::from_secs(1), allowed).await.unwrap_or(false)
+                        || !recovery.due(signal, *playing.borrow() && *output.borrow() == Output::Accessory
+                            && requests.borrow().is_none())
+                    {
+                        continue;
+                    }
+                    tracing::info!(attempt = recovery.0, "Resyncing media audio");
+                    Event::Accessory(Interruption::RefreshMedia)
+                }
                 () = tokio::time::sleep_until(linger_until), if phase == Phase::Restoring => {
                     if *playing.borrow() && *output.borrow() == Output::Accessory {
                         Event::Recover
@@ -300,7 +409,11 @@ pub(crate) async fn run(
                 }
                 Action::LetGo => player.release(),
                 Action::Open | Action::Reopen | Action::Restore => {
-                    stream = open(&tx, &config, player.as_ref(), &main_audio, *action, &playing, &output).await;
+                    let opened = open(&tx, &config, player.as_ref(), &main_audio, *action, &playing, &output).await;
+                    stream = opened.map(|(guard, events)| {
+                        clock = events;
+                        guard
+                    });
                     if *action == Action::Restore {
                         tracing::info!(restored = stream.is_some(), "Music stream restored");
                     }
@@ -435,7 +548,7 @@ async fn open(
     action: Action,
     playing: &watch::Receiver<bool>,
     output: &watch::Receiver<Output>,
-) -> Option<TeardownGuard<StreamType>> {
+) -> Option<(TeardownGuard<StreamType>, mpsc::Receiver<ClockEvent>)> {
     let mut retry = action == Action::Restore;
     loop {
         if action == Action::Restore && (!*playing.borrow() || *output.borrow() != Output::Accessory) {
@@ -472,13 +585,15 @@ async fn open(
         player.hold(config);
         // Ahead of SETUP, so less of the start is lost.
         let samples = player.start();
+        // A late recorder can only signal its own stream.
+        let (events, monitor) = mpsc::channel(1);
         let setup = tx.setup_audio(
             LATENCY,
             config.stream_type,
             config.audio_format,
             config.audio_type,
             None,
-            Box::new(MediaPcmRecorder::new(samples)),
+            Box::new(MediaPcmRecorder::new(samples).monitor(PcmClock::new(config, events))),
         );
         let result = if action == Action::Restore {
             match tokio::time::timeout(Duration::from_secs(3), setup).await {
@@ -500,7 +615,7 @@ async fn open(
         match result {
             Ok(stream) => {
                 tracing::info!(format = ?config.audio_format, "Media audio stream open");
-                return Some(stream);
+                return Some((stream, monitor));
             }
             Err(e) => {
                 player.stop();
@@ -524,6 +639,41 @@ async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_recorder_cannot_recover_a_replacement_stream() {
+        let (events, old) = mpsc::channel(1);
+        let mut clock = PcmClock { rate: 100, samples: 0, origin: None, strikes: 0, events };
+        drop(old);
+        let (events, mut new) = mpsc::channel(1);
+        clock.silent();
+        assert!(new.try_recv().is_err());
+        clock.events = events;
+        clock.silent();
+        assert_eq!(new.try_recv(), Ok(ClockEvent::Drift));
+    }
+
+    #[test]
+    fn clock_ignores_preroll_and_short_bursts_then_bounds_reopens() {
+        let (events, mut rx) = mpsc::channel(2);
+        let mut clock = PcmClock { rate: 100, samples: 0, origin: None, strikes: 0, events };
+        clock.observe(Duration::ZERO, 1000);
+        for i in 0..3100 {
+            clock.observe(Duration::from_millis(2000 + i * 10), 1);
+        }
+        assert_eq!(rx.try_recv(), Ok(ClockEvent::Stable));
+        for i in 0..60 {
+            clock.observe(Duration::from_millis(35000 + i * 10), 1);
+        }
+        assert_eq!(rx.try_recv(), Ok(ClockEvent::Drift));
+        let mut budget = AudioRecovery::default();
+        assert!(!budget.due(ClockEvent::Drift, false));
+        assert!(budget.due(ClockEvent::Drift, true));
+        assert!(budget.due(ClockEvent::Drift, true));
+        assert!(!budget.due(ClockEvent::Drift, true));
+        assert!(!budget.due(ClockEvent::Stable, true));
+        assert!(budget.due(ClockEvent::Drift, true));
+    }
 
     #[test]
     fn voice_restore_checks_playback_without_sending_media_keys() {

@@ -328,7 +328,7 @@ The process restart check does not exercise a phone reboot.
   30 s. [AccessoryWifiTest]
 - [ ] **Bike switched off** Slipstream doesn't link to it again as it shuts down, and the phone stays on
   its Wi-Fi. A device that ends the stream with Bluetooth already down gets 12 s to go or link by
-  itself; after any other end, Slipstream reconnects at once.
+  itself. Recovery after streaming uses the bounded waits below.
 - [ ] **Bike switched off and straight back on** The stream starts on the first try.
 - [ ] **Link without a session** If no session starts within 20 s of linking, or 6 s of unlinking, the
   phone goes back to its Wi-Fi, and that device isn't joined early again until it has streamed.
@@ -497,3 +497,37 @@ The process restart check does not exercise a phone reboot.
   stream returns when Android resumes playback, without a forced Play. Repeat with a
   failed speech SETUP, missing PCM, an incoming call, another source and a disconnect.
   Check the music restore log and verify the old reader stops before reconnecting.
+
+## Projection recovery
+
+- [x] A connection advances from iAP to Wi-Fi, AirPlay, encoding and relay in order.
+  Disconnect wins at each stage. A late result cannot advance a closed session.
+  Only the matching notification generation and device can request Reconnect.
+  [ProjectionTest], [NoticeTest], [DisconnectedTest]
+- [x] Repeated receiver restarts exhaust a per-device budget. A fresh socket alone does
+  not clear it. Authentication refusal waits for explicit Retry. [ProjectionTest]
+- [x] Repeatedly accepted, short-lived Android Auto sockets back off independently.
+  A pending approval keeps its original grace period. If only deltas arrive, request
+  two fresh pictures before closing that AA socket. [AaProjectionTest], [ProjectionActionTest]
+- [ ] **Parked, first connection** Check the installed build and commit in the app.
+  Try each device with the phone locked and unlocked. Stop during iAP, Wi-Fi approval,
+  AirPlay setup and the first frame. Confirm no second display, sound or automatic dial
+  after Disconnect. Reconnect from the notification and the phone remote separately.
+- [ ] **Parked, interrupted transport** Drop accessory Wi-Fi, restart the device, then
+  interrupt just the AA server. Check that Bluetooth dropping after handover is harmless.
+  Look for a configured keyframe and the relay phase. Confirm actual picture, audio sync,
+  touch, rotary, Mercedes pad input, metadata and cover art on the device. An encoder
+  heartbeat or audio feedback cannot confirm the displayed picture.
+- [ ] **Parked, resource changes** Pause, change source, borrow audio for navigation,
+  speech and a phone call. Switch the screen away and back. Check no automatic Play,
+  screen takeover or interruption. If the receiver stays blank despite healthy queues,
+  use Refresh A/V and then Reconnect. Check the resulting picture directly.
+- [ ] **Parked, repeated loss** After a streamed failure expect 2, 5 and 12 second
+  session waits plus up to 500 ms jitter, subject to link rate limits and switch-off
+  grace. Each recovery has at most three extra outbound dial windows. Verify Retry
+  on exhaustion and cancellation on disable. Thirty seconds of continuous local relay
+  progress replenishes the session budget. No extra retries should follow failed auth.
+
+[ProjectionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionTest.kt
+[DisconnectedTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/DisconnectedTest.kt
+[ProjectionActionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionActionTest.kt
