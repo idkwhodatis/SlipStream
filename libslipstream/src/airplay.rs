@@ -89,6 +89,9 @@ impl Default for BridgeSettings {
     }
 }
 
+/// Local stream recovery only; no receiver presentation acknowledgement exists.
+pub type ScreenReopened = Arc<dyn Fn(i64, bool) + Send + Sync>;
+
 pub struct AirPlayConnection {
     /// Android's relay keeps encoding even a still picture. Other producers can be idle.
     pub relay_progress: Option<Box<dyn Fn(bool) + Send + Sync>>,
@@ -96,6 +99,8 @@ pub struct AirPlayConnection {
     pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
     pub resync: Arc<tokio::sync::Notify>,
+    pub reopen_screen: watch::Receiver<Option<i64>>,
+    pub screen_reopened: Option<ScreenReopened>,
     pub now_playing: watch::Receiver<Option<crate::now_playing::NowPlaying>>,
     /// AutoKit advertised reception over RFCOMM but may not repeat Start after handover.
     pub now_playing_fallback: bool,
@@ -351,6 +356,8 @@ pub async fn connect_airplay(
         microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
         resync: Default::default(),
+        reopen_screen: watch::channel(None).1,
+        screen_reopened: None,
         now_playing: watch::channel(None).1,
         now_playing_fallback: false,
         night: accessory_night(info),
@@ -443,6 +450,8 @@ impl ReceiverSync {
 enum ScreenFault {
     Stalled,
     ReceiverSync,
+    Manual { id: i64, deadline: tokio::time::Instant },
+    ManualFallback { id: i64 },
 }
 
 impl std::fmt::Display for ScreenFault {
@@ -450,11 +459,29 @@ impl std::fmt::Display for ScreenFault {
         f.write_str(match self {
             Self::Stalled => "Screen transmit stalled",
             Self::ReceiverSync => "Receiver repeatedly requests keyframes",
+            Self::Manual { .. } | Self::ManualFallback { .. } => "Manual screen recovery failed",
         })
     }
 }
 
 impl std::error::Error for ScreenFault {}
+
+impl ScreenFault {
+    fn manual_id(&self) -> Option<i64> {
+        match self {
+            Self::Manual { id, .. } | Self::ManualFallback { id } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn manual_allowed(&self, modes: ResourceController, settings: BridgeSettings) -> bool {
+        match self {
+            Self::Manual { .. } => screen_recovery_allowed(modes, settings),
+            Self::ManualFallback { .. } => projection_available(&modes, settings),
+            _ => false,
+        }
+    }
+}
 
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -605,6 +632,8 @@ async fn project(
         microphone,
         settings,
         resync,
+        reopen_screen,
+        screen_reopened,
         now_playing,
         now_playing_fallback,
         tx,
@@ -647,13 +676,18 @@ async fn project(
     let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
     let (force_tx, mut force_rx) = mpsc::channel(1);
     let (modes_tx, modes_rx) = watch::channel(modes);
+    let (restart_tx, mut restart_rx) = mpsc::channel(1);
+    let reopen_state = reopen_screen.clone();
     let recovery_settings = settings.clone();
     let _cmd_guard = abort_on_drop(tasks.spawn(handle_accessory_commands(
         tx.clone(),
         modes,
         main_audio_rx,
         interruption_tx,
-        AccessoryInputs { touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx },
+        AccessoryInputs {
+            touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx,
+            reopen_screen, restart_tx, screen_reopened: screen_reopened.clone(),
+        },
         refresh_tx,
         night,
         tunnel,
@@ -665,7 +699,7 @@ async fn project(
     // Accessories give up if SETUP doesn't follow promptly.
     let mut screen_guard = tokio::time::timeout(STALL, tx.setup_screen(latency)).await??;
 
-    let mut first_frame = wait_for_first_keyframe(&mut video_rx, &keyframe_tx).await?;
+    let mut first_frame = Some(wait_for_first_keyframe(&mut video_rx, &keyframe_tx).await?);
 
     tokio::time::timeout(STALL, tx.record()).await??;
     tracing::info!("RECORD sent, streaming video");
@@ -692,6 +726,7 @@ async fn project(
     });
 
     let mut restarted = false;
+    let mut report_reopened: Option<(i64, tokio::time::Instant)> = None;
     loop {
         let result = async {
             let mut health = VideoHealth::default();
@@ -712,21 +747,47 @@ async fn project(
             let mut last_pts = None;
             let mut min_lead = Duration::MAX;
 
-            let mut pending = Some(first_frame);
+            let mut pending = first_frame.take();
             let mut receiver_sync = ReceiverSync::default();
             let mut last_configured = 0;
             loop {
+                if report_reopened.is_some_and(|(id, _)| *reopen_state.borrow() != Some(id)) {
+                    report_reopened = None;
+                }
                 let deadline = tokio::time::Instant::from_std(last_progress + STALL);
-                let next = match pending.take() {
-                    Some(frame) => Some(frame),
-                    None if relay_progress.is_some() => next_video(&mut video_rx, deadline, &keyframe_tx).await?,
-                    None => video_rx.recv().await,
+                let deadline = report_reopened.map_or(deadline, |(_, limit)| deadline.min(limit));
+                let next = tokio::select! {
+                    biased;
+                    Some(request) = restart_rx.recv() => {
+                        if request.manual_id() != *reopen_state.borrow() {
+                            continue;
+                        }
+                        if !request.manual_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) {
+                            if let Some(id) = request.manual_id() && let Some(report) = &screen_reopened {
+                                report(id, false);
+                            }
+                            continue;
+                        }
+                        return Err(request.into());
+                    }
+                    frame = async {
+                        match pending.take() {
+                            Some(frame) => Ok(Some(frame)),
+                            None if relay_progress.is_some() => next_video(&mut video_rx, deadline, &keyframe_tx).await,
+                            None => Ok(video_rx.recv().await),
+                        }
+                    } => frame?,
                 };
                 let Some(encoded) = next else { break };
                 let data_len = encoded.data.len();
                 let is_keyframe = encoded.keyframe;
                 let configured = is_keyframe && encoded.config.is_some();
                 let now = std::time::Instant::now();
+                if let Some((id, limit)) = report_reopened
+                    && tokio::time::Instant::now() >= limit
+                {
+                    return Err(ScreenFault::ManualFallback { id }.into());
+                }
                 if screen_guard.is_closed() {
                     return Err(eyre!("Screen socket closed by accessory"));
                 }
@@ -809,6 +870,12 @@ async fn project(
                         refresh.pending = false;
                         tracing::info!(frames_sent, queued, "Configured keyframe queued");
                     }
+                    if configured && let Some((id, _)) = report_reopened {
+                        if let Some(report) = &screen_reopened {
+                            report(id, screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()));
+                        }
+                        report_reopened = None;
+                    }
                     if let Some(stable) = health.accepted(clock.elapsed())
                         && let Some(report) = &relay_progress
                     {
@@ -833,32 +900,72 @@ async fn project(
             Ok::<(), eyre::Report>(())
         }.await;
         let Err(error) = result else { break };
-        let recoverable = error.is::<ScreenFault>()
-            && !restarted && relay_progress.is_some()
-            && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow());
+        let fault = error.downcast_ref::<ScreenFault>();
+        let request_id = fault.and_then(ScreenFault::manual_id).or(report_reopened.map(|(id, _)| id));
+        if fault.is_some() && request_id.is_some_and(|id| *reopen_state.borrow() != Some(id)) {
+            report_reopened = None;
+            let _ = keyframe_tx.try_send(());
+            continue;
+        }
+        let manual = match fault {
+            Some(ScreenFault::Manual { id, deadline }) => Some((*id, *deadline)),
+            _ => None,
+        };
+        if matches!(fault, Some(ScreenFault::ManualFallback { .. })) {
+            if report_reopened.is_some() || projection_available(&modes_rx.borrow(), *recovery_settings.borrow()) {
+                return Err(error);
+            }
+            if let Some(id) = fault.and_then(ScreenFault::manual_id) && let Some(report) = &screen_reopened {
+                report(id, false);
+            }
+            let _ = keyframe_tx.try_send(());
+            continue;
+        }
+        let permitted = screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow());
+        // Re-check in case a call or native UI takeover arrived after the command was queued.
+        if let Some((id, _)) = manual && !permitted {
+            if let Some(report) = &screen_reopened {
+                report(id, false);
+            }
+            let _ = keyframe_tx.try_send(());
+            continue;
+        }
+        let recoverable = fault.is_some() && (manual.is_some() || !restarted)
+            && relay_progress.is_some() && permitted;
         if !recoverable {
             return Err(error);
         }
         restarted = true;
-        tracing::warn!(?error, "Restarting screen stream within the projection");
+        tracing::warn!(?error, manual = manual.is_some(), "Restarting screen stream within the projection");
         drop(screen_guard);
-        drain_projection(&tx).await?;
-        // A call or a takeover might have arrived while awaiting the teardown.
-        if !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
-        {
-            return Err(error);
-        }
-        screen_guard = tokio::time::timeout(STALL, tx.setup_screen(latency)).await??;
-        let _ = force_rx.try_recv();
-        let _ = refresh_rx.try_recv();
-        for _ in 0..4 {
-            if video_rx.try_recv().is_err() { break; }
-        }
-        let _ = keyframe_tx.try_send(());
-        first_frame = tokio::time::timeout(STALL, wait_for_first_keyframe(&mut video_rx, &keyframe_tx)).await??;
-        if !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) {
-            return Err(error);
-        }
+        let reopen = async {
+            drain_projection(&tx).await?;
+            if !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) {
+                return Err(eyre!("Projection resources busy after screen teardown"));
+            }
+            let guard = tokio::time::timeout(STALL, tx.setup_screen(latency)).await??;
+            let _ = force_rx.try_recv();
+            let _ = refresh_rx.try_recv();
+            for _ in 0..4 {
+                if video_rx.try_recv().is_err() { break; }
+            }
+            let _ = keyframe_tx.try_send(());
+            let frame = tokio::time::timeout(STALL, wait_for_first_keyframe(&mut video_rx, &keyframe_tx)).await??;
+            if !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) {
+                return Err(eyre!("Projection resources busy after screen setup"));
+            }
+            Ok::<_, eyre::Report>((guard, frame))
+        };
+        let (guard, frame) = if let Some((id, deadline)) = manual {
+            let pair = tokio::time::timeout_at(deadline, reopen)
+                .await.map_err(|_| eyre!("Manual screen recovery timed out"))??;
+            report_reopened = Some((id, deadline));
+            pair
+        } else {
+            reopen.await?
+        };
+        screen_guard = guard;
+        first_frame = Some(frame);
         tracing::info!("Screen stream re-established with fresh codec configuration");
     }
 
@@ -1057,6 +1164,8 @@ async fn assert_requested_screen(tx: &AirPlayTransmitterProxyRef, modes: &mut Re
         tracing::warn!(?e, "Couldn't take the screen back");
         return false;
     }
+    tracing::info!(before = ?modes.screen.state(), after = ?proposed.screen.state(),
+        audio = ?proposed.main_audio.state(), "Screen ownership assertion acknowledged");
     *modes = proposed;
     true
 }
@@ -1237,6 +1346,9 @@ struct AccessoryInputs {
     resync: Arc<tokio::sync::Notify>,
     modes_tx: watch::Sender<ResourceController>,
     force_tx: mpsc::Sender<()>,
+    reopen_screen: watch::Receiver<Option<i64>>,
+    restart_tx: mpsc::Sender<ScreenFault>,
+    screen_reopened: Option<ScreenReopened>,
 }
 
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
@@ -1253,7 +1365,10 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
-    let AccessoryInputs { touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx } = inputs;
+    let AccessoryInputs {
+        touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx,
+        mut reopen_screen, restart_tx, screen_reopened,
+    } = inputs;
     let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
         .filter(|d| crate::hid::is_touchscreen(d.hid_descriptor.as_ref()))
         .map(|d| (d.uuid.to_ascii_lowercase(), [false; 2]))
@@ -1293,6 +1408,37 @@ async fn handle_accessory_commands(
                 Some(cmd) => cmd,
                 None => break,
             },
+            Ok(()) = reopen_screen.changed() => {
+                let id = *reopen_screen.borrow_and_update();
+                let Some(id) = id else { continue };
+                let current = *settings.borrow();
+                if !manual_refresh_allowed(&modes, current) {
+                    tracing::info!(id, "Manual screen recovery deferred for active resources");
+                    if let Some(report) = &screen_reopened { report(id, false); }
+                    continue;
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                let reclaimed = tokio::time::timeout(Duration::from_secs(3), assert_requested_screen(&tx, &mut modes))
+                    .await.unwrap_or(false);
+                modes_tx.send_replace(modes);
+                if *reopen_screen.borrow() != Some(id) {
+                    continue;
+                }
+                if !projection_available(&modes, *settings.borrow()) {
+                    if let Some(report) = &screen_reopened { report(id, false); }
+                    continue;
+                }
+                let request = if reclaimed {
+                    ScreenFault::Manual { id, deadline }
+                } else {
+                    ScreenFault::ManualFallback { id }
+                };
+                if restart_tx.try_send(request).is_err() {
+                    // A prior queued request must finish or the UI watchdog will escalate.
+                    tracing::warn!(id, "Screen recovery request not queued");
+                }
+                continue;
+            }
             () = resync.notified() => {
                 let current = *settings.borrow();
                 if !manual_refresh_allowed(&modes, current)
@@ -1332,6 +1478,8 @@ async fn handle_accessory_commands(
                 let priority = change.resources.iter().find(|r| r.resource_id == ResourceID::MainAudio)
                     .and_then(|r| r.transfer_priority);
                 let resp = reconcile_accessory_modes(&mut modes, change);
+                let accepted = !resp.is_error();
+                tracing::info!(resources = ?change.resources, accepted, "Accessory resource transaction");
                 modes_tx.send_replace(modes);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
@@ -1737,6 +1885,25 @@ mod tests {
         modes.speech.entity = EntityEnum::None;
         modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
         assert!(!recovery_allowed(&modes, active));
+    }
+
+    #[test]
+    fn manual_reconnect_reclaims_before_screen_restart_and_respects_interruptions() {
+        let request = ScreenFault::Manual { id: 7, deadline: tokio::time::Instant::now() };
+        let fallback = ScreenFault::ManualFallback { id: 7 };
+        let settings = BridgeSettings { auto_kit: true, phone_idle: true, ..Default::default() };
+        let mut modes = ResourceController {
+            screen: ResourceManager::accessory_owned(ResourceConstraint::UserInitiated, ResourceConstraint::Anytime),
+            ..Default::default()
+        };
+        assert!(!request.manual_allowed(modes, settings));
+        assert!(fallback.manual_allowed(modes, settings));
+        take_screen(&mut modes);
+        assert!(request.manual_allowed(modes, settings));
+        modes.phone_call = EntityEnum::Accessory;
+        assert!(!request.manual_allowed(modes, settings));
+        assert!(!fallback.manual_allowed(modes, settings));
+        assert_eq!(request.manual_id(), Some(7));
     }
 
     #[test]

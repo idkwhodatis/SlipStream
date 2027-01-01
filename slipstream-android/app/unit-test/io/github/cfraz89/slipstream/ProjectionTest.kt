@@ -10,6 +10,21 @@ import org.junit.Test
 
 class ProjectionTest {
     @Test
+    fun manualReconnectStartsWithScreenAndEscalatesOnlyAfterLocalRecovery() {
+        val reconnect = ScreenReconnect()
+        val first = reconnect.request(1_000) as ScreenReconnect.Decision.Screen
+        assertEquals(ScreenReconnect.Decision.Busy, reconnect.request(1_001))
+        assertFalse(reconnect.finish(first.id + 1, true, 2_000))
+        assertEquals(first.id, reconnect.pending)
+        assertTrue(reconnect.finish(first.id, true, 2_000))
+        assertEquals(ScreenReconnect.Decision.Full, reconnect.request(2_001))
+        val later = reconnect.request(32_000) as ScreenReconnect.Decision.Screen
+        assertFalse(reconnect.finish(first.id, true, 32_001))
+        assertTrue(reconnect.finish(later.id, false, 32_002))
+        assertTrue(reconnect.request(32_003) is ScreenReconnect.Decision.Screen)
+    }
+
+    @Test
     fun disconnectWinsAtEveryNegotiationAndStreamingStage() {
         for (phase in Phase.entries.takeWhile { it < Phase.STOPPING }) {
             val old = Projection()

@@ -32,6 +32,33 @@ internal class Projection {
     }
 }
 
+/** Repeated explicit Reconnect after a locally reopened screen escalates to the transport. */
+internal class ScreenReconnect {
+    sealed interface Decision {
+        data class Screen(val id: Long) : Decision
+        data object Full : Decision
+        data object Busy : Decision
+    }
+
+    private var sequence = 0L
+    var pending: Long? = null
+        private set
+    private var lastLocal: Long? = null
+
+    fun request(now: Long): Decision {
+        if (pending != null) return Decision.Busy
+        if (lastLocal?.let { now - it < 30_000L } == true) return Decision.Full
+        return Decision.Screen(++sequence).also { pending = it.id }
+    }
+
+    fun finish(id: Long, localReady: Boolean, now: Long): Boolean {
+        if (pending != id) return false
+        pending = null
+        if (localReady) lastLocal = now
+        return true
+    }
+}
+
 /** Device-scoped budget survives new RFCOMM sockets and short-lived RECORDs. */
 internal class Recovery {
     private val failures = mutableMapOf<String, Int>()

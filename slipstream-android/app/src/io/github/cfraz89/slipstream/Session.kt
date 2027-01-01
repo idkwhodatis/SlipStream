@@ -36,6 +36,7 @@ class Session(
         private const val STILL_SCALE = 0.5f
         /** The core's error when the stream's socket closes, whichever end closed it. */
         private const val SOCKET_CLOSED = "Screen socket closed by accessory"
+        private const val SCREEN_REOPEN_TIMEOUT_MS = 16_000L
         /** What Android gives apps for the phone's WiFi address. */
         private const val HIDDEN_MAC = "02:00:00:00:00:00"
 
@@ -76,15 +77,59 @@ class Session(
     var stable = false
         private set
     private var lastRefreshMs: Long? = null
+    private val screenReconnect = ScreenReconnect()
+    private var reconnectTimeout: Runnable? = null
     val reconnectRequested get() = endReason == Projection.End.RECONNECT
     val canRefresh get() = streamed && isAutoKit && projection.active
 
     fun requestReconnect(): Boolean {
         if (!canRefresh || current !== this || handle == 0L) return false
-        Log.i(TAG, "Reopening projection")
-        stop(Projection.End.RECONNECT)
-        return true
+        if (manager.mode != AudioManager.MODE_NORMAL) {
+            Log.i(TAG, "Reconnect deferred while phone audio is in use")
+            return false
+        }
+        return when (val decision = screenReconnect.request(SystemClock.elapsedRealtime())) {
+            ScreenReconnect.Decision.Busy -> false
+            ScreenReconnect.Decision.Full -> {
+                Log.i(TAG, "Reopening projection transport after screen recovery")
+                stop(Projection.End.RECONNECT)
+                true
+            }
+            is ScreenReconnect.Decision.Screen -> {
+                Log.i(TAG, "Reopening screen within projection request=${decision.id}")
+                val owner = handle
+                reconnectTimeout = Runnable {
+                    if (current !== this || handle != owner || !projection.active ||
+                        screenReconnect.pending != decision.id
+                    ) return@Runnable
+                    if (manager.mode != AudioManager.MODE_NORMAL) {
+                        finishScreenReconnect(decision.id, false)
+                        return@Runnable
+                    }
+                    Log.w(TAG, "Screen recovery deadline expired; reopening transport")
+                    stop(Projection.End.RECONNECT)
+                }.also { handler.postDelayed(it, SCREEN_REOPEN_TIMEOUT_MS) }
+                Native.reopenScreen(owner, decision.id)
+                true
+            }
+        }
     }
+
+    override fun screenReopened(request: Long, localReady: Boolean) {
+        handler.post {
+            if (current === this && projection.active) finishScreenReconnect(request, localReady)
+        }
+    }
+
+    private fun finishScreenReconnect(request: Long, localReady: Boolean) {
+        if (!screenReconnect.finish(request, localReady, SystemClock.elapsedRealtime())) return
+        Native.cancelScreenReopen(handle, request)
+        reconnectTimeout?.let(handler::removeCallbacks)
+        reconnectTimeout = null
+        Log.i(TAG, "Screen recovery request=$request localReady=$localReady presentation=unknown")
+        status("Connected to ${SlipstreamService.name(socket.remoteDevice)}")
+    }
+
     private val isAutoKit get() = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
 
     fun refreshProjection() {
@@ -163,6 +208,8 @@ class Session(
     }
 
     internal fun stop(why: Projection.End = Projection.End.DISCONNECT) {
+        reconnectTimeout?.let(handler::removeCallbacks)
+        reconnectTimeout = null
         if (projection.stop(why)) Native.stopSession(handle)
     }
 
@@ -497,6 +544,12 @@ class Session(
         Log.i(TAG, "AutoKit elapsedMs=$elapsed streamed=$streamed wifiConnected=${wifi.connected} shizuku=${ShizukuAccess.state}")
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
         val cleanup = Runnable {
+            // A failed native screen-only attempt should continue as the user's requested rejoin.
+            if (projection.active && screenReconnect.pending != null && !unauthenticated) {
+                projection.stop(Projection.End.RECONNECT)
+            }
+            reconnectTimeout?.let(handler::removeCallbacks)
+            reconnectTimeout = null
             if (!projection.finish()) return@Runnable
             this.error = error
             streaming(false)

@@ -11,10 +11,10 @@ path = "src/lib.rs"
 [dependencies]
 btuuid = "0.1.1"
 bytes = "1.12.1"
-catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f", default-features = false, features = ["tx"]}
-catplay_hap = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f", default-features=false, features = ["std"] }
-catplay_plist = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f" }
-catplay_util = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f" }
+catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "8bd6e87cbb5ed096bf2aed7a75ab74e5c7148ded", default-features = false, features = ["tx"]}
+catplay_hap = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "8bd6e87cbb5ed096bf2aed7a75ab74e5c7148ded", default-features=false, features = ["std"] }
+catplay_plist = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "8bd6e87cbb5ed096bf2aed7a75ab74e5c7148ded" }
+catplay_util = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "8bd6e87cbb5ed096bf2aed7a75ab74e5c7148ded" }
 deku = "0.20.3"
 eyre = "0.6.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

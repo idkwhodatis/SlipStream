@@ -134,6 +134,10 @@ impl Platform for JavaPlatform {
         self.call("relayProgress", "(Z)V", &[JValue::Bool(stable as jboolean)]);
     }
 
+    fn screen_reopened(&self, id: i64, local_ready: bool) {
+        self.call("screenReopened", "(JZ)V", &[JValue::Long(id), JValue::Bool(local_ready as jboolean)]);
+    }
+
     fn start_video(&self, video: &VideoConfig) {
         let (vx, vy, vw, vh) = video.view;
         self.call(
@@ -318,6 +322,37 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_refreshProjectio
 ) {
     if let Some(ctl) = session(handle) {
         ctl.resync.notify_one();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_reopenScreen(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: jlong,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.reopen_screen.send_replace(Some(request));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_cancelScreenReopen(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request: jlong,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.reopen_screen.send_if_modified(|current| {
+            if *current == Some(request) {
+                *current = None;
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 

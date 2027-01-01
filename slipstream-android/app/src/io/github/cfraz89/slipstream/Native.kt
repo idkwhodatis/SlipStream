@@ -43,6 +43,8 @@ object Native {
 
         fun relayProgress(stable: Boolean)
 
+        fun screenReopened(request: Long, localReady: Boolean)
+
         fun requestKeyframe()
 
         /** [action]: 0 down, 1 up, 2 move. Panel pixels. */
@@ -79,6 +81,12 @@ object Native {
 
     @JvmStatic
     external fun refreshProjection(handle: Long)
+
+    @JvmStatic
+    external fun reopenScreen(handle: Long, request: Long)
+
+    @JvmStatic
+    external fun cancelScreenReopen(handle: Long, request: Long)
 
     @JvmStatic
     external fun bridgeSettings(handle: Long, threshold: Int, autoKit: Boolean, idle: Boolean)

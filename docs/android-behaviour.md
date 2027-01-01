@@ -524,7 +524,11 @@ The process restart check does not exercise a phone reboot.
   interrupt just the AA server. Check that Bluetooth dropping after handover is harmless.
   Look for a configured keyframe and the relay phase. Confirm actual picture, audio sync,
   touch, rotary, Mercedes pad input, metadata and cover art on the device. An encoder
-  heartbeat or audio feedback cannot confirm the displayed picture.
+  heartbeat or audio feedback cannot confirm the displayed picture. Compare the
+  5 s Screen TCP diagnostic samples: serialized frames, fully kernel-accepted
+  frames, pending bytes, TCP acknowledgements/retransmits/window (if available),
+  raw wire PTS, stream connection ID, and timing request/reply age. Even TCP
+  acknowledgements do not prove receiver decode or presentation.
 - [ ] **Parked, resource changes** Pause, change source, borrow audio for navigation,
   speech and a phone call. Switch the screen away and back. Check no automatic Play,
   screen takeover or interruption. If the receiver stays blank despite healthy queues,
@@ -534,7 +538,12 @@ The process restart check does not exercise a phone reboot.
   is active, allow one screen-only teardown/SETUP per session; preserve AA and audio.
   Verify the receiver actually displays the fresh reference. A repeated failure escalates
   to session recovery. Duplicate self-borrow returns the current state, never steals
-  the screen. Explicit Reconnect waits for bounded TEARDOWN before Wi-Fi release.
+  the screen. Explicit Reconnect first reclaims the projection if resources permit,
+  then reopens only the screen stream with a fresh configured IDR within a 12 s
+  budget. A failure or a second explicit Reconnect within 30 s of local recovery
+  escalates to full session rejoin; an active interruption defers recovery. Check the
+  picture directly: local enqueue success is not presentation acknowledgement.
+  Disconnect cancels an old request. Full rejoin waits for bounded TEARDOWN before Wi-Fi release.
   Hold back an RTSP /feedback reply and verify screen teardown and setup remain
   responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
 - [ ] **Parked, cancel during recovery** With the accessory powered, interrupt Wi-Fi.

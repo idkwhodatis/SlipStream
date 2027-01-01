@@ -63,6 +63,7 @@ pub trait Platform: Send + Sync + 'static {
     /// Start encoding at the accessory's size, feeding [`SessionCtl::encoder_frame`].
     fn start_video(&self, video: &VideoConfig);
     fn relay_progress(&self, stable: bool);
+    fn screen_reopened(&self, id: i64, local_ready: bool);
     fn rotary_controller(&self, detected: bool, pad: Option<(u32, u32)>);
     fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
@@ -114,6 +115,7 @@ pub struct SessionCtl {
     output: watch::Sender<Output>,
     pub microphone: libslipstream::vehicle_mic::VehicleMic,
     pub resync: Arc<tokio::sync::Notify>,
+    pub reopen_screen: watch::Sender<Option<i64>>,
     pub now_playing: watch::Sender<Option<libslipstream::now_playing::NowPlaying>>,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,
@@ -519,6 +521,9 @@ pub async fn run(
     conn.relay_progress = Some(Box::new(move |stable| reporter.relay_progress(stable)));
     conn.settings = ctl.settings.subscribe();
     conn.resync = ctl.resync.clone();
+    conn.reopen_screen = ctl.reopen_screen.subscribe();
+    let screen_reporter = platform.clone();
+    conn.screen_reopened = Some(Arc::new(move |id, ready| screen_reporter.screen_reopened(id, ready)));
     conn.stop = ctl.cancel.clone();
     if ctl.settings.borrow().auto_kit {
         conn.now_playing = ctl.now_playing.subscribe();
