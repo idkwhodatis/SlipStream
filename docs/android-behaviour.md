@@ -529,13 +529,20 @@ The process restart check does not exercise a phone reboot.
   speech and a phone call. Switch the screen away and back. Check no automatic Play,
   screen takeover or interruption. If the receiver stays blank despite healthy queues,
   use Refresh A/V and then Reconnect. Check the resulting picture directly.
+- [ ] **Parked, receiver resync** Stall screen transport or provoke repeated ForceKeyFrame
+  after fresh configured IDRs. When the controller owns the screen and no interruption
+  is active, allow one screen-only teardown/SETUP per session; preserve AA and audio.
+  Verify the receiver actually displays the fresh reference. A repeated failure escalates
+  to session recovery. Duplicate self-borrow returns the current state, never steals
+  the screen. Explicit Reconnect waits for bounded TEARDOWN before Wi-Fi release.
 - [ ] **Parked, cancel during recovery** With the accessory powered, interrupt Wi-Fi.
   During backoff, tap Disconnect in the notification. Let all three dial windows pass
   with Bluetooth still linked. Check there is no outgoing attempt. Reconnect once and
   verify only one projection opens. Repeat during an HFP call and check the link stays up.
 - [ ] **Parked, repeated loss** After a streamed failure expect 2, 5 and 12 second
   session waits plus up to 500 ms jitter, subject to link rate limits and switch-off
-  grace. Each recovery has at most three extra outbound dial windows. Verify Retry
+  grace. Each recovery has at most three admitted outbound RFCOMM attempts, with a
+  120 s wall-clock cap; pending link resets and occupied sockets do not spend attempts. Verify Retry
   on exhaustion and cancellation on disable. Thirty seconds of continuous local relay
   progress replenishes the session budget. No extra retries should follow failed auth.
 

@@ -606,8 +606,13 @@ class Bluetooth(
      * the handler and the channel stays open.
      */
     fun dial(device: BluetoothDevice, expireSilent: Boolean = false, onSilent: () -> Unit = {}) {
+        tryDial(device, expireSilent, onSilent)
+    }
+
+    /** Returns whether this call reserved the outbound slot. */
+    fun tryDial(device: BluetoothDevice, expireSilent: Boolean = false, onSilent: () -> Unit = {}): Boolean {
         synchronized(channelLock) {
-            if (!running || dialling) return
+            if (!running || dialling) return false
             dialling = true
         }
         val dialled = {
@@ -652,7 +657,10 @@ class Bluetooth(
         }, "slipstream-dial")
         thread.isDaemon = true
         thread.start()
+        return true
     }
+
+    val dialInProgress get() = dialling
 
     /** Hands on a channel the device opened, once it speaks. */
     fun listenTo(socket: BluetoothSocket) {

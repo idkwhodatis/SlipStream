@@ -1,5 +1,6 @@
 package io.github.cfraz89.slipstream
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,6 +20,24 @@ class ReconnectsTest {
         assertFalse(Reconnects.recoverScreen("Other", true, "Stopped", requested = true))
         assertFalse(Reconnects.recoverScreen("AutoKit", true, null))
         assertTrue((0..3).map(Reconnects::screenDelay) == listOf(5000L, 12000L, 24000L, null))
+    }
+
+    @Test
+    fun resetAndBusyWindowsDoNotSpendDialAttempts() {
+        val initial = Reconnects.ScreenRetry(0)
+        assertEquals(Reconnects.RetryAction.WAIT, initial.action(5_000, true, true))
+        assertEquals(Reconnects.RetryAction.WAIT, initial.action(35_000, true, true))
+        assertEquals(Reconnects.RetryAction.DIAL, initial.action(36_000, false, true))
+        val first = initial.dialStarted()
+        assertEquals(Reconnects.RetryAction.RESET, first.action(48_000, false, true))
+        val reset = first.resetStarted()
+        assertEquals(1, reset.attempts)
+        assertEquals(Reconnects.RetryAction.WAIT, reset.action(60_000, true, false))
+        assertEquals(Reconnects.RetryAction.DIAL, reset.action(61_000, false, true))
+        val exhausted = reset.dialStarted().dialStarted()
+        assertEquals(Reconnects.RetryAction.WAIT, exhausted.action(100_000, true, true))
+        assertEquals(Reconnects.RetryAction.EXHAUSTED, exhausted.action(101_000, false, true))
+        assertEquals(Reconnects.RetryAction.EXHAUSTED, initial.action(120_000, true, true))
     }
 
     private val iap = UUID.fromString("00000000-deca-fade-deca-deafdecacaff")

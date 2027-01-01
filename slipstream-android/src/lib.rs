@@ -265,9 +265,18 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startSession(
         let result = async {
             iap.set_nonblocking(true)?;
             let iap = tokio::net::UnixStream::from_std(iap)?;
+            let run = session::run(platform.clone(), ctl.clone(), iap, params);
+            tokio::pin!(run);
             tokio::select! {
-                result = session::run(platform.clone(), ctl.clone(), iap, params) => result,
-                _ = ctl.cancel.cancelled() => Err(session::Ended("Stopped".into()).into()),
+                result = &mut run => result,
+                _ = ctl.cancel.cancelled() => {
+                    // Once the AirPlay control connection is in the stream loop, let
+                    // it drain TEARDOWN before releasing Wi-Fi and beginning a rejoin.
+                    if ctl.streaming.load(Ordering::Acquire) {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), &mut run).await;
+                    }
+                    Err(session::Ended("Stopped".into()).into())
+                },
             }
         }
         .await;

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -117,6 +117,7 @@ pub struct SessionCtl {
     pub now_playing: watch::Sender<Option<libslipstream::now_playing::NowPlaying>>,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,
+    pub streaming: AtomicBool,
 }
 
 struct PhonePlayer {
@@ -518,6 +519,7 @@ pub async fn run(
     conn.relay_progress = Some(Box::new(move |stable| reporter.relay_progress(stable)));
     conn.settings = ctl.settings.subscribe();
     conn.resync = ctl.resync.clone();
+    conn.stop = ctl.cancel.clone();
     if ctl.settings.borrow().auto_kit {
         conn.now_playing = ctl.now_playing.subscribe();
         conn.now_playing_fallback = now_playing_supported;
@@ -607,6 +609,7 @@ pub async fn run(
         }
     }));
 
+    ctl.streaming.store(true, Ordering::Release);
     let stream = libslipstream::airplay::run_video_stream(
         conn,
         codec,

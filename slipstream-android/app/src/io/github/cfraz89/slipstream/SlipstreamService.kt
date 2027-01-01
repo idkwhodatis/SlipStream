@@ -527,42 +527,47 @@ class SlipstreamService : Service() {
     }
 
     /** A failed outbound RFCOMM connect has no silent-channel callback. */
-    private fun retryScreen(device: BluetoothDevice, attempt: Int = 0) {
+    private fun retryScreen(
+        device: BluetoothDevice,
+        budget: Reconnects.ScreenRetry = Reconnects.ScreenRetry(now()),
+        delay: Long = Reconnects.screenDelay(budget.attempts) ?: RELINK_SETTLE_MS,
+    ) {
         cancelScreenRetry()
-        val delay = Reconnects.screenDelay(attempt) ?: RELINK_SETTLE_MS
         val owner = epoch
         screenRetry = Runnable {
             if (owner != epoch) return@Runnable
             screenRetry = null
-            if (session != null || gaveUpOn != null || !eligible(device)) {
+            if (session != null || gaveUpOn != null || !eligible(device) || blocked(device)) {
                 recoveringDevice = null
                 return@Runnable
             }
-            if (Reconnects.screenDelay(attempt) == null) {
-                bluetooth.closeIdle(device)
-                gaveUpOn = device
-                status("Couldn't reconnect to ${shown(device)}", true)
-                return@Runnable
-            }
-            if (pendingRelink == null && !bluetooth.renewing && !blocked(device)) {
-                // A surviving ACL may never get another iAP offer until it is cycled.
-                if (attempt == 1 && bluetooth.isLinked(device)) {
+            val busy = pendingRelink != null || bluetooth.renewing ||
+                bluetooth.dialInProgress || bluetooth.dialledIn(device) ||
+                getSystemService(AudioManager::class.java).mode != AudioManager.MODE_NORMAL
+            when (budget.action(now(), busy, bluetooth.isLinked(device))) {
+                Reconnects.RetryAction.EXHAUSTED -> {
+                    bluetooth.closeIdle(device)
+                    gaveUpOn = device
+                    status("Couldn't reconnect to ${shown(device)}", true)
+                }
+                Reconnects.RetryAction.WAIT -> retryScreen(device, budget, 1_000L)
+                Reconnects.RetryAction.RESET -> {
                     bluetooth.closeIdle(device)
                     relink(device)
-                    retryScreen(device, attempt + 1)
-                    return@Runnable
+                    retryScreen(device, budget.resetStarted(), 1_000L)
                 }
-                if (bluetooth.dialledIn(device)) {
-                    retryScreen(device, attempt + 1)
-                    return@Runnable
+                Reconnects.RetryAction.DIAL -> {
+                    waitingSince = now()
+                    holdScanning()
+                    status("Reconnecting to ${shown(device)}")
+                    if (bluetooth.tryDial(device, expireSilent = true)) {
+                        Log.i(TAG, "projection stage=rfcomm epoch=$owner attempt=${budget.attempts + 1}")
+                        retryScreen(device, budget.dialStarted())
+                    } else {
+                        retryScreen(device, budget, 1_000L)
+                    }
                 }
-                Log.i(TAG, "projection stage=rfcomm epoch=$owner attempt=${attempt + 1}")
-                waitingSince = now()
-                holdScanning()
-                status("Reconnecting to ${shown(device)}")
-                bluetooth.dial(device, expireSilent = true)
             }
-            retryScreen(device, attempt + 1)
         }.also { handler.postDelayed(it, delay) }
     }
 
