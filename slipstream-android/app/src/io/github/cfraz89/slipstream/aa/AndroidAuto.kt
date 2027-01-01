@@ -104,7 +104,10 @@ object AndroidAuto {
 
     /** Reconnects whenever its session ends, until the returned Runnable runs. [crop] gets the picture's share of the frame. */
     @Synchronized
-    fun open(context: Context, width: Int, height: Int, target: Surface, crop: (Float, Float) -> Unit): Runnable {
+    fun open(
+        context: Context, width: Int, height: Int, target: Surface,
+        newInput: (Boolean) -> Surface?, crop: (Float, Float) -> Unit,
+    ): Runnable {
         val choice = DevicePrefs.aaResolution(context)
         val app = context.applicationContext
         projection?.let { close(app, it) }
@@ -128,6 +131,8 @@ object AndroidAuto {
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
         synchronized(surfaceLock) {
             this.target = target
+            replaceInput = newInput
+            decoderTarget = false
             noticeShown = false
             noticeHeading = null
         }
@@ -152,7 +157,11 @@ object AndroidAuto {
             it.awaitHandshake(HANDSHAKE_WAIT_MS)
             it.stop()
         }
-        synchronized(surfaceLock) { target = null }
+        synchronized(surfaceLock) {
+            target = null
+            replaceInput = null
+            decoderTarget = false
+        }
         context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
         stuck = false
         missing = false
@@ -165,6 +174,8 @@ object AndroidAuto {
     /** Not the object's lock: close() holds that while a decoder stops. */
     private val surfaceLock = Any()
     private var target: Surface? = null
+    private var replaceInput: ((Boolean) -> Surface?)? = null
+    private var decoderTarget = false
     /** Drawing claims [target], so a decoder then needs a fresh surface. */
     private var noticeShown = false
     /** The head unit server takes connections but never answers; for the phone remote. */
@@ -288,6 +299,12 @@ object AndroidAuto {
     private fun notice(heading: String, steps: String) {
         synchronized(surfaceLock) {
             if (noticeShown && noticeHeading == heading) return
+            // A notice must not be submitted on a decoder-tagged surface,
+            // including after a failed decoder start with no picture.
+            if (decoderTarget) {
+                target = replaceInput?.invoke(false) ?: return
+                decoderTarget = false
+            }
             val t = target ?: return
             if (showNotice(t, heading, steps)) {
                 noticeShown = true
@@ -296,15 +313,15 @@ object AndroidAuto {
         }
     }
 
-    /** For the decoder's first frame: a fresh surface if a notice claimed the last one. */
+    /** Each decoder attempt gets an exclusive producer, never a notice or old decoder surface. */
     private fun decoderSurface(owner: AaProjection): Surface? = synchronized(surfaceLock) {
         if (projection !== owner) return@synchronized null
-        if (noticeShown) {
-            ScreenStream.current?.newInputSurface()?.let { target = it }
-            noticeShown = false
-            noticeHeading = null
-        }
-        target
+        val fresh = replaceInput?.invoke(true) ?: return@synchronized null
+        target = fresh
+        decoderTarget = true
+        noticeShown = false
+        noticeHeading = null
+        fresh
     }
 
     private fun notifyStuck(context: Context, text: String) {

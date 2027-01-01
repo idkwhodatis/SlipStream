@@ -8,7 +8,9 @@ import java.io.SequenceInputStream
 import java.util.concurrent.atomic.AtomicReference
 
 /** An iAP channel the device has spoken on. */
-class IapChannel(val socket: BluetoothSocket, val input: InputStream)
+class IapChannel(val socket: BluetoothSocket, val input: InputStream) {
+    internal var inboundTiming: InboundIapTiming? = null
+}
 
 /** [input] from its start, once something comes in on it; null if it closes first. Blocks. */
 fun spokenOn(input: InputStream): InputStream? = try {
@@ -23,18 +25,58 @@ private const val FIRST_BYTES = 256
 
 /** Only the first bytes of a live channel can promote it to an iAP session. */
 internal class IapHandshake(initial: Phase) {
-    enum class Phase { CONNECTING, AWAITING_SPEECH, SPOKEN, EXPIRED }
+    enum class Phase { ACCEPTED, CONNECTING, AWAITING_SPEECH, SPOKEN, EXPIRED }
 
     private val state = AtomicReference(initial)
     val phase: Phase get() = state.get()
 
+    fun listen() = state.compareAndSet(Phase.ACCEPTED, Phase.AWAITING_SPEECH)
     fun connected() = state.compareAndSet(Phase.CONNECTING, Phase.AWAITING_SPEECH)
     fun spoke() = state.compareAndSet(Phase.AWAITING_SPEECH, Phase.SPOKEN)
     fun expire(expected: Phase): Boolean =
-        (expected == Phase.CONNECTING || expected == Phase.AWAITING_SPEECH) &&
+        (expected == Phase.ACCEPTED || expected == Phase.CONNECTING || expected == Phase.AWAITING_SPEECH) &&
             state.compareAndSet(expected, Phase.EXPIRED)
 }
 
+
+internal data class InboundIapTiming(val acceptedAt: Long, val listeningAt: Long, val firstByteAt: Long)
+
+/** Bounded elapsed-realtime lease, including time spent waiting for the handler.
+ * State/timestamps are accessed under Bluetooth's channel lock. The first-byte deadline
+ * cannot be extended by a different timer or by a delayed Handler callback.
+ */
+internal class InboundIapWindow(val acceptedAt: Long) {
+    companion object {
+        // Successful old AutoKit sessions took up to 14.8 s from accept to dispatch.
+        const val WAIT_MS = 20_000L
+    }
+
+    val handshake = IapHandshake(IapHandshake.Phase.ACCEPTED)
+    val deadline = acceptedAt + WAIT_MS
+    private var listeningAt: Long? = null
+
+    fun listen(now: Long): Boolean {
+        if (now >= deadline || !handshake.listen()) return false
+        listeningAt = now
+        return true
+    }
+
+    fun spoke(now: Long): InboundIapTiming? {
+        val listening = listeningAt ?: return null
+        if (now >= deadline || !handshake.spoke()) return null
+        return InboundIapTiming(acceptedAt, listening, now)
+    }
+
+    fun expire(now: Long) = now >= deadline && handshake.expire(handshake.phase)
+
+    // SPOKEN owns the queued dispatch; it is posted atomically with the phase transition.
+    // Poll with a non-zero delay in case a competing timer was already queued first.
+    fun waitMs(now: Long): Long? = when (handshake.phase) {
+        IapHandshake.Phase.ACCEPTED, IapHandshake.Phase.AWAITING_SPEECH -> (deadline - now).takeIf { it > 0L }
+        IapHandshake.Phase.SPOKEN -> 1_000L
+        else -> null
+    }
+}
 
 /** A timed-out dial loses ownership even if socket creation has not returned yet. */
 internal class IapDialSlot<T : Any> {

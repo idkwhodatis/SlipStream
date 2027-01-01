@@ -331,7 +331,14 @@ class ScreenStream(
         val overlays = bars.map { (_, strip) ->
             Relay.Overlay(strip, Bitmap.createBitmap(strip.width(), strip.height(), Bitmap.Config.ARGB_8888))
         }
-        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS, stats, RELAY_REQUEST_MS) {
+        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS, stats, RELAY_REQUEST_MS,
+            onContent = { source, ready ->
+                if (!stopping.get()) {
+                    Native.aaContentState(session, generation, source, ready)
+                    if (ready) Log.i(TAG, "AA content ready encoder=$generation producer=$source (relay submitted; presentation unknown)")
+                }
+            },
+        ) {
             stats.drawn(SystemClock.uptimeMillis())
         }
         relay = r
@@ -408,10 +415,10 @@ class ScreenStream(
         reshowBars?.invoke()
     }
 
-    fun newInputSurface(): Surface? {
+    fun newInputSurface(aaContent: Boolean = false): Surface? {
         val r = relay ?: return null
         val input = try {
-            r.newInputSurface()
+            r.newInputSurface(aaContent)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Relay input failed", e)
             null
@@ -519,6 +526,7 @@ class ScreenStream(
 
     fun stop() {
         if (!stopping.compareAndSet(false, true)) return
+        Native.aaContentState(session, generation, Long.MAX_VALUE, false)
         if (current === this) current = null
         watchdogHandler.removeCallbacks(watchdog)
         statsLog.shutdownNow()

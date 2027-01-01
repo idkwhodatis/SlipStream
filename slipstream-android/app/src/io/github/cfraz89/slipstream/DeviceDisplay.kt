@@ -40,7 +40,8 @@ object DeviceDisplay {
     /** Null without the shell server in Slipstream mode. */
     fun open(context: Context, width: Int, height: Int, density: Int, target: Surface): Runnable? {
         if (!SlipstreamMode.isOn(context)) {
-            val close = AndroidAuto.open(context, width, height, target) { w, h -> ScreenStream.current?.crop(w, h) }
+            val owner = ScreenStream.current ?: return null
+            val close = AndroidAuto.open(context, width, height, target, owner::newInputSurface, owner::crop)
             // AA starts its own setup activity as soon as it accepts the socket.
             // Keep an open remote live without bringing our task over that activity.
             PhoneRemoteActivity.connected = true
@@ -103,7 +104,7 @@ object DeviceDisplay {
     /** Into [relay], which this starts. Null without the shell server in Slipstream mode. */
     fun openPreview(context: Context, width: Int, height: Int, density: Int, relay: Relay): Runnable? {
         val target = relay.start()
-        if (!SlipstreamMode.isOn(context)) return AndroidAuto.open(context, width, height, target, relay::crop)
+        if (!SlipstreamMode.isOn(context)) return AndroidAuto.open(context, width, height, target, relay::newInputSurface, relay::crop)
         migrateHomeApp(context)
         return Shell.openPreview(target, width, height, density, LAUNCHER)
     }

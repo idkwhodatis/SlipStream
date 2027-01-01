@@ -442,6 +442,8 @@ The process restart check does not exercise a phone reboot.
 [EncoderTest]: ../slipstream-android/app/android-test/io/github/cfraz89/slipstream/EncoderTest.kt
 [ErrorCardTest]: ../slipstream-android/app/android-test/io/github/cfraz89/slipstream/ErrorCardTest.kt
 [ListeningServiceTest]: ../slipstream-android/app/scenarios/io/github/cfraz89/slipstream/scenarios/ListeningServiceTest.kt
+[RelayContentTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/RelayContentTest.kt
+[AudioPauseDrainTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AudioPauseDrainTest.kt
 [IapChannelTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/IapChannelTest.kt
 [ReconnectsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ReconnectsTest.kt
 [ListeningTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ListeningTest.kt
@@ -619,6 +621,19 @@ The process restart check does not exercise a phone reboot.
   overlapping periodic refreshes. A remote demand expires after three seconds
   without a configured admission; expiry is not receiver rejection and cannot
   indefinitely block periodic recovery. [airplay tests]
+- [x] AA transport startup still permits a placeholder frame so SETUP/RECORD
+  need not wait for the phone. Each decoder gets a dedicated relay input; a
+  Canvas notice, old producer, idle black draw or failed EGL swap cannot publish
+  real-content readiness. The first successfully submitted AA picture per
+  encoder/input generation requests one configured IDR through the shared
+  ownership/backpressure budget. Check the visible car display separately from
+  the `AA content ready` local-submission log. [RelayContentTest]
+- [x] A broken audio pipe triggers a bounded asynchronous media-pause command
+  and drains/discards PCM during the pause grace instead of sleeping with an
+  unread recorder. The retiring capture owns its pause command and muted route;
+  replacement cancels it before opening a new route. Parked acceptance: end a
+  playing session, reconnect promptly, verify no speaker burst or late pause of
+  the replacement and inspect AudioFlinger overflow logs. [AudioPauseDrainTest]
 - [x] Wi-Fi candidates use ordered callback snapshots and exact primary network
   handle proof, not synchronous property lookups inside callbacks. Successful
   binding must match the candidate handle. Stale callback generations cannot
@@ -660,9 +675,13 @@ The process restart check does not exercise a phone reboot.
 - [ ] **Parked, repeated loss** After a streamed failure expect 2, 5 and 12 second
   session waits plus up to 500 ms jitter, subject to link rate limits and switch-off
   grace. Each recovery has at most three admitted outbound RFCOMM attempts, with a
-  120 s wall-clock cap; pending link resets and occupied sockets do not spend attempts.
-  An outbound connect is limited to 12 s, then first bytes to 3 s; inbound first
-  bytes to 8 s. Expired handshakes cannot promote a late read or release a newer
+  120 s wall-clock cap for new outbound attempts; an already accepted inbound
+  channel can finish within one bounded 20 s grace, without spending new attempts.
+  Pending link resets and occupied sockets do not spend attempts. An outbound
+  connect is limited to 12 s, then first bytes to 3 s; inbound acceptance/first
+  bytes have a 20 s lease, and accept-to-listen, first-byte and dispatch timing
+  are logged separately. A live inbound channel defers competing dial/renewal
+  timers; expired handshakes cannot promote a late read or release a newer
   dial. Slot revocation is atomic with timeout, even if socket creation has not completed;
   late connects from an expired owner cannot claim a fresh slot. [IapChannelTest]
   A spare channel may remain parked only while a session is active. Verify Retry

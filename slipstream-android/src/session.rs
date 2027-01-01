@@ -93,6 +93,8 @@ pub struct JoinedWifi {
 
 struct FrameSink {
     generation: i64,
+    /// Latest relay input on this encoder. A newer producer invalidates all older readiness.
+    content_source: i64,
     need_sync: bool,
     request: mpsc::Sender<()>,
     tx: mpsc::Sender<EncodedFrame>,
@@ -115,6 +117,7 @@ pub struct SessionCtl {
     output: watch::Sender<Output>,
     pub microphone: libslipstream::vehicle_mic::VehicleMic,
     pub resync: Arc<tokio::sync::Notify>,
+    pub aa_content: watch::Sender<Option<(i64, i64)>>,
     pub reopen_screen: watch::Sender<Option<libslipstream::airplay::ManualScreenRequest>>,
     pub now_playing: watch::Sender<Option<libslipstream::now_playing::NowPlaying>>,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
@@ -272,10 +275,34 @@ impl SessionCtl {
             && generation > sink.generation
         {
             sink.generation = generation;
+            sink.content_source = 0;
+            self.aa_content.send_replace(None);
             sink.need_sync = true;
             sink.parameter_sets.clear();
             sink.pending = PendingConfig::default();
             sink.answer_with_config.send_replace(true);
+        }
+    }
+
+    /// Publish readiness only for the exact live encoder/input. A stop retires
+    /// the source with i64::MAX, against races with a final GL swap callback.
+    pub fn aa_content_state(&self, generation: i64, producer: i64, ready: bool) {
+        let mut video = self.video.lock().unwrap();
+        let Some(sink) = video.as_mut() else { return };
+        if generation != sink.generation || self.cancel.is_cancelled() {
+            return;
+        }
+        if !ready && producer > sink.content_source {
+            sink.content_source = producer;
+            self.aa_content.send_replace(None);
+        } else if ready && producer == sink.content_source && producer > 0 && producer < i64::MAX {
+            let tag = Some((generation, producer));
+            self.aa_content.send_if_modified(|current| {
+                if *current == tag { false } else {
+                    *current = tag;
+                    true
+                }
+            });
         }
     }
 
@@ -521,6 +548,7 @@ pub async fn run(
     conn.relay_progress = Some(Box::new(move |stable| reporter.relay_progress(stable)));
     conn.settings = ctl.settings.subscribe();
     conn.resync = ctl.resync.clone();
+    conn.aa_content = ctl.aa_content.subscribe();
     conn.reopen_screen = ctl.reopen_screen.subscribe();
     let screen_reporter = platform.clone();
     conn.screen_reopened = Some(Arc::new(move |id, ready| screen_reporter.screen_reopened(id, ready)));
@@ -565,6 +593,7 @@ pub async fn run(
     let answer_with_config = watch::Sender::new(true);
     *ctl.video.lock().unwrap() = Some(FrameSink {
         generation: 0,
+        content_source: 0,
         need_sync: true,
         request: keyframe_tx.clone(),
         tx: video_tx,
@@ -677,6 +706,7 @@ mod tests {
         let ctl = SessionCtl::default();
         *ctl.video.lock().unwrap() = Some(FrameSink {
             generation: 0,
+            content_source: 0,
             need_sync: true,
             request: mpsc::channel(1).0,
             tx,
@@ -686,6 +716,34 @@ mod tests {
             pending: PendingConfig::default(),
         });
         (ctl, rx, answer)
+    }
+
+    #[test]
+    fn aa_content_ignores_retired_encoder_and_input_callbacks() {
+        let (ctl, _rx, _answer) = ctl_with_sink();
+        let mut ready = ctl.aa_content.subscribe();
+        ctl.start_encoder(1);
+        ctl.aa_content_state(1, 1, false);
+        ctl.aa_content_state(1, 1, true);
+        assert_eq!(*ready.borrow_and_update(), Some((1, 1)));
+        ctl.aa_content_state(1, 1, true);
+        assert!(!ready.has_changed().unwrap());
+
+        ctl.aa_content_state(1, 2, false);
+        ctl.aa_content_state(1, 1, true);
+        assert_eq!(*ready.borrow_and_update(), None);
+        ctl.aa_content_state(1, 2, true);
+        assert_eq!(*ready.borrow_and_update(), Some((1, 2)));
+
+        ctl.aa_content_state(1, i64::MAX, false);
+        ctl.aa_content_state(1, 2, true);
+        assert_eq!(*ready.borrow_and_update(), None);
+        ctl.start_encoder(2);
+        ctl.aa_content_state(2, 1, false);
+        ctl.aa_content_state(1, 2, true);
+        assert_eq!(*ready.borrow_and_update(), None);
+        ctl.aa_content_state(2, 1, true);
+        assert_eq!(*ready.borrow_and_update(), Some((2, 1)));
     }
 
     /// MediaCodec hands over the parameter sets once, in a buffer of their own; a keyframe that

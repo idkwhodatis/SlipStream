@@ -112,6 +112,9 @@ pub struct AirPlayConnection {
     pub microphone: crate::vehicle_mic::VehicleMic,
     pub settings: watch::Receiver<BridgeSettings>,
     pub resync: Arc<tokio::sync::Notify>,
+    /// The first submitted real AA frame, identified by encoder and input generation.
+    /// None on replacement/retirement or for a non-AA producer.
+    pub aa_content: watch::Receiver<Option<(i64, i64)>>,
     pub reopen_screen: watch::Receiver<Option<ManualScreenRequest>>,
     pub screen_reopened: Option<ScreenReopened>,
     pub now_playing: watch::Receiver<Option<crate::now_playing::NowPlaying>>,
@@ -369,6 +372,7 @@ pub async fn connect_airplay(
         microphone: Default::default(),
         settings: watch::channel(BridgeSettings::default()).1,
         resync: Default::default(),
+        aa_content: watch::channel(None).1,
         reopen_screen: watch::channel(None).1,
         screen_reopened: None,
         now_playing: watch::channel(None).1,
@@ -433,6 +437,22 @@ impl Refresh {
         self.pending = false;
         self.last = Some(now);
         true
+    }
+}
+
+/// One request for each actual AA input generation, through the shared budget.
+#[derive(Default)]
+struct ContentRefresh {
+    requested: Option<(i64, i64)>,
+}
+
+impl ContentRefresh {
+    fn pending(&self, current: Option<(i64, i64)>, controller: bool) -> Option<(i64, i64)> {
+        current.filter(|tag| controller && self.requested != Some(*tag))
+    }
+
+    fn sent(&mut self, tag: (i64, i64)) {
+        self.requested = Some(tag);
     }
 }
 
@@ -781,6 +801,7 @@ async fn project(
         microphone,
         settings,
         resync,
+        aa_content,
         reopen_screen,
         screen_reopened,
         now_playing,
@@ -878,6 +899,9 @@ async fn project(
     let mut restarted = false;
     let mut report_reopened: Option<(i64, tokio::time::Instant)> = None;
     let mut video_ownership = *ownership_rx.borrow();
+    // A screen-only reopen has its own configured-IDR request. Retain the
+    // most recent content-tag request across it, rather than reissuing forever.
+    let mut content_refresh = ContentRefresh::default();
     loop {
         let result = async {
             let mut health = VideoHealth::default();
@@ -902,6 +926,7 @@ async fn project(
             let mut receiver_sync = ReceiverSync::default();
             let mut remote = RemoteRefresh::default();
             let mut periodic = PeriodicRefresh::default();
+            let mut content_inflight = false;
             loop {
                 if report_reopened.is_some_and(|(id, _)| reopen_state.borrow().map(|r| r.id) != Some(id)) {
                     report_reopened = None;
@@ -969,6 +994,7 @@ async fn project(
                     refresh.pending = false;
                     receiver_sync = ReceiverSync::default();
                     remote = RemoteRefresh::default();
+                    content_inflight = false;
                     periodic.configured(clock.elapsed());
                     if returned {
                         // Discard buffered pictures from the previous ownership epoch; a
@@ -1003,28 +1029,41 @@ async fn project(
                 refresh.pending |= requested || !send;
                 let elapsed = clock.elapsed();
                 let remote_awaiting = remote.awaiting(elapsed);
-                let periodic_due = !refresh.pending && !remote_awaiting && health.synced
+                // Read latest readiness every frame so an invalidated producer
+                // cannot leave an extra, stale refresh queued through cooldown.
+                let content_tag = content_refresh.pending(*aa_content.borrow(), ownership.controller);
+                let explicit_pending = refresh.pending;
+                let periodic_due = !explicit_pending && content_tag.is_none() && !remote_awaiting && health.synced
                     && periodic.due(elapsed, auto_kit && ownership.controller
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()), queued);
-                if !(send && configured) && refresh.due(elapsed, queued, periodic_due) {
+                if !(send && configured) && refresh.due(elapsed, queued, periodic_due || content_tag.is_some()) {
                     if periodic_due {
                         // Count even a failed enqueue against the bounded periodic budget,
                         // rather than repeatedly probing a busy encoder every frame.
                         periodic.attempted(elapsed);
                     }
-                    if keyframe_tx.try_send(()).is_ok() {
+                    // If the content producer changed while calculating the
+                    // budget, only admit the still-current demand.
+                    let current = aa_content.borrow();
+                    let content_tag = content_tag.filter(|tag| *current == Some(*tag) && *ownership_rx.borrow() == ownership);
+                    if (explicit_pending || periodic_due || content_tag.is_some()) && keyframe_tx.try_send(()).is_ok() {
                         forced += 1;
+                        if let Some(tag) = content_tag {
+                            content_refresh.sent(tag);
+                            content_inflight = true;
+                            tracing::info!(?tag, epoch = ownership.epoch, "AA content configured IDR requested");
+                        }
                         if periodic_due {
                             tracing::info!(epoch = ownership.epoch, "Periodic configured IDR requested");
                         } else {
                             remote.sent(elapsed);
                         }
-                    } else if !periodic_due {
+                    } else if explicit_pending {
                         refresh.pending = true;
                     }
-                } else if periodic_due {
-                    // The shared cooldown may deny this opportunistic request. Do not
-                    // let its pending bit turn into a demand-driven request next frame.
+                } else if !explicit_pending {
+                    // A denied opportunistic request is recalculated from its
+                    // own state, not persisted as an unrelated demand.
                     refresh.pending = false;
                 }
                 if !send {
@@ -1075,7 +1114,8 @@ async fn project(
                     let same_epoch = *ownership_rx.borrow() == ownership;
                     if configured && same_epoch {
                         remote.awaiting(clock.elapsed());
-                        remote.configured(frames_sent, periodic.outstanding(), health.synced);
+                        remote.configured(frames_sent, periodic.outstanding() || content_inflight, health.synced);
+                        content_inflight = false;
                         periodic.configured(clock.elapsed());
                         refresh.pending = false;
                         tracing::info!(frames_sent, queued, "Configured keyframe queued");
@@ -2208,6 +2248,28 @@ mod tests {
             assert!(next - now < Duration::from_millis(305));
             last = next;
         }
+    }
+
+    #[test]
+    fn first_content_refresh_coalesces_and_waits_for_current_ownership_and_budget() {
+        let mut content = ContentRefresh::default();
+        let mut budget = Refresh::default();
+        let first = Some((1, 2));
+        let next = Some((1, 3));
+        assert_eq!(content.pending(None, true), None);
+        assert_eq!(content.pending(first, false), None);
+        assert!(budget.due(Duration::ZERO, 0, true)); // earlier local/remote request
+        assert_eq!(content.pending(first, true), first);
+        assert!(!budget.due(Duration::from_millis(100), 0, true));
+        budget.pending = false; // recompute opportunistic demand from source, not persisted
+        assert_eq!(content.pending(None, true), None); // replaced while in cooldown
+        assert_eq!(content.pending(next, true), next);
+        assert!(!budget.due(Duration::from_millis(500), 2, true)); // congested
+        budget.pending = false;
+        assert!(budget.due(Duration::from_millis(600), 0, true));
+        content.sent((1, 3)); // actual queue acceptance, not a configured frame already buffered
+        assert_eq!(content.pending(next, true), None);
+        assert_eq!(content.pending(Some((2, 1)), true), Some((2, 1)));
     }
 
     #[test]

@@ -184,8 +184,15 @@ class SlipstreamService : Service() {
         val details = SavedWifi(this).of(address) ?: return
         endEarlyWifi()
         earlyWifi = EarlyWifi(address) {
-            Log.i(TAG, "${name(device)} started no session; leaving its WiFi")
-            giveUpEarly(address)
+            val live = earlyWifi?.takeIf { it.address == address }
+            if (live != null) {
+                val wait = bluetooth.inboundWaitMs(device)
+                if (wait != null) handler.postDelayed(live.giveUp, wait)
+                else {
+                    Log.i(TAG, "${name(device)} started no session; leaving its WiFi")
+                    giveUpEarly(address)
+                }
+            }
         }.also { handler.postDelayed(it.giveUp, EARLY_WIFI_MS) }
         wifi.joinEarly(details)
     }
@@ -541,26 +548,39 @@ class SlipstreamService : Service() {
                 recoveringDevice = null
                 return@Runnable
             }
+            val current = now()
+            val inboundWait = bluetooth.inboundWaitMs(device)
+            // Let a legitimate incoming connection finish, even near the overall retry
+            // deadline, without renewing the dial budget or waiting forever.
+            budget.inboundGrace(current, inboundWait)?.let {
+                retryScreen(device, budget, it)
+                return@Runnable
+            }
             val busy = pendingRelink != null || bluetooth.renewing ||
-                bluetooth.dialInProgress || bluetooth.dialledIn(device) ||
+                bluetooth.dialInProgress || inboundWait != null ||
                 getSystemService(AudioManager::class.java).mode != AudioManager.MODE_NORMAL
-            when (budget.action(now(), busy, bluetooth.isLinked(device))) {
+            when (budget.action(current, busy, bluetooth.isLinked(device))) {
                 Reconnects.RetryAction.EXHAUSTED -> {
+                    // A hard budget expiry ends our automatic retries, not a live
+                    // incoming handshake the peer has already begun.
                     bluetooth.closeIdle(device)
                     gaveUpOn = device
                     status("Couldn't reconnect to ${shown(device)}", true)
                 }
                 Reconnects.RetryAction.WAIT -> retryScreen(device, budget, 1_000L)
                 Reconnects.RetryAction.RESET -> {
-                    bluetooth.closeIdle(device)
+                    if (!bluetooth.closeIdle(device)) {
+                        retryScreen(device, budget, 1_000L)
+                        return@Runnable
+                    }
                     relink(device)
                     retryScreen(device, budget.resetStarted(), 1_000L)
                 }
                 Reconnects.RetryAction.DIAL -> {
-                    waitingSince = now()
                     holdScanning()
-                    status("Reconnecting to ${shown(device)}")
                     if (bluetooth.tryDial(device)) {
+                        waitingSince = now()
+                        status("Reconnecting to ${shown(device)}")
                         Log.i(TAG, "projection stage=rfcomm epoch=$owner attempt=${budget.attempts + 1}")
                         retryScreen(device, budget.dialStarted())
                     } else {
@@ -636,7 +656,7 @@ class SlipstreamService : Service() {
         linkWait?.let(handler::removeCallbacks)
         linkWait = Runnable {
             if (session == null && gaveUpOn == null && pendingRelink == null && eligible(device) &&
-                !bluetooth.renewing && !bluetooth.isLinked(device)
+                !bluetooth.renewing && !bluetooth.isLinked(device) && !bluetooth.dialledIn(device)
             ) {
                 missing()
             }
@@ -673,8 +693,12 @@ class SlipstreamService : Service() {
 
     /** One given up on waits for a relink or Retry. */
     private fun renewWhenDue(device: BluetoothDevice): Long? {
-        if (!eligible(device) || recoveringDevice == device || pendingRelink != null) return null
-        if (now() - waitingSince >= offerWait && gaveUpOn == null && !holdsOff(device)) renewLink(device)
+        if (!eligible(device) || recoveringDevice == device || pendingRelink != null || gaveUpOn != null) return null
+        val remaining = waitingSince + offerWait - now()
+        if (remaining > 0) return remaining
+        // The offer deadline is not permission to break a live inbound socket.
+        bluetooth.inboundWaitMs(device)?.let { return it }
+        renewLink(device)
         return if (gaveUpOn == null && !holdsOff(device)) waitingSince + offerWait - now() else null
     }
 
@@ -704,15 +728,17 @@ class SlipstreamService : Service() {
      * non-CarPlay device can't keep it renewing, then only dials.
      */
     private fun renewLink(device: BluetoothDevice) {
-        if (!eligible(device) || session != null) return
+        if (!eligible(device) || session != null || bluetooth.dialledIn(device)) return
         val owner = epoch
         waitingSince = now()
         if (blocked(device)) return
         holdScanning()
         offerWait = minOf(offerWait * 2, OFFER_WAIT_MAX_MS)
         val dial = {
-            status("Connecting to ${shown(device)}")
-            bluetooth.dial(device) { if (owner == epoch) unused(device) }
+            if (!bluetooth.dialledIn(device)) {
+                status("Connecting to ${shown(device)}")
+                bluetooth.dial(device) { if (owner == epoch) unused(device) }
+            }
         }
         if (cyclesLeft == 0 || bluetooth.renewing) return dial()
         status("Resetting connection to ${shown(device)}")
@@ -731,16 +757,17 @@ class SlipstreamService : Service() {
 
     private fun reset(device: BluetoothDevice, done: (Boolean) -> Unit) {
         // Cycling an ACL can drop an HFP call before AirPlay has any modes to check.
+        if (bluetooth.dialledIn(device)) return
         if (getSystemService(AudioManager::class.java).mode != AudioManager.MODE_NORMAL) {
             Log.i(TAG, "projection stage=rfcomm reset=deferred reason=audio_mode")
             return
         }
         resetting = device.address
         val owner = epoch
-        bluetooth.renew(device, { owner == epoch && session == null && eligible(device) }) { renewed ->
+        bluetooth.renew(device, { owner == epoch && session == null && eligible(device) && !bluetooth.dialledIn(device) }) { renewed ->
             if (owner != epoch || session != null || !eligible(device)) return@renew
             if (!renewed) resetting = null
-            done(renewed)
+            if (!bluetooth.dialledIn(device)) done(renewed)
         }
     }
 
@@ -758,8 +785,7 @@ class SlipstreamService : Service() {
 
     /** [device] neither dialled in nor used the channel we dialled. */
     private fun unused(device: BluetoothDevice) {
-        if (session != null || !eligible(device) || bluetooth.dialledIn(device)) return
-        bluetooth.closeChannels()
+        if (session != null || !eligible(device) || !bluetooth.closeIdle(device)) return
         giveUpEarly(device.address)
         PhoneRemoteActivity.failed("Couldn't connect to ${shown(device)}")
         waitingSince = now()
@@ -785,8 +811,10 @@ class SlipstreamService : Service() {
     }
 
     private fun opened(socket: BluetoothSocket) {
-        if (refused(socket.remoteDevice) || bluetooth.hasSpare(socket.remoteDevice)) {
-            Bluetooth.closeQuietly(socket)
+        if (!bluetooth.awaitingOpen(socket)) return
+        if (refused(socket.remoteDevice)) {
+            bluetooth.close(socket)
+            changed()
         } else {
             bluetooth.listenTo(socket)
         }
@@ -795,6 +823,11 @@ class SlipstreamService : Service() {
     private fun accept(channel: IapChannel) {
         val socket = channel.socket
         if (!bluetooth.tracked(socket)) return
+        channel.inboundTiming?.let {
+            val dispatched = now()
+            Log.i(TAG, "iAP inbound dispatch address=${socket.remoteDevice.address} atMs=$dispatched " +
+                "firstByteToDispatchMs=${dispatched - it.firstByteAt} acceptToDispatchMs=${dispatched - it.acceptedAt}")
+        }
         if (session != null && socket.remoteDevice == sessionDevice) {
             Log.w(TAG, "${socket.remoteDevice} spoke on a second iAP channel; ignoring it")
             return
@@ -900,16 +933,38 @@ class SlipstreamService : Service() {
         val delay = maxOf(limit, wait)
         if (limit > wait) status("Trying ${shown(device)} again in ${(limit + 999) / 1000} s") else if (wait > 0) status(WAITING)
         cancelRelink()
-        val relink = Runnable {
-            pendingRelink = null
-            if (session != null || !eligible(device)) {
-                recoveringDevice = null
-                return@Runnable
+        val due = now() + delay
+        val inboundGraceUntil = due + InboundIapWindow.WAIT_MS
+        val relink = object : Runnable {
+            override fun run() {
+                if (pendingRelink !== this) return
+                if (session != null || !eligible(device)) {
+                    pendingRelink = null
+                    recoveringDevice = null
+                    return
+                }
+                // A relink was scheduled before the accessory opened its channel.
+                // Preserve that channel rather than counting or cycling an ACL.
+                val inbound = bluetooth.inboundWaitMs(device)
+                if (inbound != null) {
+                    val grace = inboundGraceUntil - now()
+                    if (grace > 0) {
+                        handler.postDelayed(this, minOf(inbound, grace))
+                    } else {
+                        // Repeated arrivals cannot hold this relink timer forever.
+                        // Continue the bounded recovery without cycling a live ACL.
+                        pendingRelink = null
+                        if (recoveringDevice == device) retryScreen(device, Reconnects.ScreenRetry(due), 1_000L)
+                        else changed()
+                    }
+                    return
+                }
+                pendingRelink = null
+                relinks.addLast(now())
+                status("Resetting connection to ${shown(device)}")
+                if (!bluetooth.isLinked(device) || recoveringDevice != device) relink(device)
+                if (recoveringDevice == device) retryScreen(device)
             }
-            relinks.addLast(now())
-            status("Resetting connection to ${shown(device)}")
-            if (!bluetooth.isLinked(device) || recoveringDevice != device) relink(device)
-            if (recoveringDevice == device) retryScreen(device)
         }
         pendingRelink = relink
         handler.postDelayed(relink, delay)

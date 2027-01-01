@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
@@ -47,6 +48,40 @@ class IapChannelTest {
         assertTrue(outbound.expire(IapHandshake.Phase.CONNECTING))
         assertFalse(outbound.connected())
         assertFalse(outbound.spoke())
+    }
+
+    @Test
+    fun inboundLeaseIncludesHandlerQueueDelayAndAllowsSlowValidFirstBytes() {
+        val inbound = InboundIapWindow(1_000L)
+        // The listener has registered ownership before service dispatch starts.
+        assertEquals(20_000L, inbound.waitMs(1_000L))
+        assertTrue(inbound.listen(4_000L))
+        assertEquals(9_000L, inbound.waitMs(12_000L))
+        assertFalse(inbound.expire(12_000L))
+        val timing = inbound.spoke(15_815L)
+        assertEquals(InboundIapTiming(1_000L, 4_000L, 15_815L), timing)
+        // An already queued spoken channel remains owned even if the speech timer fires.
+        assertFalse(inbound.expire(21_000L))
+        assertEquals(1_000L, inbound.waitMs(21_000L))
+        assertNull(inbound.spoke(21_001L))
+    }
+
+    @Test
+    fun expiredInboundNeverBlocksACompetingTimerOrAdmitsLateBytes() {
+        val unopened = InboundIapWindow(0)
+        assertNull(unopened.waitMs(20_000L))
+        assertTrue(unopened.expire(20_000L))
+        assertFalse(unopened.listen(20_001L))
+        val silent = InboundIapWindow(100L)
+        assertTrue(silent.listen(1_000L))
+        assertEquals(1L, silent.waitMs(20_099L))
+        // Even when a deadline callback is delayed by the service Handler,
+        // elapsed time already makes the channel ineligible for both waits and dispatch.
+        assertNull(silent.waitMs(20_100L))
+        assertNull(silent.spoke(20_100L))
+        assertTrue(silent.expire(20_101L))
+        assertNull(silent.waitMs(20_102L))
+        assertNull(silent.spoke(20_102L))
     }
 
     @Test

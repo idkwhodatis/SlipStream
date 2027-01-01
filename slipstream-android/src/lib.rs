@@ -415,6 +415,20 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startEncoder(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_aaContentState(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    generation: jlong,
+    producer: jlong,
+    ready: jboolean,
+) {
+    if let Some(ctl) = session(handle) {
+        ctl.aa_content_state(generation, producer, ready != 0);
+    }
+}
+
 /// One encoder output buffer.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(

@@ -131,6 +131,10 @@ object Native {
     @JvmStatic
     external fun startEncoder(handle: Long, generation: Long)
 
+    /** A relay producer generation begins (false) or submits its first AA picture (true). */
+    @JvmStatic
+    external fun aaContentState(handle: Long, generation: Long, producer: Long, ready: Boolean)
+
     @JvmStatic
     external fun pushFrame(
         handle: Long, generation: Long, buffer: ByteBuffer, offset: Int, size: Int, keyframe: Boolean,
