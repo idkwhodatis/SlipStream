@@ -250,6 +250,8 @@ object Shell {
 
     fun onPrimary(ssid: String): Boolean = withService(false) { it.onPrimary(ssid) }
 
+    fun primaryNetworkHandle(ssid: String): Long = withService(0L) { it.primaryNetworkHandle(ssid) }
+
     fun leavePrimary(ssid: String?) {
         withService(Unit) { it.leavePrimary(ssid) }
     }

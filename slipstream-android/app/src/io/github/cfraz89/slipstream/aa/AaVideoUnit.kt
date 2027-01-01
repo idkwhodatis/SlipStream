@@ -3,7 +3,7 @@ package io.github.cfraz89.slipstream.aa
 import java.nio.ByteBuffer
 
 /** A complete Annex B access unit. The caller must consume an assembled unit before the next fragment. */
-internal data class AaVideoUnit(val bytes: ByteArray, val offset: Int, val size: Int, val nals: Int) {
+internal data class AaVideoUnit(val bytes: ByteArray, val offset: Int, val size: Int, val nals: Int, val sourceTimestamp: ULong? = null) {
     val hasPicture get() = nals and PICTURE != 0
     val hasIdr get() = nals and IDR != 0
     val parameters get() = nals and PARAMETERS
@@ -126,7 +126,12 @@ internal class AaVideoAssembler(capacity: Int) {
             else -> return null
         }
         if (size - start > assembly.capacity() - MAX_HEADER) return null
-        return AaVideoUnit.inspect(bytes, start, size - start)
+        val unit = AaVideoUnit.inspect(bytes, start, size - start) ?: return null
+        // Only the normal DATA header unambiguously carries the source clock.
+        val timestamp = if (type == 0 && start == MAX_HEADER) {
+            ByteBuffer.wrap(bytes, AapMessage.TYPE_SIZE, Long.SIZE_BYTES).long.toULong()
+        } else null
+        return unit.copy(sourceTimestamp = timestamp)
     }
 
     companion object {

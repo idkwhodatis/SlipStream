@@ -379,7 +379,8 @@ class ScreenStream(
     /** Asks the shell server, which may be slow. */
     private fun logStats() {
         val memory = ActivityManager.MemoryInfo().also(context.getSystemService(ActivityManager::class.java)::getMemoryInfo)
-        val thermal = context.getSystemService(PowerManager::class.java).currentThermalStatus
+        val power = context.getSystemService(PowerManager::class.java)
+        val thermal = power.currentThermalStatus
         val cpu = cpuShare.take(Process.getElapsedCpuTime(), SystemClock.elapsedRealtime())
         val cpuText = cpu?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "n/a"
         val frames = stats.take(SystemClock.uptimeMillis())
@@ -389,7 +390,7 @@ class ScreenStream(
             "Stream: $frames; ${Shell.workload() ?: "no shell display"}; " +
                 "$decoder thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
                 (if (memory.lowMemory) ", low" else "") +
-                "; appCpuCorePct=$cpuText; $stages",
+                "; interactive=${power.isInteractive}; appCpuCorePct=$cpuText; $stages",
         )
     }
 

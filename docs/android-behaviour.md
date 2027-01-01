@@ -603,6 +603,43 @@ The process restart check does not exercise a phone reboot.
   responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
   A timed-out advisory request still waiting to be serialized is discarded; control and
   fire-and-forget requests retain their ordering.
+- [x] Screen ownership assertions are single-flight with a three-second deadline;
+  the accessory command loop continues to acknowledge events while waiting. A newer
+  resource transaction invalidates a stale response, and screen ownership epochs
+  prevent an old refresh from surviving a rapid loss/return. A returned screen
+  requests a fresh reference. This is local state reconciliation, not proof of
+  the receiver's presentation. [airplay tests]
+- [x] AutoKit periodic configured IDR is opportunistic after 15 s of monotonic time
+  since the last configured local admission, only with active screen ownership,
+  a synced reference and a short queue. At most two attempts per admission window,
+  at least three seconds apart; the shared refresh budget also applies. No periodic
+  timeout alone causes a disconnect. Receiver-requested repair accounting excludes
+  overlapping periodic refreshes. [airplay tests]
+- [x] Wi-Fi candidates use ordered callback snapshots and exact primary network
+  handle proof, not synchronous property lookups inside callbacks. Successful
+  binding must match the candidate handle. Stale callback generations cannot
+  complete the join. If primary proof is unavailable, use the bounded existing
+  local-only fallback; no direct reconnect solely on a scan abort. A 15 s Wi-Fi
+  health sample shows network handle, bound state, signal, frequency, link speed
+  and display interactive state; API 34+ low-latency locks do not guarantee
+  screen-off radio power-save suppression. [WifiCandidateTest]
+- [x] HID reports reconcile sustained desired and FIFO-admitted keys across
+  devices; a dropped release retries when capacity returns, even if no more
+  reports arrive. Rotary and pad pulses are atomic per report and not replayed.
+  Distinct raw keys mapped to one AA action remain mapping-specific. [HID tests]
+- [x] AA diagnostics count complete picture access units before decoder filtering,
+  picture submissions and outputs, decoder/source epochs, unsigned raw AAP
+  timestamp-delta range and missing/duplicate ticks. These are not wall-clock
+  units or proof of displayed pixels. Audio diagnostics report per-stream
+  feedback sample-rate extrema and local RTP packets prepared/submitted/dropped;
+  do not infer receiver delivery or change audio resampling. [AaVideoUnitTest]
+- [ ] **Parked, diagnostics acceptance** Compare physical display on/off and the
+  AA picture input, submission and output counters. Switch screen ownership away
+  and back while music is playing, verifying actual visible recovery and no
+  unwanted seizure. Compare screen TCP progress and Wi-Fi health for the same
+  session. A controller key/pad return must not remain held; verify native
+  whole-card focus independently rather than interpreting a successful local send
+  as an AA UI selection.
 - [x] Advisory feedback still polls every second. Report successful local request-to-response count/min/max/mean
   every 10 s, measured at response receipt (not actor wakeup or TCP RTT), immediately
   on the first reply, stream identity changes, slow replies
@@ -634,7 +671,10 @@ The process restart check does not exercise a phone reboot.
 [AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
 [VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
 [Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
-[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/22d96394bf0213c1a660134150f86e2d6e78a3ff/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/d5f896ed7ff08ab341196c7303df76612cc1291f/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
 [logcat tests]: ../slipstream-android/src/logcat.rs
+[WifiCandidateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/WifiCandidateTest.kt
+[airplay tests]: ../libslipstream/src/airplay.rs
+[HID tests]: ../libslipstream/src/hid.rs
 
 [EncoderTeardownTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/EncoderTeardownTest.kt

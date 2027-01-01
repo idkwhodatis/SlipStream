@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: idkwhodatis/CatPlay
-          ref: 22d96394bf0213c1a660134150f86e2d6e78a3ff
+          ref: d5f896ed7ff08ab341196c7303df76612cc1291f
           persist-credentials: false
       - name: Test receiver metadata, UI commands and H.264 framing
         run: |

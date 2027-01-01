@@ -436,6 +436,70 @@ impl Refresh {
     }
 }
 
+/// Opportunistic resync for AutoKit receivers that have lost decoder state
+/// without asking for a keyframe. A nominal 10s GOP can exceed 15s at low
+/// cadence. Keep this separate from demand-driven recovery: periodic expiry
+/// alone never constitutes a receiver fault.
+#[derive(Default)]
+struct PeriodicRefresh {
+    last_configured: Duration,
+    attempted: Option<Duration>,
+    attempts: u8,
+}
+
+impl PeriodicRefresh {
+    const INTERVAL: Duration = Duration::from_secs(15);
+    const RETRY: Duration = Duration::from_secs(3);
+    const MAX_ATTEMPTS: u8 = 2;
+
+    fn due(&self, now: Duration, active: bool, queued: usize) -> bool {
+        active && queued <= 1
+            && now.saturating_sub(self.last_configured) >= Self::INTERVAL
+            && self.attempts < Self::MAX_ATTEMPTS
+            && self.attempted.is_none_or(|last| now.saturating_sub(last) >= Self::RETRY)
+    }
+
+    fn attempted(&mut self, now: Duration) {
+        self.attempted = Some(now);
+        self.attempts += 1;
+    }
+
+    fn configured(&mut self, now: Duration) {
+        *self = Self { last_configured: now, ..Self::default() };
+    }
+
+    // Even an overlapping remote request may be satisfied by the periodic IDR.
+    // Conservatively do not use that admission as evidence of receiver rejection.
+    fn outstanding(&self) -> bool {
+        self.attempted.is_some()
+    }
+}
+
+/// Attribute only configured admissions requested by the receiver, not a
+/// periodic/local refresh or an admission from an obsolete ownership epoch.
+#[derive(Default)]
+struct RemoteRefresh {
+    pending: bool,
+    inflight: bool,
+    last_configured: u64,
+}
+
+impl RemoteRefresh {
+    fn requested(&mut self) { self.pending = true; }
+
+    fn sent(&mut self) {
+        self.inflight |= self.pending;
+    }
+
+    fn configured(&mut self, frame: u64, periodic: bool, synced: bool) {
+        if self.inflight && !periodic && synced {
+            self.last_configured = frame;
+        }
+        self.pending = false;
+        self.inflight = false;
+    }
+}
+
 /// Distinguish requests for a new reference from a receiver repeatedly rejecting fresh IDRs.
 #[derive(Default)]
 struct ReceiverSync {
@@ -744,7 +808,8 @@ async fn project(
     let (main_audio_tx, main_audio_rx) = mpsc::channel(1);
     let (interruption_tx, interruption_rx) = mpsc::unbounded_channel();
     let auto_kit = settings.borrow().auto_kit;
-    let (refresh_tx, mut refresh_rx) = mpsc::channel(1);
+    let (refresh_tx, mut refresh_rx) = watch::channel(None);
+    let (ownership_tx, ownership_rx) = watch::channel(ScreenOwnership::new(modes));
     let (force_tx, mut force_rx) = mpsc::channel(1);
     let (modes_tx, mut modes_rx) = watch::channel(modes);
     let (restart_tx, mut restart_rx) = mpsc::channel(1);
@@ -756,7 +821,7 @@ async fn project(
         main_audio_rx,
         interruption_tx,
         AccessoryInputs {
-            touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx,
+            touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx, ownership_tx,
             reopen_screen, restart_tx, screen_reopened: screen_reopened.clone(),
         },
         refresh_tx,
@@ -798,6 +863,7 @@ async fn project(
 
     let mut restarted = false;
     let mut report_reopened: Option<(i64, tokio::time::Instant)> = None;
+    let mut video_ownership = *ownership_rx.borrow();
     loop {
         let result = async {
             let mut health = VideoHealth::default();
@@ -820,7 +886,8 @@ async fn project(
 
             let mut pending = first_frame.take();
             let mut receiver_sync = ReceiverSync::default();
-            let mut last_configured = 0;
+            let mut remote = RemoteRefresh::default();
+            let mut periodic = PeriodicRefresh::default();
             loop {
                 if report_reopened.is_some_and(|(id, _)| reopen_state.borrow().map(|r| r.id) != Some(id)) {
                     report_reopened = None;
@@ -876,16 +943,36 @@ async fn project(
                 }
                 let queued = screen_guard.queue_len();
                 let remote_requested = force_rx.try_recv().is_ok();
-                let requested = refresh_rx.try_recv().is_ok() || remote_requested;
+                let ownership = *ownership_rx.borrow();
+                let returned = ownership != video_ownership && ownership.controller;
+                if ownership != video_ownership {
+                    video_ownership = ownership;
+                    refresh.pending = false;
+                    receiver_sync = ReceiverSync::default();
+                    remote = RemoteRefresh::default();
+                    periodic.configured(clock.elapsed());
+                    if returned {
+                        // Discard buffered pictures from the previous ownership epoch; a
+                        // new reference will be requested through the common refresh budget.
+                        health.lose_reference();
+                        for _ in 0..4 {
+                            if video_rx.try_recv().is_err() { break; }
+                        }
+                        refresh.pending = true;
+                    }
+                }
+                let requested = take_refresh(&mut refresh_rx, ownership) || remote_requested;
                 if remote_requested {
                     if relay_progress.is_some()
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
                     {
-                        if receiver_sync.requested(clock.elapsed(), last_configured) {
+                        remote.requested();
+                        if receiver_sync.requested(clock.elapsed(), remote.last_configured) {
                             return Err(ScreenFault::ReceiverSync.into());
                         }
                     } else {
                         receiver_sync = ReceiverSync::default();
+                        remote = RemoteRefresh::default();
                     }
                 }
                 let gap = now.duration_since(last_progress) >= Duration::from_secs(2);
@@ -893,14 +980,32 @@ async fn project(
                     tracing::warn!(queued, gap, "Screen reference lost");
                     health.lose_reference();
                 }
-                let send = can_send(queued, health.synced, configured);
+                let send = !returned && can_send(queued, health.synced, configured);
                 refresh.pending |= requested || !send;
-                if !(send && configured) && refresh.due(clock.elapsed(), queued, false) {
+                let elapsed = clock.elapsed();
+                let periodic_due = !refresh.pending && !remote.inflight && health.synced
+                    && periodic.due(elapsed, auto_kit && ownership.controller
+                        && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()), queued);
+                if !(send && configured) && refresh.due(elapsed, queued, periodic_due) {
+                    if periodic_due {
+                        // Count even a failed enqueue against the bounded periodic budget,
+                        // rather than repeatedly probing a busy encoder every frame.
+                        periodic.attempted(elapsed);
+                    }
                     if keyframe_tx.try_send(()).is_ok() {
                         forced += 1;
-                    } else {
+                        if periodic_due {
+                            tracing::info!(epoch = ownership.epoch, "Periodic configured IDR requested");
+                        } else {
+                            remote.sent();
+                        }
+                    } else if !periodic_due {
                         refresh.pending = true;
                     }
+                } else if periodic_due {
+                    // The shared cooldown may deny this opportunistic request. Do not
+                    // let its pending bit turn into a demand-driven request next frame.
+                    refresh.pending = false;
                 }
                 if !send {
                     dropped_full += 1;
@@ -946,7 +1051,8 @@ async fn project(
                     min_lead = min_lead.min(pts_instant.saturating_duration_since(last_progress));
                     frames_sent += 1;
                     if configured {
-                        last_configured = frames_sent;
+                        remote.configured(frames_sent, periodic.outstanding(), health.synced);
+                        periodic.configured(clock.elapsed());
                         refresh.pending = false;
                         tracing::info!(frames_sent, queued, "Configured keyframe queued");
                     }
@@ -1057,7 +1163,7 @@ async fn project(
                 loop {
                     await_screen_resources(&mut modes_rx, &mut recovery_settings, &mut video_rx).await?;
                     let _ = force_rx.try_recv();
-                    let _ = refresh_rx.try_recv();
+                    let _ = refresh_rx.borrow_and_update();
                     for _ in 0..4 {
                         if video_rx.try_recv().is_err() { break; }
                     }
@@ -1279,32 +1385,126 @@ fn take_screen(modes: &mut ResourceController) {
     }
 }
 
-async fn assert_requested_screen(tx: &AirPlayTransmitterProxyRef, modes: &mut ResourceController) -> bool {
-    let mut proposed = *modes;
-    take_screen(&mut proposed);
-    if proposed.screen.entity() != EntityEnum::Controller {
-        tracing::warn!("Screen unavailable for projection");
-        return false;
+/// Every transition is published, including a transient loss and return that a
+/// watch receiver might otherwise coalesce into the original ownership value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenOwnership {
+    epoch: u64,
+    controller: bool,
+    state: ResourceState,
+}
+
+impl ScreenOwnership {
+    fn new(modes: ResourceController) -> Self {
+        Self { epoch: 0, controller: modes.screen.entity() == EntityEnum::Controller, state: modes.screen.state() }
     }
-    if let Err(e) = tx.assert_modes(proposed.serialize_to_state()).await {
-        tracing::warn!(?e, "Couldn't take the screen back");
-        return false;
+
+    fn publish(tx: &watch::Sender<Self>, modes: ResourceController) {
+        tx.send_if_modified(|current| {
+            let next = Self::new(modes);
+            if next.state == current.state { return false; }
+            *current = Self { epoch: current.epoch.wrapping_add(1), ..next };
+            true
+        });
     }
-    tracing::info!(before = ?modes.screen.state(), after = ?proposed.screen.state(),
-        audio = ?proposed.main_audio.state(), "Screen ownership assertion acknowledged");
-    *modes = proposed;
-    true
+}
+
+fn take_refresh(rx: &mut watch::Receiver<Option<u64>>, ownership: ScreenOwnership) -> bool {
+    rx.has_changed().unwrap_or(false)
+        && *rx.borrow_and_update() == Some(ownership.epoch)
+        && ownership.controller
 }
 
 fn refresh_projection(
-    refresh: &mpsc::Sender<()>,
-    modes: &ResourceController,
+    refresh: &watch::Sender<Option<u64>>,
+    ownership: ScreenOwnership,
     settings: BridgeSettings,
     reason: &'static str,
 ) {
-    if settings.auto_kit && modes.screen.entity() == EntityEnum::Controller && refresh.try_send(()).is_ok() {
-        tracing::info!(reason, "Requested projection keyframe with codec configuration");
+    if settings.auto_kit && ownership.controller {
+        refresh.send_replace(Some(ownership.epoch));
+        tracing::info!(reason, epoch = ownership.epoch, "Requested projection keyframe with codec configuration");
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenIntent {
+    RequestUi,
+    Refresh,
+    Reopen(i64),
+    AutoVoice,
+    Voice,
+}
+
+/// A screen assertion has a single immutable snapshot. Accessory events must
+/// continue to be read and acknowledged while the outgoing RTSP response is
+/// pending. A conflicting later transaction invalidates this snapshot even if
+/// the resource returned to its original value before the response arrived.
+struct ScreenAssertion {
+    revision: u64,
+    proposed: ResourceController,
+    intent: ScreenIntent,
+    polled: bool,
+    reply: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+}
+
+impl ScreenAssertion {
+    fn begin(tx: AirPlayTransmitterProxyRef, modes: ResourceController, revision: u64, intent: ScreenIntent) -> Option<Self> {
+        let mut proposed = modes;
+        take_screen(&mut proposed);
+        if proposed.screen.entity() != EntityEnum::Controller {
+            tracing::warn!("Screen unavailable for projection");
+            return None;
+        }
+        let reply = Box::pin(async move {
+            match tokio::time::timeout(Duration::from_secs(3), tx.assert_modes(proposed.serialize_to_state())).await {
+                Ok(Ok(())) => true,
+                result => {
+                    tracing::warn!(?result, "Screen ownership assertion failed");
+                    false
+                }
+            }
+        });
+        Some(Self { revision, proposed, intent, polled: false, reply })
+    }
+}
+
+async fn poll_screen_assertion(assertion: &mut Option<ScreenAssertion>, revision: u64) -> bool {
+    match assertion.as_mut() {
+        Some(pending) => {
+            // If a newer event arrived before the future was first polled, do
+            // not serialize an already obsolete ModesChanged request at all.
+            if !pending.polled && pending.revision != revision { return false; }
+            pending.polled = true;
+            pending.reply.as_mut().await
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Non-AutoKit peers historically request their own UI even when the Linux
+/// producer has no phone-idle signal. The ResourceManager still enforces its
+/// advertised priority/borrow constraints. AutoKit recovery also honors phone
+/// and audio interruptions.
+fn screen_assertion_allowed(modes: &ResourceController, settings: BridgeSettings) -> bool {
+    !settings.auto_kit || projection_available(modes, settings)
+}
+
+fn commit_screen_assertion(
+    modes: &mut ResourceController,
+    proposed: ResourceController,
+    started: u64,
+    current: u64,
+    accepted: bool,
+    settings: BridgeSettings,
+) -> bool {
+    if !accepted || started != current || !screen_assertion_allowed(modes, settings) {
+        return false;
+    }
+    // All resources in the snapshot are current; never overwrite a newer
+    // accessory transaction with the state from a delayed acknowledgment.
+    *modes = proposed;
+    true
 }
 
 fn can_listen(modes: &ResourceController, settings: BridgeSettings) -> bool {
@@ -1472,9 +1672,18 @@ struct AccessoryInputs {
     resync: Arc<tokio::sync::Notify>,
     modes_tx: watch::Sender<ResourceController>,
     force_tx: mpsc::Sender<()>,
+    ownership_tx: watch::Sender<ScreenOwnership>,
     reopen_screen: watch::Receiver<Option<ManualScreenRequest>>,
     restart_tx: mpsc::Sender<ScreenFault>,
     screen_reopened: Option<ScreenReopened>,
+}
+
+fn send_voice_tap(key_tx: &Option<mpsc::Sender<crate::hid::KeyEvent>>, held: &crate::hid::HeldKeys) {
+    if let Some(keys) = key_tx
+        && !held.pulse(keys, vec![crate::hid::voice_assist(true), crate::hid::voice_assist(false)])
+    {
+        tracing::warn!("Voice tap dropped, input queue full");
+    }
 }
 
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
@@ -1486,13 +1695,13 @@ async fn handle_accessory_commands(
     mut main_audio: mpsc::Receiver<MainAudio>,
     interruptions: mpsc::UnboundedSender<Interruption>,
     inputs: AccessoryInputs,
-    refresh_tx: mpsc::Sender<()>,
+    refresh_tx: watch::Sender<Option<u64>>,
     night: watch::Sender<Option<bool>>,
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
 ) {
     let AccessoryInputs {
-        touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx,
+        touch_tx, key_tx, settings, microphone, resync, modes_tx, force_tx, ownership_tx,
         mut reopen_screen, restart_tx, screen_reopened,
     } = inputs;
     let mut screens: std::collections::HashMap<_, _> = tx.info_cached().hid_devices.iter()
@@ -1502,6 +1711,7 @@ async fn handle_accessory_commands(
     let mut navigation_logs = 24;
     let mut adapter_voice = VoiceButton::default();
     let mut voice_down = false;
+    let mut held = crate::hid::HeldKeys::default();
     let mut voice_screen_taken = false;
     let mut switchgear = crate::hid::devices(
         tx.info_cached()
@@ -1523,18 +1733,98 @@ async fn handle_accessory_commands(
     let mut last_check: Option<std::time::Instant> = None;
     let mut audio_taken = false;
     let mut last_resync: Option<std::time::Instant> = None;
+    let mut revision = 0u64;
+    let mut assertion: Option<ScreenAssertion> = None;
+    let mut queued_ui: Option<u64> = None;
+    let mut queued_voice: Option<(u64, ScreenIntent)> = None;
+    let mut voice_return_held = false;
     loop {
         modes_tx.send_if_modified(|current| {
             let changed = *current != modes;
             *current = modes;
             changed
         });
+        ScreenOwnership::publish(&ownership_tx, modes);
+        let assertion_idle = assertion.is_none();
         let mut cmd = tokio::select! {
+            // Poll the outbound transaction independently of incoming event
+            // commands, including iAP2 and subsequent ChangeModes requests.
+            result = poll_screen_assertion(&mut assertion, revision) => {
+                let pending = assertion.take().expect("polled assertion");
+                let revision_before_commit = revision;
+                let authorized = !matches!(pending.intent, ScreenIntent::Reopen(id) if reopen_screen.borrow().map(|r| r.id) != Some(id));
+                let reclaimed = commit_screen_assertion(&mut modes, pending.proposed, pending.revision, revision, result && authorized, *settings.borrow());
+                if reclaimed {
+                    revision = revision.wrapping_add(1);
+                    ScreenOwnership::publish(&ownership_tx, modes);
+                    modes_tx.send_replace(modes);
+                    tracing::info!(epoch = ownership_tx.borrow().epoch, "Screen ownership assertion acknowledged");
+                } else {
+                    tracing::info!(started = pending.revision, revision, "Screen ownership assertion not committed");
+                }
+                let current = *settings.borrow();
+                if let ScreenIntent::Reopen(id) = pending.intent {
+                    if reopen_screen.borrow().map(|r| r.id) == Some(id) {
+                        if !projection_available(&modes, current) || pending.revision != revision && !reclaimed {
+                            if let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::Declined); }
+                        } else {
+                            let request = if reclaimed { ScreenFault::Manual { id } } else { ScreenFault::ManualFallback { id } };
+                            if restart_tx.try_send(request).is_err()
+                                && let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::Declined); }
+                        }
+                    }
+                } else if reclaimed {
+                    refresh_tx.send_replace(Some(ownership_tx.borrow().epoch));
+                    match pending.intent {
+                        ScreenIntent::Refresh if recovery_allowed(&modes, current)
+                            && modes.main_audio.entity() == EntityEnum::Controller => {
+                            let _ = interruptions.send(Interruption::RefreshMedia);
+                        }
+                        ScreenIntent::RequestUi if audio_taken && recovery_allowed(&modes, current) => {
+                            audio_taken = false;
+                            let _ = interruptions.send(Interruption::ProjectionVisible);
+                        }
+                        ScreenIntent::AutoVoice => send_voice_tap(&key_tx, &held),
+                        ScreenIntent::Voice => voice_screen_taken = voice_return_held,
+                        _ => {}
+                    }
+                }
+                // A newer explicit request can wait for the single in-flight
+                // assertion, but never retry a stale assertion on its own.
+                let next_ui = queued_ui.take().filter(|generation| *generation == revision_before_commit);
+                let next_voice = queued_voice.take().filter(|(generation, _)| *generation == revision_before_commit).map(|(_, intent)| intent);
+                if screen_assertion_allowed(&modes, current) {
+                    if modes.screen.entity() == EntityEnum::Controller {
+                        if next_ui.is_some() {
+                            refresh_tx.send_replace(Some(ownership_tx.borrow().epoch));
+                            if audio_taken && recovery_allowed(&modes, current) {
+                                audio_taken = false;
+                                let _ = interruptions.send(Interruption::ProjectionVisible);
+                            }
+                        }
+                        match next_voice {
+                            Some(ScreenIntent::AutoVoice) => send_voice_tap(&key_tx, &held),
+                            Some(ScreenIntent::Voice) => voice_screen_taken = voice_return_held,
+                            _ => {}
+                        }
+                    } else if let Some(intent) = next_voice.or_else(|| next_ui.map(|_| ScreenIntent::RequestUi)) {
+                        if next_voice.is_some() && next_ui.is_some() { queued_ui = Some(revision); }
+                        assertion = ScreenAssertion::begin(tx.clone(), modes, revision, intent);
+                    }
+                }
+                continue;
+            }
+            // Wait on capacity independently of reports. This future is cancelled
+            // when any other event wins; a new iteration computes the latest edge.
+            () = async { held.retry(key_tx.as_ref().expect("guarded key channel")).await },
+                if held.next().is_some() && key_tx.as_ref().is_some_and(|tx| !tx.is_closed()) => {
+                continue;
+            }
             cmd = tx.pop_command() => match cmd {
                 Some(cmd) => cmd,
                 None => break,
             },
-            Ok(()) = reopen_screen.changed() => {
+            Ok(()) = reopen_screen.changed(), if assertion_idle => {
                 let Some(request) = *reopen_screen.borrow_and_update() else { continue };
                 let id = request.id;
                 let current = *settings.borrow();
@@ -1551,28 +1841,12 @@ async fn handle_accessory_commands(
                     }
                     continue;
                 }
-                let reclaimed = tokio::time::timeout(Duration::from_secs(3), assert_requested_screen(&tx, &mut modes))
-                    .await.unwrap_or(false);
-                modes_tx.send_replace(modes);
-                if reopen_screen.borrow().map(|r| r.id) != Some(id) {
-                    continue;
-                }
-                if !projection_available(&modes, *settings.borrow()) {
-                    if let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::Declined); }
-                    continue;
-                }
-                let request = if reclaimed {
-                    ScreenFault::Manual { id }
-                } else {
-                    ScreenFault::ManualFallback { id }
-                };
-                if restart_tx.try_send(request).is_err() {
-                    tracing::warn!(id, "Screen recovery request not queued");
-                    if let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::Declined); }
-                }
+                assertion = ScreenAssertion::begin(tx.clone(), modes, revision, ScreenIntent::Reopen(id));
+                if assertion.is_none() && restart_tx.try_send(ScreenFault::ManualFallback { id }).is_err()
+                    && let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::Declined); }
                 continue;
             }
-            () = resync.notified() => {
+            () = resync.notified(), if assertion_idle => {
                 let current = *settings.borrow();
                 if !manual_refresh_allowed(&modes, current)
                     || last_resync.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -1582,22 +1856,14 @@ async fn handle_accessory_commands(
                 }
                 last_resync = Some(std::time::Instant::now());
                 // Explicit Refresh A/V can reclaim the UI just as RequestUI does.
-                if !assert_requested_screen(&tx, &mut modes).await {
-                    tracing::warn!("Manual refresh could not reclaim the screen");
-                    continue;
-                }
-                refresh_projection(&refresh_tx, &modes, current, "manual refresh");
-                let audio = recovery_allowed(&modes, current)
-                    && modes.main_audio.entity() == EntityEnum::Controller;
-                tracing::info!(audio, "Manual projection refresh");
-                if audio {
-                    let _ = interruptions.send(Interruption::RefreshMedia);
-                }
+                assertion = ScreenAssertion::begin(tx.clone(), modes, revision, ScreenIntent::Refresh);
                 continue;
             }
-            Some(request) = main_audio.recv() => {
+            Some(request) = main_audio.recv(), if assertion_idle => {
                 let current = *settings.borrow();
+                let prior = modes;
                 change_main_audio(&tx, &mut modes, &mut lent, request, current).await;
+                if modes != prior { revision = revision.wrapping_add(1); }
                 continue;
             }
         };
@@ -1612,6 +1878,8 @@ async fn handle_accessory_commands(
                     .and_then(|r| r.transfer_priority);
                 let resp = reconcile_accessory_modes(&mut modes, change);
                 let accepted = !resp.is_error();
+                if accepted { revision = revision.wrapping_add(1); }
+                ScreenOwnership::publish(&ownership_tx, modes);
                 tracing::info!(resources = ?change.resources, accepted, "Accessory resource transaction");
                 modes_tx.send_replace(modes);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
@@ -1621,7 +1889,7 @@ async fn handle_accessory_commands(
                     from_audio = ?before, to_audio = ?modes.main_audio.state(), call = ?modes.phone_call,
                     speech = ?modes.speech, navigation = ?modes.turn_by_turn, "Accessory modes");
                 if screen != EntityEnum::Controller && modes.screen.entity() == EntityEnum::Controller {
-                    let _ = refresh_tx.try_send(());
+                    refresh_tx.send_replace(Some(ownership_tx.borrow().epoch));
                 }
                 if !can_listen(&modes, *settings.borrow()) || modes.main_audio.entity() != EntityEnum::Controller {
                     microphone.interrupt("accessory ownership");
@@ -1649,7 +1917,7 @@ async fn handle_accessory_commands(
                 let changed = update_night(&night, mode);
                 cmd.respond_ok();
                 if changed {
-                    refresh_projection(&refresh_tx, &modes, *settings.borrow(), "day/night");
+                    refresh_projection(&refresh_tx, *ownership_tx.borrow(), *settings.borrow(), "day/night");
                 }
             }
             Command::ForceKeyFrame(_) => {
@@ -1660,7 +1928,8 @@ async fn handle_accessory_commands(
                 let id = r.uuid.to_ascii_lowercase();
                 let report = r.hid_report.as_ref();
                 if let Some(device) = switchgear.get_mut(&id) {
-                    let keys = device.decode_at(report, settings.borrow().pad_step);
+                    let mut pulses = Vec::new();
+                    let keys = device.decode_report(report, settings.borrow().pad_step, &mut pulses);
                     if keys.iter().any(|key| matches!(key.code, 4 | 231)) {
                         tracing::info!(?keys, "HID Back/Voice");
                     }
@@ -1670,17 +1939,12 @@ async fn handle_accessory_commands(
                         navigation_logs -= 1;
                         tracing::info!(source, bytes = report.len(), ?keys, "HID navigation");
                     }
-                    if let Some(key_tx) = &key_tx
-                        && !keys.is_empty()
-                    {
-                        // Enqueue a complete set of taps so congestion cannot split a down/up pair.
-                        if let Ok(slots) = key_tx.try_reserve_many(keys.len()) {
-                            for (slot, key) in slots.zip(keys) {
-                                slot.send(key);
-                            }
-                        } else if navigation_logs > 0 {
+                    if let Some(key_tx) = &key_tx {
+                        held.update(&switchgear, voice_down);
+                        held.flush(key_tx);
+                        if !held.pulse(key_tx, pulses) && navigation_logs > 0 {
                             navigation_logs -= 1;
-                            tracing::warn!("Switchgear queue full, dropped a report");
+                            tracing::warn!("Switchgear queue full, dropped ephemeral pulses");
                         }
                     }
                 } else if let Some(touching) = screens.get_mut(&id) {
@@ -1716,34 +1980,40 @@ async fn handle_accessory_commands(
                     cmd.respond_ok();
                     if trigger {
                         if modes.screen.entity() != EntityEnum::Controller {
-                            if !assert_requested_screen(&tx, &mut modes).await {
-                                continue;
+                            if projection_available(&modes, *settings.borrow()) {
+                                if assertion.is_none() {
+                                    assertion = ScreenAssertion::begin(tx.clone(), modes, revision, ScreenIntent::AutoVoice);
+                                } else { queued_voice = Some((revision, ScreenIntent::AutoVoice)); }
                             }
-                            refresh_projection(&refresh_tx, &modes, *settings.borrow(), "voice return");
-                        }
-                        if let Some(keys) = &key_tx {
-                            if let Ok(slots) = keys.try_reserve_many(2) {
-                                for (slot, edge) in slots.zip([true, false]) {
-                                    slot.send(crate::hid::voice_assist(edge));
-                                }
-                            } else {
-                                tracing::warn!("Voice tap dropped, input queue full");
-                            }
-                        }
+                        } else { send_voice_tap(&key_tx, &held); }
                     }
                     continue;
                 }
                 // From the accessory's UI: a press brings CarPlay back, holding also opens the assistant.
                 if modes.screen.entity() != EntityEnum::Controller {
                     cmd.respond_ok();
-                    voice_screen_taken = assert_requested_screen(&tx, &mut modes).await;
+                    if !down && voice_down {
+                        voice_down = false;
+                        if let Some(key_tx) = &key_tx {
+                            held.update(&switchgear, voice_down);
+                            held.flush(key_tx);
+                        }
+                    }
+                    voice_return_held = down;
+                    if down && screen_assertion_allowed(&modes, *settings.borrow()) {
+                        if assertion.is_none() {
+                            assertion = ScreenAssertion::begin(tx.clone(), modes, revision, ScreenIntent::Voice);
+                        } else if assertion.as_ref().is_some_and(|pending| pending.intent != ScreenIntent::Voice || pending.revision != revision) {
+                            queued_voice = Some((revision, ScreenIntent::Voice));
+                        }
+                    }
+                    if !down && matches!(queued_voice, Some((_, ScreenIntent::Voice))) { queued_voice = None; }
                     continue;
                 }
                 if voice_screen_taken {
                     if matches!(siri.siri_action, SiriAction::ButtonDown)
                         && let Some(key_tx) = &key_tx {
-                            let _ = key_tx.try_send(crate::hid::assist(true));
-                            let _ = key_tx.try_send(crate::hid::assist(false));
+                            let _ = held.pulse(key_tx, vec![crate::hid::assist(true), crate::hid::assist(false)]);
                         }
                     if matches!(siri.siri_action, SiriAction::ButtonUp) {
                         voice_screen_taken = false;
@@ -1754,7 +2024,8 @@ async fn handle_accessory_commands(
                 if down != voice_down {
                     voice_down = down;
                     if let Some(key_tx) = &key_tx {
-                        let _ = key_tx.try_send(crate::hid::voice_assist(down));
+                        held.update(&switchgear, voice_down);
+                        held.flush(key_tx);
                     }
                 }
                 cmd.respond_ok();
@@ -1762,12 +2033,11 @@ async fn handle_accessory_commands(
             Command::RequestUI(_) => {
                 tracing::info!(screen = ?modes.screen.entity(), "Accessory asked for CarPlay back");
                 cmd.respond_ok();
-                if assert_requested_screen(&tx, &mut modes).await {
-                    let current = *settings.borrow();
-                    let _ = refresh_tx.try_send(());
-                    if audio_taken && recovery_allowed(&modes, current) {
-                        audio_taken = false;
-                        let _ = interruptions.send(Interruption::ProjectionVisible);
+                if screen_assertion_allowed(&modes, *settings.borrow()) {
+                    if assertion.is_none() {
+                        assertion = ScreenAssertion::begin(tx.clone(), modes, revision, ScreenIntent::RequestUi);
+                    } else if assertion.as_ref().is_some_and(|pending| pending.revision != revision || pending.intent != ScreenIntent::RequestUi) {
+                        queued_ui = Some(revision);
                     }
                 }
             }
@@ -1975,16 +2245,88 @@ mod tests {
     fn projection_refresh_is_coalesced_and_requires_the_autokit_screen() {
         let mut modes = ResourceController::default();
         let active = BridgeSettings { auto_kit: true, ..Default::default() };
-        let (tx, mut rx) = mpsc::channel(1);
-        refresh_projection(&tx, &modes, BridgeSettings::default(), "other device");
-        assert!(rx.try_recv().is_err());
-        refresh_projection(&tx, &modes, active, "day/night");
-        refresh_projection(&tx, &modes, active, "RequestUI");
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_err());
+        let (tx, mut rx) = watch::channel(None);
+        let (owner, observed) = watch::channel(ScreenOwnership::new(modes));
+        let initial = *observed.borrow();
+        refresh_projection(&tx, initial, BridgeSettings::default(), "other device");
+        assert!(!take_refresh(&mut rx, initial));
+        refresh_projection(&tx, initial, active, "day/night");
+        refresh_projection(&tx, initial, active, "RequestUI");
+        assert!(take_refresh(&mut rx, initial));
+        assert!(!take_refresh(&mut rx, initial));
+        refresh_projection(&tx, initial, active, "stale");
         modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
-        refresh_projection(&tx, &modes, active, "day/night");
-        assert!(rx.try_recv().is_err());
+        ScreenOwnership::publish(&owner, modes);
+        take_screen(&mut modes);
+        ScreenOwnership::publish(&owner, modes);
+        let returned = *observed.borrow();
+        assert!(returned.controller);
+        assert_eq!(returned.epoch, initial.epoch + 2);
+        assert!(!take_refresh(&mut rx, returned));
+        refresh_projection(&tx, returned, active, "return");
+        assert!(take_refresh(&mut rx, returned));
+    }
+
+    #[tokio::test]
+    async fn pending_assertion_does_not_block_accessory_events_and_late_ack_is_stale() {
+        let mut modes = ResourceController {
+            screen: ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime),
+            ..Default::default()
+        };
+        let mut proposed = modes;
+        take_screen(&mut proposed);
+        let (ack, reply) = tokio::sync::oneshot::channel();
+        let mut pending = Some(ScreenAssertion {
+            revision: 7, proposed, intent: ScreenIntent::RequestUi, polled: true,
+            reply: Box::pin(async move { reply.await.unwrap_or(false) }),
+        });
+        let (events, mut incoming) = mpsc::channel(2);
+        events.send(8u64).await.unwrap();
+        events.send(9u64).await.unwrap();
+        let mut revision = 7;
+        for _ in 0..2 {
+            tokio::select! {
+                _ = poll_screen_assertion(&mut pending, revision) => panic!("no response yet"),
+                event = incoming.recv() => revision = event.unwrap(),
+            }
+        }
+        assert_eq!(revision, 9);
+        ack.send(true).unwrap();
+        assert!(poll_screen_assertion(&mut pending, revision).await);
+        let transaction = pending.take().unwrap();
+        let settings = BridgeSettings { auto_kit: true, phone_idle: true, ..Default::default() };
+        assert!(!commit_screen_assertion(&mut modes, transaction.proposed, transaction.revision, revision, true, settings));
+        assert_eq!(modes.screen.entity(), EntityEnum::Accessory);
+    }
+
+    #[tokio::test]
+    async fn obsolete_unpolled_assertion_never_reaches_transport() {
+        let modes = ResourceController::default();
+        let mut pending = Some(ScreenAssertion {
+            revision: 7, proposed: modes, intent: ScreenIntent::RequestUi, polled: false,
+            reply: Box::pin(async { panic!("obsolete request must not be serialized") }),
+        });
+        assert!(!poll_screen_assertion(&mut pending, 8).await);
+        assert!(!pending.unwrap().polled);
+        assert!(screen_assertion_allowed(&modes, BridgeSettings::default()), "desktop has no phone-idle signal");
+    }
+
+    #[test]
+    fn stale_screen_assertion_does_not_erase_newer_ownership_or_call() {
+        let mut modes = ResourceController {
+            screen: ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime),
+            ..Default::default()
+        };
+        let mut proposed = modes;
+        take_screen(&mut proposed);
+        let settings = BridgeSettings { phone_idle: true, auto_kit: true, ..Default::default() };
+        assert!(!commit_screen_assertion(&mut modes, proposed, 0, 2, true, settings));
+        assert_eq!(modes.screen.entity(), EntityEnum::Accessory);
+        modes.phone_call = EntityEnum::Accessory;
+        assert!(!commit_screen_assertion(&mut modes, proposed, 2, 2, true, settings));
+        modes.phone_call = EntityEnum::None;
+        assert!(commit_screen_assertion(&mut modes, proposed, 2, 2, true, settings));
+        assert_eq!(modes.screen.entity(), EntityEnum::Controller);
     }
 
     #[test]
@@ -2202,6 +2544,72 @@ mod tests {
         assert!(!refresh.due(Duration::from_millis(100), 0, true));
         assert!(!refresh.due(Duration::from_millis(500), 2, false));
         assert!(refresh.due(Duration::from_millis(501), 0, false));
+    }
+
+    #[test]
+    fn receiver_cycles_exclude_periodic_and_stale_epoch_admissions() {
+        let mut remote = RemoteRefresh::default();
+        let mut sync = ReceiverSync::default();
+        for frame in 1..=10 {
+            remote.requested();
+            remote.sent();
+            remote.configured(frame, true, true);
+            assert_eq!(remote.last_configured, 0);
+            assert!(!sync.requested(Duration::from_millis(frame * 500), remote.last_configured));
+        }
+        remote.requested();
+        remote.sent();
+        // The first fresh reference after a return may answer an old queued
+        // request; don't infer a rejected remote response from it.
+        remote.configured(11, false, false);
+        assert_eq!(remote.last_configured, 0);
+        for frame in 12..=19 {
+            remote.requested();
+            remote.sent();
+            remote.configured(frame, false, true);
+            assert_eq!(sync.requested(Duration::from_millis(frame * 500), remote.last_configured), frame == 19);
+        }
+    }
+
+    #[test]
+    fn periodic_refresh_is_wall_clock_not_frame_count_and_is_bounded() {
+        let mut periodic = PeriodicRefresh::default();
+        let mut shared = Refresh::default();
+        let mut requested = vec![];
+        // Simulate steady 20 fps with no receiver response. After two requests,
+        // periodic expiry alone cannot keep requesting indefinitely.
+        for frame in 1..=1200 {
+            let now = Duration::from_millis(frame * 50);
+            if periodic.due(now, true, 0) && shared.due(now, 0, true) {
+                periodic.attempted(now);
+                requested.push(now);
+            }
+        }
+        assert_eq!(requested, [Duration::from_secs(15), Duration::from_secs(18)]);
+        assert!(periodic.outstanding());
+        periodic.configured(Duration::from_secs(60));
+        assert!(!periodic.outstanding());
+        assert!(!periodic.due(Duration::from_secs(74), true, 0));
+        assert!(periodic.due(Duration::from_secs(75), true, 0));
+    }
+
+    #[test]
+    fn periodic_refresh_waits_for_resources_capacity_and_shared_cooldown() {
+        let mut periodic = PeriodicRefresh::default();
+        let mut shared = Refresh::default();
+        let t = Duration::from_secs(15);
+        assert!(!periodic.due(t, false, 0));
+        assert!(!periodic.due(t, true, 2));
+        assert!(shared.due(t, 0, true)); // a remote demand just used the budget
+        assert!(periodic.due(t, true, 0));
+        assert!(!shared.due(t, 0, true));
+        // Production resets an opportunistic denied request rather than
+        // persisting it as demand; a borrow cannot leak a pending periodic bit.
+        shared.pending = false;
+        assert!(!shared.due(t + Duration::from_secs(1), 0, false));
+        assert!(periodic.due(t + Duration::from_secs(1), true, 0));
+        periodic.configured(t + Duration::from_secs(1)); // new ownership epoch
+        assert!(!periodic.due(t + Duration::from_secs(2), true, 0));
     }
 
     #[test]

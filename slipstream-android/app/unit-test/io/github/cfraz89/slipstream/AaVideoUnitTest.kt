@@ -1,5 +1,6 @@
 package io.github.cfraz89.slipstream
 
+import io.github.cfraz89.slipstream.aa.AaCadence
 import io.github.cfraz89.slipstream.aa.AaCodecChoices
 import io.github.cfraz89.slipstream.aa.AaDecoderDemand
 import io.github.cfraz89.slipstream.aa.AaVideoAssembler
@@ -30,6 +31,43 @@ class AaVideoUnitTest {
     private fun unit(bytes: ByteArray) = requireNotNull(AaVideoUnit.inspect(bytes, 0, bytes.size))
     private fun frame(bytes: ByteArray) = ByteArray(10) + bytes
     private fun config(bytes: ByteArray) = byteArrayOf(0, 1) + bytes
+
+    @Test
+    fun sourceClockCountsPicturesAndNeverSubtractsAcrossWrapOrMissingHeader() {
+        val cadence = AaCadence()
+        cadence.picture(ULong.MAX_VALUE - 10u)
+        cadence.picture(ULong.MAX_VALUE)
+        assertEquals(10uL, cadence.take().max)
+        cadence.picture(0uL)
+        cadence.picture(50uL)
+        cadence.picture(50uL)
+        val afterWrap = cadence.take()
+        assertEquals(1L, afterWrap.epoch)
+        assertEquals(50uL, afterWrap.min)
+        assertEquals(1L, afterWrap.duplicates)
+        cadence.picture(null)
+        cadence.picture(1000uL)
+        val afterMissing = cadence.take()
+        assertEquals(7L, afterMissing.pictures)
+        assertEquals(6L, afterMissing.timed)
+        assertEquals(2L, afterMissing.epoch)
+        assertNull(afterMissing.min)
+        assertEquals(1L, afterMissing.missing)
+        cadence.picture(1020uL)
+        assertEquals(20uL, cadence.take().min)
+    }
+
+    @Test
+    fun sourceTimestampIsReadOnlyFromNormalDataHeader() {
+        val assembly = AaVideoAssembler(64)
+        val timed = frame(delta)
+        timed[9] = 42
+        val result = assembly.accept(AaVideoAssembler.ONLY, 0, timed, timed.size) as AaVideoAssembler.Result.Complete
+        assertEquals(42uL, result.unit.sourceTimestamp)
+        val configured = config(sps)
+        val result2 = assembly.accept(AaVideoAssembler.ONLY, 1, configured, configured.size) as AaVideoAssembler.Result.Complete
+        assertNull(result2.unit.sourceTimestamp)
+    }
 
     @Test
     fun configurationWithPictureIsNotCodecConfig() {

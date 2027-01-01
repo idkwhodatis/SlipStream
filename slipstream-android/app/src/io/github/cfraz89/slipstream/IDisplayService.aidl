@@ -47,6 +47,9 @@ interface IDisplayService {
     /** Whether the phone's primary WiFi is {@code ssid}. */
     boolean onPrimary(String ssid) = 64;
 
+    /** Exact Android Network handle of the primary WiFi matching ssid, or zero. */
+    long primaryNetworkHandle(String ssid) = 68;
+
     /** Forget {@code ssid} (if not null) and unlock switching, so the phone goes back. */
     void leavePrimary(String ssid) = 11;
 

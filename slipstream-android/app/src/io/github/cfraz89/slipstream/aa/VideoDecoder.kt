@@ -35,10 +35,14 @@ class VideoDecoder(
     }
     private var activeCandidate: String? = null
     private val queued = AtomicLong()
+    private val queuedPictures = AtomicLong()
+    private val outputPictures = AtomicLong()
+    private val cadence = AaCadence()
+    private val decoderEpoch = AtomicLong()
     private val dropped = AtomicLong()
     private val dequeueTime = StageDurations()
     @Volatile private var codecDescription = "none"
-    private class DecodeProgress {
+    private class DecodeProgress(val epoch: Long = 0) {
         val demand = AaDecoderDemand(STALL_MS)
         @Volatile var lastOutputPts = Long.MIN_VALUE
         @Volatile var firstRenderedMs = 0L
@@ -66,9 +70,14 @@ class VideoDecoder(
         val now = SystemClock.elapsedRealtime()
         fun age(at: Long) = if (at == 0L) "none" else (now - at).coerceAtLeast(0L).toString()
         val p = progress
+        val source = cadence.take()
         return "AA decoded=${p.rendered} inputAgeMs=${age(lastInputMs)} outputAgeMs=${age(p.lastRenderedMs)} " +
             "aaQueued=${queued.get()} aaDropEvents=${dropped.get()} aaCodec=$codecDescription " +
-            "aaDequeueMs(avg/max/n)=${dequeueTime.take()}"
+            "aaPictureAU=${source.pictures} aaQueuedPictures=${queuedPictures.get()} " +
+            "aaOutputPictures=${outputPictures.get()} decoderEpoch=${p.epoch} " +
+            "aaTimestamped=${source.timed} aaSourceEpoch=${source.epoch} aaSourceRawDelta(min/max/n)=" +
+            "${source.min}/${source.max}/${source.deltas} aaSourceDuplicates=${source.duplicates} " +
+            "aaSourceMissing=${source.missing} aaDequeueMs(avg/max/n)=${dequeueTime.take()}"
     }
 
     /** After a lost fragment or a stall. */
@@ -97,6 +106,7 @@ class VideoDecoder(
 
     private fun decode(unit: AaVideoUnit) {
         // Input activity includes pictures dropped during recovery or pressure.
+        if (unit.hasPicture) cadence.picture(unit.sourceTimestamp)
         val pictureAt = if (unit.hasPicture) SystemClock.elapsedRealtime().also { lastInputMs = it } else null
         val beforeStart = progress
         pictureAt?.let(beforeStart.demand::input)
@@ -135,6 +145,7 @@ class VideoDecoder(
                 if (unit.configOnly) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
             )
             queued.incrementAndGet()
+            if (unit.hasPicture) queuedPictures.incrementAndGet()
             if (!reference.synced && unit.hasIdr) syncPts = pts
             reference.submitted(unit)
         } catch (e: IllegalStateException) {
@@ -176,7 +187,7 @@ class VideoDecoder(
             "${c.name}(hw=${c.codecInfo.isHardwareAccelerated},sw=${c.codecInfo.isSoftwareOnly})"
         }.getOrDefault("unknown")
         AaLog.i("Decoder configured for ${width}x$height with $codecDescription")
-        val p = DecodeProgress()
+        val p = DecodeProgress(decoderEpoch.incrementAndGet())
         progress = p
         codec = c
         startNs = System.nanoTime()
@@ -219,6 +230,7 @@ class VideoDecoder(
                         if (p.rendered == 0L) p.firstRenderedMs = lastOutputMs
                         p.lastRenderedMs = lastOutputMs
                         p.rendered++
+                        outputPictures.incrementAndGet()
                     }
                 }
             } catch (e: IllegalStateException) {

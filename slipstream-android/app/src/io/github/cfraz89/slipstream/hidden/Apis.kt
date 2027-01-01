@@ -25,6 +25,7 @@ interface ActivityTaskManager {
 }
 
 interface IWifiManager {
+    fun getCurrentNetwork(): android.net.Network?
     fun getConnectionInfo(callingPackage: String, callingFeatureId: String?): WifiInfo?
 }
 

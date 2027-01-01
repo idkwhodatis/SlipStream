@@ -1002,6 +1002,22 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         return on
     }
 
+    override fun primaryNetworkHandle(ssid: String): Long = try {
+        val manager = Hidden.service<IWifiManager>("wifi", "android.net.wifi.IWifiManager")
+        val before = manager.getCurrentNetwork()
+        // Check the SSID between the two handle reads; never infer an old callback's
+        // identity merely from the phone globally being on the desired primary AP.
+        val matches = manager.getConnectionInfo(SHELL, null)?.ssid == "\"$ssid\""
+        val after = manager.getCurrentNetwork()
+        if (matches && before != null && before == after) {
+            run("cmd", "wifi", "set-connected-score", CONNECTED_SCORE.toString())
+            if (manager.getCurrentNetwork() == before) before.networkHandle else 0L
+        } else 0L
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "Couldn't verify primary WiFi network identity", e)
+        0L
+    }
+
     override fun leavePrimary(ssid: String?) {
         if (ssid != null) {
             // list-networks rows: "<id> <ssid> <security>".

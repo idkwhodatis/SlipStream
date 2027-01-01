@@ -1,7 +1,7 @@
 //! Decodes `hidSendReport`s against the descriptors in `/info`'s `hidDevices` into Android key
 //! events. Touch is handled elsewhere.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyEvent {
@@ -219,6 +219,11 @@ impl Device {
     }
 
     pub(crate) fn decode_at(&mut self, report: &[u8], threshold: i32) -> Vec<KeyEvent> {
+        self.decode_report(report, threshold, &mut Vec::new())
+    }
+
+    /// Pulses are ephemeral and must never enter held-state reconciliation.
+    pub(crate) fn decode_report(&mut self, report: &[u8], threshold: i32, pulses: &mut Vec<KeyEvent>) -> Vec<KeyEvent> {
         if let Controls::MediaSelector { codes, active } = &mut self.controls {
             let [selector] = *report else { return vec![] };
             let Some(&next) = codes.get(selector as usize) else { return vec![] };
@@ -236,7 +241,9 @@ impl Device {
             return events;
         }
         if let Controls::Pad(contact) = &mut self.controls {
-            return swipe(contact, report, threshold);
+            let events = swipe(contact, report, threshold);
+            pulses.extend_from_slice(&events);
+            return events;
         }
         let mut events = Vec::new();
         if self.fields.iter().any(|f| f.bit + f.size > report.len() * 8) {
@@ -245,6 +252,7 @@ impl Device {
         for (i, field) in self.fields.iter().enumerate() {
             let value = read(report, field);
             if is_dial(field) {
+                let first = events.len();
                 if matches!(self.controls, Controls::Rotary) {
                     let code = if value > 0 { key::ROTARY_POSITIVE } else { key::ROTARY_NEGATIVE };
                     for _ in 0..value.unsigned_abs().min(8) {
@@ -254,6 +262,7 @@ impl Device {
                     // Some d-pads encode each press as a relative ±127.
                     tap(&mut events, direction(false, value > 0));
                 }
+                pulses.extend_from_slice(&events[first..]);
             } else if is_nudge(field) {
                 let old = self.last[i];
                 if old.signum() != value.signum() {
@@ -274,6 +283,75 @@ impl Device {
             self.last[i] = value;
         }
         events
+    }
+
+    /// Snapshot only sustained controls, including aliases across HID fields.
+    fn held(&self) -> impl Iterator<Item = u32> + '_ {
+        let selector = match &self.controls {
+            Controls::MediaSelector { active, .. } => *active,
+            _ => None,
+        };
+        let fields = self.fields.iter().zip(&self.last).filter_map(|(field, &value)| {
+            if value == 0 || is_dial(field) { return None; }
+            if matches!(self.controls, Controls::Pad(_) | Controls::MediaSelector { .. }) { return None; }
+            if is_nudge(field) {
+                Some(direction(field.usage == 0x30, value > 0))
+            } else {
+                key_for(field.page, field.usage)
+            }
+        });
+        selector.into_iter().chain(fields)
+    }
+}
+
+/// The physical snapshot and the state admitted to the downstream FIFO are
+/// separate. A lost release must be retried without requiring another report.
+#[derive(Default)]
+pub(crate) struct HeldKeys {
+    desired: BTreeSet<u32>,
+    admitted: BTreeSet<u32>,
+}
+
+impl HeldKeys {
+    pub(crate) fn update(&mut self, devices: &HashMap<String, Device>, voice: bool) {
+        self.desired = devices.values().flat_map(Device::held).collect();
+        if voice { self.desired.insert(key::VOICE_ASSIST); }
+    }
+
+    pub(crate) fn next(&self) -> Option<KeyEvent> {
+        self.admitted.difference(&self.desired).next().copied().map(|code| KeyEvent { code, down: false })
+            .or_else(|| self.desired.difference(&self.admitted).next().copied().map(|code| KeyEvent { code, down: true }))
+    }
+
+    pub(crate) fn admit(&mut self, event: KeyEvent) {
+        if event.down { self.admitted.insert(event.code); } else { self.admitted.remove(&event.code); }
+    }
+
+    pub(crate) fn flush(&mut self, tx: &tokio::sync::mpsc::Sender<KeyEvent>) {
+        while let Some(event) = self.next() {
+            if tx.try_send(event).is_err() { break; }
+            self.admit(event);
+        }
+    }
+
+    pub(crate) async fn retry(&mut self, tx: &tokio::sync::mpsc::Sender<KeyEvent>) {
+        if let Some(edge) = self.next()
+            && let Ok(permit) = tx.reserve().await
+        {
+            permit.send(edge);
+            self.admit(edge);
+        }
+    }
+
+    /// Do not emit a pulse's release for a code physically held by another
+    /// device. Pulses are best-effort, atomic per report, and never retried.
+    pub(crate) fn pulse(&self, tx: &tokio::sync::mpsc::Sender<KeyEvent>, mut events: Vec<KeyEvent>) -> bool {
+        events.retain(|event| !self.admitted.contains(&event.code) && !self.desired.contains(&event.code));
+        if events.is_empty() { return true; }
+        if let Ok(slots) = tx.try_reserve_many(events.len()) {
+            for (slot, event) in slots.zip(events) { slot.send(event); }
+            true
+        } else { false }
     }
 }
 
@@ -524,6 +602,76 @@ mod tests {
 
     fn release(code: u32) -> KeyEvent {
         KeyEvent { code, down: false }
+    }
+
+    #[tokio::test]
+    async fn lost_release_retries_when_capacity_returns_without_another_report() {
+        for (name, descriptor, down, neutral, code) in [
+            ("Music Control", AUTO_MEDIA, &[5][..], &[0][..], 87),
+            ("My Knob", AUTO_KNOB, &[1, 0, 0, 0][..], &[0; 4][..], 23),
+        ] {
+            let mut devices = devices([("id", name, descriptor)]);
+            let mut held = HeldKeys::default();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            devices.get_mut("id").unwrap().decode(down);
+            held.update(&devices, false);
+            held.flush(&tx); // queue contains the down edge
+            assert_eq!(devices.get_mut("id").unwrap().decode(neutral), [release(code)]);
+            held.update(&devices, false);
+            held.flush(&tx); // full; keep desired release pending
+            assert_eq!(held.next(), Some(release(code)));
+            assert!(devices.get_mut("id").unwrap().decode(neutral).is_empty());
+            assert_eq!(rx.recv().await, Some(press(code)));
+            held.retry(&tx).await; // the event loop's capacity branch, no new HID input
+            assert_eq!(rx.recv().await, Some(release(code)));
+            assert!(held.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_capacity_wait_does_not_admit_or_replay_stale_press() {
+        let mut devices = devices([("knob", "My Knob", AUTO_KNOB)]);
+        let mut held = HeldKeys::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(press(87)).unwrap();
+        devices.get_mut("knob").unwrap().decode(&[1, 0, 0, 0]);
+        held.update(&devices, false);
+        // A newer report can win select while we are waiting for queue capacity.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(1), held.retry(&tx)).await.is_err());
+        assert_eq!(held.next(), Some(press(23)));
+        devices.get_mut("knob").unwrap().decode(&[0; 4]);
+        held.update(&devices, false);
+        assert!(held.next().is_none());
+        assert_eq!(rx.recv().await, Some(press(87)));
+        held.flush(&tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn mixed_pulses_are_atomic_and_never_replayed_while_aliases_stay_held() {
+        let mut devices = devices([("one", "My Knob", AUTO_KNOB), ("two", "My Knob", AUTO_KNOB)]);
+        let mut held = HeldKeys::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut pulses = Vec::new();
+        devices.get_mut("one").unwrap().decode_report(&[1, 0, 0, 1], 24, &mut pulses);
+        held.update(&devices, false);
+        held.flush(&tx); // 1 free slot is insufficient for a rotary tap
+        assert!(!held.pulse(&tx, pulses));
+        devices.get_mut("two").unwrap().decode(&[1, 0, 0, 0]);
+        devices.get_mut("one").unwrap().decode(&[0; 4]);
+        held.update(&devices, false); // other device still holds select
+        held.flush(&tx);
+        assert_eq!(rx.recv().await, Some(press(23)));
+        assert!(rx.try_recv().is_err()); // no false release or replayed pulse
+        devices.get_mut("two").unwrap().decode(&[0; 4]);
+        held.update(&devices, false);
+        held.flush(&tx);
+        assert_eq!(rx.recv().await, Some(release(23)));
+        let mut pulses = Vec::new();
+        devices.get_mut("one").unwrap().decode_report(&[0, 0, 0, 1], 24, &mut pulses);
+        assert!(held.pulse(&tx, pulses));
+        assert_eq!(rx.recv().await, Some(press(65537)));
+        assert_eq!(rx.recv().await, Some(release(65537)));
     }
 
     #[test]
