@@ -509,6 +509,9 @@ The process restart check does not exercise a phone reboot.
 - [x] Repeatedly accepted, short-lived Android Auto sockets back off independently.
   A pending approval keeps its original grace period. If only deltas arrive, request
   two fresh pictures before closing that AA socket. [AaProjectionTest], [ProjectionActionTest]
+- [ ] **Package identity** Match the Actions run number to both the ZIP and APK
+  names. Verify SHA256SUMS in the extracted directory. Compare the signing certificate
+  with the installed package before attempting an update. Keep app data intact.
 - [ ] **Parked, first connection** Check the installed build and commit in the app.
   Try each device with the phone locked and unlocked. Stop during iAP, Wi-Fi approval,
   AirPlay setup and the first frame. Confirm no second display, sound or automatic dial
@@ -522,6 +525,10 @@ The process restart check does not exercise a phone reboot.
   speech and a phone call. Switch the screen away and back. Check no automatic Play,
   screen takeover or interruption. If the receiver stays blank despite healthy queues,
   use Refresh A/V and then Reconnect. Check the resulting picture directly.
+- [ ] **Parked, cancel during recovery** With the accessory powered, interrupt Wi-Fi.
+  During backoff, tap Disconnect in the notification. Let all three dial windows pass
+  with Bluetooth still linked. Check there is no outgoing attempt. Reconnect once and
+  verify only one projection opens. Repeat during an HFP call and check the link stays up.
 - [ ] **Parked, repeated loss** After a streamed failure expect 2, 5 and 12 second
   session waits plus up to 500 ms jitter, subject to link rate limits and switch-off
   grace. Each recovery has at most three extra outbound dial windows. Verify Retry
