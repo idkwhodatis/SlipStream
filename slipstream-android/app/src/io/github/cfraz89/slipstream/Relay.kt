@@ -20,7 +20,8 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 
 /**
  * GL copy from the display into the encoder: places the picture in the view rectangle of the
@@ -35,13 +36,14 @@ class Relay(
     /** The bars, updated through [overlay] by index. */
     private val overlays: List<Overlay>,
     fps: Int,
+    private val idleRedrawMs: Long = 500L,
     /** For each frame the display draws. On the relay's thread. */
     private val onFrame: () -> Unit = {},
 ) {
     /** [image] is drawn at [rect], the same size. */
     class Overlay(val rect: Rect, val image: Bitmap)
 
-    private val frameNs = 1_000_000_000L / fps
+    private val timestamps = RelayTimestamps(fps)
     private val viewX = display.left
     private val viewY = display.top
     private val viewWidth = display.width()
@@ -93,7 +95,6 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
 """
         const val CUE_MS = 450L
         const val CUE_FRAME_MS = 33L
-        const val IDLE_REDRAW_MS = 500L
 
         fun link(vertex: String, fragment: String): Int {
             val program = GLES20.glCreateProgram()
@@ -118,6 +119,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
 
     private val thread = HandlerThread("slipstream-relay")
     private lateinit var handler: Handler
+    @Volatile private var stopped = false
     private lateinit var eglDisplay: EGLDisplay
     private lateinit var eglContext: EGLContext
     private lateinit var eglSurface: EGLSurface
@@ -133,7 +135,6 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     private val drawn = FloatArray(16)
     private var haveFrame = false
     private var lastDrawMs = 0L
-    private var lastTimestampNs = 0L
     private var pendingScreen: ((Bitmap) -> Unit)? = null
     private var barProgram = 0
     private var cueProgram = 0
@@ -145,27 +146,54 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     private var cueStartMs = 0L
 
     /** Returns the display's surface. */
+    @Synchronized
     fun start(): Surface {
+        check(!stopped)
         thread.start()
         handler = Handler(thread.looper)
-        val ready = CountDownLatch(1)
-        handler.post {
-            setUp()
-            ready.countDown()
+        return try {
+            onRelay {
+                setUp()
+                handler.postDelayed(idleRedraw, idleRedrawMs)
+                checkNotNull(input)
+            }
+        } catch (e: RuntimeException) {
+            try {
+                stop()
+            } catch (cleanup: RuntimeException) {
+                e.addSuppressed(cleanup)
+            }
+            throw e
         }
-        handler.postDelayed(idleRedraw, IDLE_REDRAW_MS)
+    }
+
+    /** Surface and EGL operations are serialized with rendering. Propagate setup failures. */
+    private fun <T> onRelay(action: () -> T): T {
+        val task = FutureTask(action)
+        check(handler.post(task)) { "Relay thread is closed" }
+        var interrupted = false
         try {
-            ready.await()
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
+            while (true) {
+                try {
+                    return task.get()
+                } catch (e: InterruptedException) {
+                    // The owner cannot release the output while EGL still uses it.
+                    interrupted = true
+                } catch (e: ExecutionException) {
+                    throw (e.cause ?: e)
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
-        return input!!
     }
 
     private fun setUp() {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
-        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+        check(eglDisplay != EGL14.EGL_NO_DISPLAY && EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+            "Cannot initialize relay EGL display"
+        }
         val attribs = intArrayOf(
             // Alpha for an RGBA ImageReader, which throws on RGBX buffers.
             EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
@@ -174,7 +202,9 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         )
         val configs = arrayOfNulls<EGLConfig>(1)
         val count = IntArray(1)
-        EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, count, 0)
+        check(EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+            "No relay EGL config"
+        }
         eglContext = EGL14.eglCreateContext(
             eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT,
             intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0,
@@ -182,7 +212,8 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         eglSurface = EGL14.eglCreateWindowSurface(
             eglDisplay, configs[0], output, intArrayOf(EGL14.EGL_NONE), 0,
         )
-        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+        check(eglContext != EGL14.EGL_NO_CONTEXT && eglSurface != EGL14.EGL_NO_SURFACE &&
+            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) { "Cannot create relay EGL window" }
 
         program = link(VERTEX, FRAGMENT)
         newInput()
@@ -224,24 +255,21 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     }
 
     /** A released producer, like a decoder, may still hold the old surface and block a new one. */
-    fun newInputSurface(): Surface {
-        val ready = CountDownLatch(1)
-        handler.post {
+    @Synchronized
+    fun newInputSurface(): Surface? {
+        if (stopped) return null
+        return onRelay {
             newInput()
-            ready.countDown()
+            checkNotNull(input)
         }
-        try {
-            ready.await()
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        return input!!
     }
 
     private fun newInput() {
         texture?.let { old ->
             old.release()
+            texture = null
             input?.release()
+            input = null
             GLES20.glDeleteTextures(1, intArrayOf(frameTexture), 0)
             haveFrame = false
         }
@@ -252,9 +280,9 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, frameTexture)
         linearTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES)
         val surfaceTexture = SurfaceTexture(frameTexture)
+        texture = surfaceTexture
         surfaceTexture.setDefaultBufferSize(viewWidth, viewHeight)
         surfaceTexture.setOnFrameAvailableListener({ if (texture === it) draw() }, handler)
-        texture = surfaceTexture
         input = Surface(surfaceTexture)
     }
 
@@ -272,7 +300,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTextures[index])
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, image, 0)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            render(System.nanoTime())
+            render()
         }
     }
 
@@ -297,7 +325,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     private val cueFrame = object : Runnable {
         override fun run() {
             if (texture == null || cueStartMs == 0L) return
-            render(System.nanoTime())
+            render()
             if (cueStartMs != 0L) handler.postDelayed(this, CUE_FRAME_MS)
         }
     }
@@ -308,17 +336,24 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         t.getTransformMatrix(matrix)
         haveFrame = true
         onFrame()
-        render(t.timestamp)
+        render()
     }
 
-    /** The encoder only repeats a few frames, and devices go black without frames. */
+    /** The relay is the sole source of still-screen frames. */
     private val idleRedraw = object : Runnable {
         override fun run() {
             if (texture == null) return
             // Even before the first frame: black lets the session start.
-            if (SystemClock.uptimeMillis() - lastDrawMs >= IDLE_REDRAW_MS) render(System.nanoTime())
-            handler.postDelayed(this, IDLE_REDRAW_MS)
+            val remaining = idleRedrawMs - (SystemClock.uptimeMillis() - lastDrawMs)
+            if (remaining <= 0L) render()
+            handler.postDelayed(this, if (remaining > 0L) remaining else idleRedrawMs)
         }
+    }
+
+    /** Supplies a fresh frame for a sync request even while the display is still. */
+    fun redraw() {
+        if (stopped || !::handler.isInitialized) return
+        handler.post { if (texture != null) render() }
     }
 
     /** Draws only the centre fraction of each frame, for letterboxed sources. 1, 1 for all. */
@@ -336,7 +371,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
             if (texture == null || !haveFrame) return@post
             pendingScreen = sink
             screenScale = scale
-            render(System.nanoTime())
+            render()
         }
     }
 
@@ -356,17 +391,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         return upright
     }
 
-    private fun render(timestamp: Long) {
-        // The encoder drops frames closer than an interval: snap jitter under half one forward.
-        // Must strictly increase across display and clock timestamps.
-        val earliest = lastTimestampNs + frameNs
-        val timestampNs = when {
-            timestamp >= earliest -> timestamp
-            earliest - timestamp <= frameNs / 2 -> earliest
-            else -> maxOf(timestamp, lastTimestampNs + 1)
-        }
-        lastTimestampNs = timestampNs
-        lastDrawMs = SystemClock.uptimeMillis()
+    private fun render() {
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -417,29 +442,41 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
                 GLES20.glViewport(viewX, height - viewY - viewHeight, viewWidth, viewHeight)
             }
         }
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestampNs)
+        // Every producer shares the same monotonic presentation clock at submission.
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestamps.next(System.nanoTime()))
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        lastDrawMs = SystemClock.uptimeMillis()
     }
 
+    @Synchronized
     fun stop() {
-        val done = CountDownLatch(1)
-        handler.post {
-            texture?.release()
-            texture = null
-            input?.release()
-            EGL14.eglMakeCurrent(
-                eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
-            )
-            EGL14.eglDestroySurface(eglDisplay, eglSurface)
-            EGL14.eglDestroyContext(eglDisplay, eglContext)
-            EGL14.eglTerminate(eglDisplay)
-            done.countDown()
-        }
+        if (stopped) return
+        stopped = true
+        if (!::handler.isInitialized || !thread.isAlive) return
         try {
-            done.await()
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
+            onRelay {
+                handler.removeCallbacks(idleRedraw)
+                handler.removeCallbacks(cueFrame)
+                texture?.release()
+                texture = null
+                input?.release()
+                input = null
+                pendingScreen = null
+                if (::eglDisplay.isInitialized && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
+                    )
+                    if (::eglSurface.isInitialized && eglSurface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                    }
+                    if (::eglContext.isInitialized && eglContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(eglDisplay, eglContext)
+                    }
+                    EGL14.eglTerminate(eglDisplay)
+                }
+            }
+        } finally {
+            thread.quitSafely()
         }
-        thread.quitSafely()
     }
 }

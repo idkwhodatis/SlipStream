@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
@@ -57,6 +58,89 @@ internal fun selectVehicleTrack(tracks: List<VehicleTrack>): VehicleTrack {
     return first
 }
 
+/** Metadata callbacks invalidate this cache; elapsed-position ticks use its existing snapshot. */
+internal class VehicleMetadataCache<T> {
+    private enum class Refresh { DIRTY, RETRY, READY }
+    private var refresh = Refresh.DIRTY
+    private var snapshot: T? = null
+    val retryPending: Boolean get() = refresh == Refresh.RETRY
+
+    fun invalidate() { refresh = Refresh.DIRTY }
+
+    fun read(load: () -> T?): T? {
+        if (refresh != Refresh.READY) {
+            val firstAttempt = refresh == Refresh.DIRTY
+            refresh = Refresh.READY
+            snapshot = null
+            try {
+                snapshot = load()
+            } finally {
+                // A controller may become active before it has published metadata.
+                if (snapshot == null && firstAttempt) refresh = Refresh.RETRY
+            }
+        }
+        return snapshot
+    }
+}
+
+internal data class VehicleArtworkIdentity(
+    val session: Any,
+    val packageName: String,
+    val mediaId: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+)
+
+/** Handler-owned selection; a missing image on the same track does not invalidate its cover. */
+internal class VehicleArtworkSelection<K> {
+    private enum class Encode { PENDING, RETRY, RETRYING, READY, FAILED }
+    private var identity: VehicleArtworkIdentity? = null
+    private var source: K? = null
+    private var revision = 0L
+    private var state = Encode.READY
+    var bytes: ByteArray? = null
+        private set
+    val retryPending: Boolean get() = state == Encode.RETRY
+
+    fun select(track: VehicleArtworkIdentity?, candidate: K?): Long? {
+        if (identity != track) {
+            identity = track
+            source = null
+            bytes = null
+            revision++
+            state = Encode.READY
+        }
+        if (track == null || candidate == null) return null
+        if (source == candidate) {
+            if (state != Encode.RETRY) return null
+            state = Encode.RETRYING
+        } else {
+            source = candidate
+            state = Encode.PENDING
+        }
+        return ++revision
+    }
+
+    fun complete(request: Long, result: ByteArray?): Boolean {
+        if (request != revision || (state != Encode.PENDING && state != Encode.RETRYING)) return false
+        state = if (result != null) Encode.READY else if (state == Encode.PENDING) Encode.RETRY else Encode.FAILED
+        if (result == null || bytes?.contentEquals(result) == true) return false
+        bytes = result
+        return true
+    }
+}
+
+/** Worker-owned memo of one immutable, encoder-sized image and its successful JPEG. */
+internal class VehicleArtworkContentCache<T : Any> {
+    private var previous: Pair<T, ByteArray>? = null
+
+    fun encode(image: T, sameContent: (T, T) -> Boolean, compress: (T) -> ByteArray?): ByteArray? {
+        previous?.let { (old, bytes) -> if (sameContent(old, image)) return bytes }
+        return compress(image)?.also { previous = image to it }
+    }
+}
+
 /** Reuse the launcher's media-session access. Only active during an AutoKit projection. */
 internal class VehicleNowPlaying(
     private val context: Context,
@@ -69,16 +153,36 @@ internal class VehicleNowPlaying(
     private var last: VehicleTrack? = null
     private val encoder = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
         LinkedBlockingDeque<Runnable>(1), ThreadPoolExecutor.DiscardOldestPolicy())
-    private var artworkKey: Pair<List<String>, Int>? = null
-    private var artIdentity: List<String>? = null
-    private var art: ByteArray? = null
-    private var artRevision = 0L
-    private val watched = mutableMapOf<android.media.session.MediaSession.Token, MediaController>()
+    private data class ArtworkSource(val bitmap: Bitmap, val generation: Int)
+    private data class MetadataSnapshot(val value: MediaMetadata, val image: Bitmap?)
+    private data class Sample(val player: MediaController, val track: VehicleTrack, val metadata: MetadataSnapshot)
+    private val artwork = VehicleArtworkSelection<ArtworkSource>()
+    private val encodedArtwork = VehicleArtworkContentCache<Bitmap>()
+    private data class EncodedArtwork(val revision: Long, val bytes: ByteArray?)
+    private var pendingArtwork: EncodedArtwork? = null
+    private val watched = mutableMapOf<MediaSession.Token, WatchedPlayer>()
     private val changed = MediaSessionManager.OnActiveSessionsChangedListener { schedule() }
-    private val callback = object : MediaController.Callback() {
-        override fun onMetadataChanged(metadata: MediaMetadata?) = schedule()
-        override fun onPlaybackStateChanged(state: PlaybackState?) = schedule()
-        override fun onSessionDestroyed() = schedule()
+
+    private inner class WatchedPlayer(val player: MediaController) {
+        val metadata = VehicleMetadataCache<MetadataSnapshot>()
+        var destroyed = false
+            private set
+        private fun isWatched() = watched[player.sessionToken] === this
+        val callback = object : MediaController.Callback() {
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                if (!isWatched()) return
+                this@WatchedPlayer.metadata.invalidate()
+                schedule()
+            }
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                if (isWatched()) schedule()
+            }
+            override fun onSessionDestroyed() {
+                if (!isWatched()) return
+                destroyed = true
+                schedule()
+            }
+        }
     }
     private val update = Runnable { read() }
     private var scheduled = false
@@ -102,13 +206,11 @@ internal class VehicleNowPlaying(
         handler.removeCallbacks(update)
         scheduled = false
         runCatching { sessions.removeOnActiveSessionsChangedListener(changed) }
-        for (player in watched.values) runCatching { player.unregisterCallback(callback) }
+        for (entry in watched.values) runCatching { entry.player.unregisterCallback(entry.callback) }
         watched.clear()
         last = null
-        artworkKey = null
-        artIdentity = null
-        art = null
-        artRevision++
+        artwork.select(null, null)
+        pendingArtwork = null
         encoder.shutdownNow()
     }
 
@@ -122,13 +224,22 @@ internal class VehicleNowPlaying(
     private fun read() {
         scheduled = false
         if (!active) return
-        val track = try {
+        val selected = try {
             currentTrack()
         } catch (e: RuntimeException) {
             Log.w("slipstream", "Now Playing read failed (${e.javaClass.simpleName})")
+            artwork.select(null, null)
             if (e is SecurityException) stop()
             VehicleTrack()
         }
+        // A callback may have arrived while an image was being encoded. Apply its result only
+        // after reselecting against the refreshed metadata.
+        pendingArtwork?.let {
+            pendingArtwork = null
+            artwork.complete(it.revision, it.bytes)
+            if (artwork.retryPending) schedule()
+        }
+        val track = selected.copy(artwork = artwork.bytes)
         if (track != last) {
             if (last == null || last?.status != track.status || last?.title != track.title ||
                 last?.packageName != track.packageName) {
@@ -137,74 +248,96 @@ internal class VehicleNowPlaying(
             last = track
             publish(track)
         }
-        // A playing controller doesn't announce elapsed position changes.
-        if (active && track.status == 1) handler.postDelayed(update, 5_000L)
+        if (active && !scheduled) {
+            val metadataAwaited = watched.values.any { !it.destroyed && it.metadata.retryPending }
+            // A playing controller doesn't announce elapsed position changes.
+            if (metadataAwaited) handler.postDelayed(update, 1_000L)
+            else if (track.status == 1) handler.postDelayed(update, 5_000L)
+        }
     }
 
     private fun currentTrack(): VehicleTrack {
         val players = sessions.getActiveSessions(listener)
         val tokens = players.map { it.sessionToken }.toSet()
-        for (obsolete in watched.keys - tokens) watched.remove(obsolete)?.unregisterCallback(callback)
-        val samples = players.mapNotNull { candidate ->
-            val player = watched.getOrPut(candidate.sessionToken) {
-                candidate.registerCallback(callback, handler)
-                candidate
-            }
-            val metadata = player.metadata ?: return@mapNotNull null
-            trackFor(player, metadata)?.let { it to metadata }
+        for (obsolete in watched.keys - tokens) watched.remove(obsolete)?.let {
+            runCatching { it.player.unregisterCallback(it.callback) }
         }
-        val selected = selectVehicleTrack(samples.map { it.first })
-        val own = samples.firstOrNull { it.first === selected }?.second
-        fun bitmap(metadata: MediaMetadata?): Bitmap? = listOf(
-            MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
-            MediaMetadata.METADATA_KEY_DISPLAY_ICON,
-        ).firstNotNullOfOrNull { key -> runCatching { metadata?.getBitmap(key)?.takeUnless { it.isRecycled } }.getOrNull() }
-        val image = bitmap(own) ?: if (selected.title.isNotBlank() && selected.artist.isNotBlank()) {
-            samples.firstNotNullOfOrNull { (track, metadata) ->
-                bitmap(metadata).takeIf { track.title == selected.title && track.artist == selected.artist &&
-                    track.album == selected.album && track.packageName == "com.gululu.aamediamate" }
+        val samples = players.mapNotNull { candidate ->
+            val entry = watched.getOrPut(candidate.sessionToken) {
+                WatchedPlayer(candidate).also { candidate.registerCallback(it.callback, handler) }
             }
-        } else null
-        val identity = listOf(selected.packageName, selected.title, selected.artist, selected.album)
-        val key = image?.let { identity to it.generationId }
-        if (identity != artIdentity || key != artworkKey) {
-            // Keep the current track's cover while its bitmap is re-encoded, but
-            // never show an earlier track's cover on a different track.
-            if (identity != artIdentity) art = null
-            artIdentity = identity
-            artworkKey = key
-            val revision = ++artRevision
-            if (image == null) Log.i("slipstream", "Now Playing has no embedded artwork")
-            if (image != null) encoder.execute {
-                val bytes = runCatching {
-                    val factor = minOf(1.0, 256.0 / maxOf(image.width, image.height))
-                    val resized = Bitmap.createScaledBitmap(image,
-                        (image.width * factor).toInt().coerceAtLeast(1),
-                        (image.height * factor).toInt().coerceAtLeast(1), true)
+            if (entry.destroyed) return@mapNotNull null
+            val metadata = entry.metadata.read {
+                entry.player.metadata?.let { MetadataSnapshot(it, embeddedArtwork(it)) }
+            } ?: return@mapNotNull null
+            trackFor(entry.player, metadata.value)?.let { Sample(entry.player, it, metadata) }
+        }
+        val selected = selectVehicleTrack(samples.map { it.track })
+        val own = samples.firstOrNull { it.track === selected }
+        val image = own?.metadata?.image?.takeUnless { it.isRecycled }
+            ?: fallbackArtwork(selected, samples)
+        val identity = own?.let {
+            VehicleArtworkIdentity(it.player.sessionToken, selected.packageName,
+                it.metadata.value.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty(),
+                selected.title, selected.artist, selected.album)
+        }
+        val source = image?.let { ArtworkSource(it, it.generationId) }
+        val revision = artwork.select(identity, source)
+        if (revision != null && image != null) encodeArtwork(image, revision)
+        return selected
+    }
+
+    private fun embeddedArtwork(metadata: MediaMetadata): Bitmap? = listOf(
+        MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
+        MediaMetadata.METADATA_KEY_DISPLAY_ICON,
+    ).firstNotNullOfOrNull { key -> runCatching { metadata.getBitmap(key)?.takeUnless { it.isRecycled } }.getOrNull() }
+
+    private fun fallbackArtwork(selected: VehicleTrack, samples: List<Sample>): Bitmap? {
+        if (selected.title.isBlank() || selected.artist.isBlank()) return null
+        return samples.firstNotNullOfOrNull { (_, track, metadata) ->
+            if (track.title == selected.title && track.artist == selected.artist && track.album == selected.album &&
+                track.packageName == "com.gululu.aamediamate") metadata.image?.takeUnless { it.isRecycled } else null
+        }
+    }
+
+    private fun encodeArtwork(image: Bitmap, revision: Long) {
+        encoder.execute {
+            val bytes = runCatching {
+                val factor = minOf(1.0, 256.0 / maxOf(image.width, image.height))
+                val resized = Bitmap.createScaledBitmap(image,
+                    (image.width * factor).toInt().coerceAtLeast(1),
+                    (image.height * factor).toInt().coerceAtLeast(1), true)
+                // Keep stable software pixels, including when scaling returns the source bitmap.
+                val pixels = if (resized.isMutable || resized.config != Bitmap.Config.ARGB_8888) {
+                    resized.copy(Bitmap.Config.ARGB_8888, false)
+                } else resized
+                if (pixels == null) return@runCatching null
+                encodedArtwork.encode(pixels, { old, current ->
+                    runCatching { old.sameAs(current) }.getOrDefault(false)
+                }) { bitmap ->
                     ByteArrayOutputStream().use { out ->
-                        if (!resized.compress(Bitmap.CompressFormat.JPEG, 82, out)) null
+                        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)) null
                         else out.toByteArray().takeIf { it.size in 1..128 * 1024 }
-                    }
-                }.getOrNull()
-                handler.post {
-                    if (active && revision == artRevision) {
-                        val previous = art
-                        if (bytes != null && (previous == null || !bytes.contentEquals(previous))) art = bytes
-                        Log.i("slipstream", "Now Playing artwork available=" + (bytes != null))
-                        // Publish new bytes for the already-selected track directly.
-                        // Re-reading Binder metadata here can create a fresh bitmap
-                        // generation and re-trigger compression indefinitely.
-                        val snapshot = last
-                        if (snapshot != null && snapshot.artwork !== art) {
-                            val updated = snapshot.copy(artwork = art)
-                            last = updated
-                            publish(updated)
-                        }
+                    }.also { Log.i("slipstream", "Now Playing artwork available=" + (it != null)) }
+                }
+            }.getOrNull()
+            handler.post {
+                if (!active) return@post
+                if (scheduled) {
+                    pendingArtwork = EncodedArtwork(revision, bytes)
+                    return@post
+                }
+                if (artwork.complete(revision, bytes)) {
+                    val snapshot = last
+                    if (snapshot != null && snapshot.artwork !== artwork.bytes) {
+                        val updated = snapshot.copy(artwork = artwork.bytes)
+                        last = updated
+                        publish(updated)
                     }
                 }
+                if (artwork.retryPending) schedule()
             }
         }
-        return selected.copy(artwork = art)
     }
 
     private fun trackFor(player: MediaController, metadata: MediaMetadata): VehicleTrack? {

@@ -27,6 +27,10 @@ a disposable Google APIs image and reinstall Slipstream.
   step. Tilting the knob still sends an arrow key. [AaControlsTest]
 - [x] Media session position tracks playback speed, respects pauses and stays within
   the duration when known. [VehicleNowPlayingTest]
+- [x] Position ticks reuse callback-invalidated metadata snapshots. Repeated cover
+  pixels reuse the encoded JPEG; track/session changes reject late cover results,
+  transient same-track missing artwork retains the previous cover, and a failed
+  encode gets one retry. [VehicleNowPlayingTest]
 - [ ] **Vehicle** On a subscribed AutoKit connection, play, pause, seek, switch apps
   and skip to a different track. Check the device's title, artist, album, player and
   progress. Verify stale fields clear on stop. The launcher media listener needs
@@ -340,6 +344,14 @@ The process restart check does not exercise a phone reboot.
   saved details.
 - [ ] **Android 13 or 14 phone and device** The approval shows on the first connection only, and
   video holds up with both networks connected.
+- [x] All relay submissions use one monotonic presentation clock with strict microsecond
+  ordering, including still redraws and sync requests. [RelayTimestampsTest]
+- [ ] **Emulator** Verify idle and explicit redraw presentation timestamps on the actual
+  relay, and that it leaves a caller-owned output Surface alive. [RelayTest]
+- [ ] **Parked, encoder lifetime** Leave the screen still, request a fresh keyframe, then
+  reconnect repeatedly. Still-screen frames must continue, there must be no backward
+  timestamp drops, and the encoder input Surface must be released on normal and failed
+  setup. Preview output surfaces remain owned by their callers.
 - [x] Available emulator encoders produce frames and exercise format fallback. [EncoderTest]
 - [x] From Android 14, apps on the device's display keep drawing with the phone asleep, its
   always-on display included. [FrameRateTest]

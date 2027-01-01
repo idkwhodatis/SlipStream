@@ -47,7 +47,7 @@ class ScreenStream(
         const val DENSITY = 240
         /** Android Auto's at scale 1, which suits its larger UI, where that leaves it a keyboard. */
         const val AA_DENSITY = 200
-        const val REPEAT_FRAME_US = 100_000L
+        const val STILL_REDRAW_MS = 100L
         const val DEFAULT_BITRATE = 8_000_000
         const val QP_MIN = 26
         /** Matches what the Linux build sends the CFMOTO. */
@@ -187,8 +187,6 @@ class ScreenStream(
                 setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                 // The accessory requests keyframes; at ~250 KB each, frequent ones swamp the link.
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
-                // A still screen still has to answer keyframe requests.
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_US)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 // Caps a frame's size, whose bursts back up the link.
                 setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, QP_MIN)
@@ -275,7 +273,9 @@ class ScreenStream(
     @Volatile private var codec: MediaCodec? = null
     private var closeDisplay: Runnable? = null
     private var closeBars: Runnable? = null
-    private var relay: Relay? = null
+    @Volatile private var relay: Relay? = null
+    private var encoderInput: Surface? = null
+    private var encoderStarted = false
     /** Off the encoder thread, which it watches. */
     private val watchdogHandler = Handler(Looper.getMainLooper())
     @Volatile private var lastOutput = 0L
@@ -308,14 +308,18 @@ class ScreenStream(
                 "($viewX,$viewY), ${density}dpi",
         )
         val input = c.createInputSurface()
+        encoderInput = input
         c.start()
+        encoderStarted = true
 
         // The relay also keeps a still screen sending.
         val bars = if (DeviceDisplay.barsInDisplay(context)) emptyList() else layout.bars.map { it to Navbar.strip(context, it) }
         val overlays = bars.map { (_, strip) ->
             Relay.Overlay(strip, Bitmap.createBitmap(strip.width(), strip.height(), Bitmap.Config.ARGB_8888))
         }
-        val r = Relay(input, width, height, layout.display, overlays, fps) { stats.drawn(SystemClock.uptimeMillis()) }
+        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS) {
+            stats.drawn(SystemClock.uptimeMillis())
+        }
         relay = r
         r.start()
         showBars = {
@@ -335,7 +339,7 @@ class ScreenStream(
             // A fresh surface: Android Auto's decoder may still hold the last one.
             // Fresh, for a scale changed since.
             val now = density(context)
-            closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, r.newInputSurface())
+            closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, checkNotNull(r.newInputSurface()))
             if (closeDisplay != null) closeBars = DeviceDisplay.showBars(context, layout)
         }
         reshowBars = {
@@ -417,7 +421,7 @@ class ScreenStream(
     private fun intSetting(key: String, fallback: Int): Int =
         Profiles.setting(context, key, fallback.toString()).toIntOrNull() ?: fallback
 
-    /** The relay redraws a still screen twice a second, so silence means the pipeline is wedged. */
+    /** A still screen produces frames too, so silence means the pipeline is wedged. */
     private val watchdog = object : Runnable {
         override fun run() {
             val silent = SystemClock.uptimeMillis() - lastOutput
@@ -439,6 +443,7 @@ class ScreenStream(
         val c = codec ?: return
         try {
             c.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+            relay?.redraw()
         } catch (ignored: IllegalStateException) {
         }
     }
@@ -448,26 +453,41 @@ class ScreenStream(
         watchdogHandler.removeCallbacks(watchdog)
         statsLog.shutdownNow()
         showBars = { emptyMap() }
-        relayBars.values.forEach { it.close() }
+        val bars = relayBars
         relayBars = emptyMap()
         reopen = null
         reshowBars = null
-        closeBars?.run()
+        val barDisplay = closeBars
         closeBars = null
-        closeDisplay?.run()
+        val display = closeDisplay
         closeDisplay = null
-        relay?.stop()
+        val r = relay
         relay = null
         val c = codec
         codec = null
+        val input = encoderInput
+        encoderInput = null
+        val started = encoderStarted
+        encoderStarted = false
+        // Stop producers before releasing the codec surface, including partial startup failures.
+        bars.values.forEach { cleanup("bar") { it.close() } }
+        cleanup("display bars") { barDisplay?.run() }
+        cleanup("display") { display?.run() }
+        cleanup("relay") { r?.stop() }
         if (c != null) {
-            try {
-                c.stop()
-            } catch (ignored: IllegalStateException) {
-            }
-            c.release()
+            if (started) cleanup("encoder stop") { c.stop() }
+            cleanup("encoder release") { c.release() }
         }
+        cleanup("encoder input surface") { input?.release() }
         thread.quitSafely()
+    }
+
+    private inline fun cleanup(resource: String, release: () -> Unit) {
+        try {
+            release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not close $resource", e)
+        }
     }
 
     /** Saves the stream's start as a playable file beside the log, for debugging black screens. */
