@@ -122,11 +122,11 @@ object Mappings {
         name = "Mercedes COMAND (AutoKit)",
         actions = direct.actions + mapOf(
             Input.DIAL_LEFT to Action.PREVIOUS, Input.DIAL_RIGHT to Action.NEXT,
-            Input.SWIPE_UP to Action.PREVIOUS, Input.SWIPE_DOWN to Action.NEXT,
-            Input.SWIPE_LEFT to Action.PREVIOUS, Input.SWIPE_RIGHT to Action.NEXT,
+            Input.SWIPE_UP to Action.UP, Input.SWIPE_DOWN to Action.DOWN,
+            Input.SWIPE_LEFT to Action.LEFT, Input.SWIPE_RIGHT to Action.RIGHT,
         ),
         builtIn = true,
-        description = "Knob and pad step through focus; nudges switch areas; media keys stay separate. " +
+        description = "Knob steps through focus; pad swipes and nudges use directional keys; media keys stay separate. " +
             "Auto AA controls negotiate the detected navigation pad (experimental).",
         preferredAaControls = AaControls.PAD,
     )

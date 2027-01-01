@@ -11,6 +11,7 @@ import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.aa.proto.Media
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.PadSensitivity
+import io.github.cfraz89.slipstream.Mapping
 import io.github.cfraz89.slipstream.Mappings
 import io.github.cfraz89.slipstream.aa.proto.Input as Wire
 import org.junit.Assert.assertEquals
@@ -64,8 +65,13 @@ class AaControlsTest {
         }
     }
 
-    private fun wire(code: Int, down: Boolean, mode: AaControls = AaControls.HYBRID): Wire.InputReport? {
-        val action = Mappings.direct.action(requireNotNull(Input.of(code)))
+    private fun wire(
+        code: Int,
+        down: Boolean,
+        mode: AaControls = AaControls.HYBRID,
+        mapping: Mapping = Mappings.direct,
+    ): Wire.InputReport? {
+        val action = mapping.action(requireNotNull(Input.of(code)))
         val event = AaInputs.report(mode, action, down) ?: return null
         val msg = AapMessage(Channel.INPUT, Wire.MsgType.EVENT_VALUE, event.setTimestamp(1L).build())
         return msg.parse(Wire.InputReport.newBuilder()).build()
@@ -97,6 +103,31 @@ class AaControlsTest {
             for (mode in listOf(AaControls.HYBRID, AaControls.ROTARY, AaControls.TOUCH)) {
                 assertEquals(requireNotNull(wire(dial.code, true, mode)), wire(swipe.code, true, mode))
                 assertEquals(wire(dial.code, false, mode), wire(swipe.code, false, mode))
+            }
+        }
+    }
+
+    @Test
+    fun mercedesSwipesUseFourDirectionsWhileDialStaysRelative() {
+        val directions = listOf(
+            Input.SWIPE_UP to 19, Input.SWIPE_DOWN to 20,
+            Input.SWIPE_LEFT to 21, Input.SWIPE_RIGHT to 22,
+        )
+        for (mode in AaControls.entries) {
+            for ((swipe, target) in directions) {
+                for (down in listOf(true, false)) {
+                    val report = requireNotNull(wire(swipe.code, down, mode, Mappings.mercedes))
+                    assertFalse(report.hasRelativeEvent())
+                    val key = report.keyEvent.keysList.single()
+                    assertEquals(target, key.keycode)
+                    assertEquals(down, key.down)
+                }
+            }
+        }
+        for (dial in listOf(Input.DIAL_LEFT, Input.DIAL_RIGHT)) {
+            for (down in listOf(true, false)) {
+                assertEquals(wire(dial.code, down, AaControls.PAD),
+                    wire(dial.code, down, AaControls.PAD, Mappings.mercedes))
             }
         }
     }
@@ -320,7 +351,7 @@ class AaControlsTest {
         Mappings.choose(app, address, Mappings.mercedes.id)
         assertEquals(AaControls.PAD, DevicePrefs.resolvedAaControls(app, address, true))
         assertEquals(AaControls.TOUCH, DevicePrefs.resolvedAaControls(app, address, false))
-        assertEquals(Action.NEXT, Mappings.of(app, address).action(Input.SWIPE_DOWN))
+        assertEquals(Action.DOWN, Mappings.of(app, address).action(Input.SWIPE_DOWN))
         assertEquals(Action.LEFT, Mappings.of(app, address).action(Input.LEFT))
         DevicePrefs.setAaControls(app, address, AaControls.HYBRID)
         assertEquals(AaControls.HYBRID, DevicePrefs.resolvedAaControls(app, address, true))

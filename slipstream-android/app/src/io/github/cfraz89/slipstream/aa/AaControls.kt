@@ -10,7 +10,7 @@ enum class AaControls(val label: String, val detail: String, val rotary: Boolean
     AUTO("Auto", "Use the selected switchgear preset if supported, otherwise detect rotary and touch", false, true),
     HYBRID("Rotary + touch", "Keep touch and use the dial for focus. If focus stays inside a split-screen card, try Rotary only.", true, true),
     ROTARY("Rotary only", "Prefer the controller layout. Touchscreen and phone touch input are disabled.", true, false),
-    PAD("Rotary + pad (test)", "Rotary only plus the real navigation-pad declaration. Try for split-card focus; gestures still step once.", true, false),
+    PAD("Rotary + pad (test)", "Rotary only plus the real navigation-pad declaration. Try for split-card focus; gestures follow the selected mapping.", true, false),
     TOUCH("Touch + arrows", "Use the original layout with arrow keys for dial steps. The taskbar may stay on the side.", false, true);
 
     fun resolve(detected: Boolean) = if (this == AUTO) {
