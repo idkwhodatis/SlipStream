@@ -22,6 +22,12 @@ enum class AaControls(val label: String, val detail: String, val rotary: Boolean
     }
 }
 
+/** Vehicle class in AAP HeadUnitInfo. */
+enum class AaVehicleType(val wireValue: Int) {
+    CAR(1),
+    MOTORCYCLE(3),
+}
+
 internal object AaInputs {
     // AAP relative axis, never sent in a key_event.
     const val ROTARY = 0x10000

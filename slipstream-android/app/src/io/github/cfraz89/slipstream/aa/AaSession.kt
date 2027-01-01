@@ -40,6 +40,7 @@ class AaSession(
     private val watchNight: ((Boolean) -> Unit) -> Runnable,
     /** Asked through each silence before the version reply; false gives up. */
     private val onSilent: (silentMs: Long) -> Boolean,
+    private val vehicleType: AaVehicleType = AaVehicleType.MOTORCYCLE,
     /** Whether the handshake completed. */
     private val onEnded: (handshook: Boolean) -> Unit,
 ) {
@@ -315,7 +316,7 @@ class AaSession(
         val pcm16k = Media.AudioConfiguration.newBuilder()
             .setSampleRate(16000).setNumberOfBits(16).setNumberOfChannels(1).build()
         val inputSource = AaInputs.source(controls, geometry)
-        AaLog.i("Input capability mode=$controls touchscreen=${inputSource.hasTouchscreen()} touchpad=${inputSource.hasTouchpad()}")
+        AaLog.i("Input capability mode=$controls touchscreen=${inputSource.hasTouchscreen()} touchpad=${inputSource.hasTouchpad()} vehicleType=$vehicleType")
         val services = listOf(
             Control.Service.newBuilder().setId(Channel.SENSOR).setSensorSourceService(
                 Control.Service.SensorSourceService.newBuilder()
@@ -357,7 +358,7 @@ class AaSession(
             .setMake("Slipstream").setModel("Slipstream").setYear("2026").setVehicleId("slipstream")
             .setHeadUnitMake("Slipstream").setHeadUnitModel("Slipstream")
             .setHeadUnitSoftwareBuild("1").setHeadUnitSoftwareVersion("1")
-            .setVehicleType(3)
+            .setVehicleType(vehicleType.wireValue)
             .build()
         return AapMessage(
             Channel.CONTROL, Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_RESPONSE_VALUE,

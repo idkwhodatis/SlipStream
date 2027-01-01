@@ -55,11 +55,13 @@ a disposable Google APIs image and reinstall Slipstream.
   rotation can focus an entire Coolwalk card and selecting it maximizes that
   card; presence of a touchpad announcement alone does not pass this check.
 - [ ] **Vehicle** Select Mercedes COMAND (AutoKit) in the device's Switchgear
-  mapping with Android Auto controls set to Auto. Check it negotiates the same
-  navigation-pad profile; the generic dongle must not select a Mercedes
-  preset automatically, and an explicit device setting must override it. Mercedes pad swipes
-  produce distinct up, down, left and right key edges; the dial retains rotary detents.
-  Direct retains its existing swipe-to-detent behavior. [AaControlsTest]
+  mapping with Android Auto controls set to Auto. Check it announces the Car vehicle class,
+  native rotary and directional keys without a UI-navigation touchpad. Check the whole-card
+  focus and press to maximize, media, Gemini vehicle microphone, and reconnect. The generic
+  dongle must not select Mercedes automatically, and an explicit AA controls setting must
+  override the preferred input mode. Mercedes pad swipes produce distinct up, down, left
+  and right key edges; the dial retains rotary detents. Direct retains its existing vehicle
+  class and swipe-to-detent behavior. [AaControlsTest]
 - [ ] **Vehicle** While parked, test each direction of the steering and console pads, both Back
   buttons, tilt, press and rotation. Check focus between the main panel, second panel and taskbar.
   Try Rotary only and Touch + arrows. Android Auto chooses the final taskbar position.

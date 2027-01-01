@@ -58,7 +58,8 @@ object AndroidAuto {
 
     fun needsResolution(choice: AaResolution) = projection?.needsResolution(choice) == true
 
-    fun needsControls(mode: AaControls) = projection?.let { it.controls != mode } == true
+    fun needsControls(mode: AaControls, vehicleType: AaVehicleType) =
+        projection?.let { it.controls != mode || it.vehicleType != vehicleType } == true
 
     /** Showing Android Auto rather than a notice. */
     val streaming get() = session?.handshook == true
@@ -109,9 +110,13 @@ object AndroidAuto {
         projection?.let { close(app, it) }
         val vehicle = Session.current
         val detected = vehicle?.hasRotary == true
-        val controls = DevicePrefs.resolvedAaControls(context, DevicePrefs.current(context), detected)
-        AaLog.i("Controls=$controls rotaryDetected=$detected")
-        val owner = AaProjection(width, height, choice, ScreenStream.density(context), controls, vehicle?.navigationPad) { id ->
+        val address = DevicePrefs.current(context)
+        val controls = DevicePrefs.resolvedAaControls(context, address, detected)
+        val vehicleType = DevicePrefs.resolvedAaVehicleType(context, address)
+        AaLog.i("Controls=$controls rotaryDetected=$detected vehicleType=$vehicleType")
+        val owner = AaProjection(
+            width, height, choice, ScreenStream.density(context), controls, vehicle?.navigationPad, vehicleType,
+        ) { id ->
             vehicle?.openVehicleMic(id) ?: 0L
         }
         val g = owner.geometry
@@ -382,7 +387,7 @@ object AndroidAuto {
                 if (owner.session === started) wait = silent(context, owner, silentMs)
             }
             wait
-        }) { handshook ->
+        }, vehicleType = owner.vehicleType) { handshook ->
             owner.whileOpen {
                 if (owner.session === started) {
                     if (handshook && decoder.stable) owner.startup.reset()

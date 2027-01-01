@@ -8,6 +8,7 @@ internal class AaProjection(
     density: Int,
     val controls: AaControls = AaControls.TOUCH,
     navigationPad: Pair<Int, Int>? = null,
+    val vehicleType: AaVehicleType = AaVehicleType.MOTORCYCLE,
     private val openInput: (Int) -> Long = { 0L },
 ) {
     val geometry = AaPicture.of(width, height, choice).let { AaGeometry(it, it.density(density), navigationPad) }

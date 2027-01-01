@@ -411,7 +411,10 @@ class Session(
             if (current !== this || !address.equals(socket.remoteDevice.address, ignoreCase = true)) return@post
             if (SlipstreamMode.isOn(context)) return@post
             val mode = DevicePrefs.resolvedAaControls(context, address, hasRotary)
-            if (AndroidAuto.needsResolution(DevicePrefs.aaResolution(context, address)) || AndroidAuto.needsControls(mode)) {
+            val vehicleType = DevicePrefs.resolvedAaVehicleType(context, address)
+            if (AndroidAuto.needsResolution(DevicePrefs.aaResolution(context, address)) ||
+                AndroidAuto.needsControls(mode, vehicleType)
+            ) {
                 stream?.reopen()
             }
         }

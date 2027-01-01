@@ -3,6 +3,7 @@ package io.github.cfraz89.slipstream
 import android.content.Context
 import android.util.Log
 import io.github.cfraz89.slipstream.aa.AaControls
+import io.github.cfraz89.slipstream.aa.AaVehicleType
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -72,6 +73,7 @@ data class Mapping(
     val pad: Pad = Pad.STANDARD,
     /** Device's explicit AA controls setting wins; otherwise this profile's negotiated mode may apply. */
     val preferredAaControls: AaControls? = null,
+    val aaVehicleType: AaVehicleType = AaVehicleType.MOTORCYCLE,
 ) {
     fun action(input: Input) = actions[input] ?: input.pulse ?: Action.NONE
 }
@@ -127,8 +129,9 @@ object Mappings {
         ),
         builtIn = true,
         description = "Knob steps through focus; pad swipes and nudges use directional keys; media keys stay separate. " +
-            "Auto AA controls negotiate the detected navigation pad (experimental).",
-        preferredAaControls = AaControls.PAD,
+            "Auto AA controls use native rotary and the car vehicle class.",
+        preferredAaControls = AaControls.ROTARY,
+        aaVehicleType = AaVehicleType.CAR,
     )
 
     private fun autoKit(device: DeviceIdentity) =
@@ -287,6 +290,8 @@ object Mappings {
                     preferredAaControls = o.optStringOrNull("aa_controls")?.let { name ->
                         AaControls.entries.firstOrNull { it.name == name && it != AaControls.AUTO }
                     },
+                    aaVehicleType = AaVehicleType.entries.firstOrNull { it.name == o.optStringOrNull("aa_vehicle_type") }
+                        ?: AaVehicleType.MOTORCYCLE,
                 )
             }
         } catch (e: Exception) {
@@ -322,6 +327,7 @@ object Mappings {
                     put("long", writeActions(m.longPress))
                     put("pad", writePad(m.pad))
                     m.preferredAaControls?.let { put("aa_controls", it.name) }
+                    put("aa_vehicle_type", m.aaVehicleType.name)
                 },
             )
         }

@@ -3,6 +3,7 @@ package io.github.cfraz89.slipstream
 import android.content.Context
 import io.github.cfraz89.slipstream.aa.AaControls
 import io.github.cfraz89.slipstream.aa.AaResolution
+import io.github.cfraz89.slipstream.aa.AaVehicleType
 import org.json.JSONObject
 
 enum class VehicleMicMode(val label: String, val detail: String) {
@@ -69,6 +70,9 @@ object DevicePrefs {
         if (preferred != null && (!preferred.rotary || detectedRotary)) return preferred.resolve(detectedRotary)
         return AaControls.AUTO.resolve(detectedRotary)
     }
+
+    fun resolvedAaVehicleType(context: Context, address: String?): AaVehicleType =
+        address?.let { Mappings.of(context, it).aaVehicleType } ?: AaVehicleType.MOTORCYCLE
 
     fun setAaControls(context: Context, address: String, controls: AaControls) =
         put(context, address, AA_CONTROLS, controls.name)
