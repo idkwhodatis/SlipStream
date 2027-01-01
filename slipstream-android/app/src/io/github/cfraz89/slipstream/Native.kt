@@ -43,7 +43,7 @@ object Native {
 
         fun relayProgress(stable: Boolean)
 
-        fun screenReopened(request: Long, localReady: Boolean)
+        fun screenReopened(request: Long, outcome: Int)
 
         fun requestKeyframe()
 
@@ -83,7 +83,7 @@ object Native {
     external fun refreshProjection(handle: Long)
 
     @JvmStatic
-    external fun reopenScreen(handle: Long, request: Long)
+    external fun reopenScreen(handle: Long, request: Long, full: Boolean)
 
     @JvmStatic
     external fun cancelScreenReopen(handle: Long, request: Long)

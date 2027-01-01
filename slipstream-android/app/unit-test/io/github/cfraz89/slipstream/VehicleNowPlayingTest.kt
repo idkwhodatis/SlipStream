@@ -69,6 +69,70 @@ class VehicleNowPlayingTest {
         assertFalse(cache.retryPending)
     }
 
+    @Test
+    fun callbacksAndPositionTicksCannotPostponeIdleReconciliation() {
+        val poll = VehicleNowPlayingPoll()
+        assertTrue(poll.reconcile(1_000L))
+        assertEquals(30_000L, poll.delay(1_000L, playing = false, metadataAwaited = false))
+        assertEquals(5_000L, poll.delay(1_000L, playing = true, metadataAwaited = false))
+        assertEquals(1_000L, poll.delay(1_000L, playing = true, metadataAwaited = true))
+        for (now in 1_100L..30_900L step 100L) assertFalse(poll.reconcile(now))
+        assertEquals(100L, poll.delay(30_900L, playing = false, metadataAwaited = false))
+        assertEquals(100L, poll.delay(30_900L, playing = true, metadataAwaited = true))
+        assertTrue(poll.reconcile(31_000L))
+        assertEquals(30_000L, poll.delay(31_000L, playing = false, metadataAwaited = false))
+    }
+
+    @Test
+    fun reconciliationRecoversMissedMetadataCallbacksAndReadyNull() {
+        val poll = VehicleNowPlayingPoll()
+        val cache = VehicleMetadataCache<String>()
+        var reads = 0
+        var actual: String? = null
+        fun update(now: Long): String? {
+            if (poll.reconcile(now)) cache.invalidate()
+            return cache.read { reads++; actual }
+        }
+        assertNull(update(0L))
+        assertNull(update(1_000L))
+        assertFalse(cache.retryPending)
+        actual = "track appeared without callback"
+        assertNull(update(29_999L))
+        assertEquals(2, reads)
+        assertEquals("track appeared without callback", update(30_000L))
+        actual = "next track without callback"
+        repeat(5) { assertEquals("track appeared without callback", update(35_000L + it * 5_000L)) }
+        assertEquals(3, reads)
+        assertEquals("next track without callback", update(60_000L))
+        assertEquals(4, reads)
+        cache.invalidate()
+        actual = "callback track"
+        assertEquals("callback track", update(60_100L))
+        assertEquals(5, reads)
+        assertEquals(29_900L, poll.delay(60_100L, playing = false, metadataAwaited = false))
+    }
+
+    @Test
+    fun reconciliationRetriesUnavailableMetadataWithoutFastRetryLoop() {
+        val poll = VehicleNowPlayingPoll()
+        val cache = VehicleMetadataCache<String>()
+        var available = false
+        var reads = 0
+        fun update(now: Long): Result<String?> = runCatching {
+            if (poll.reconcile(now)) cache.invalidate()
+            cache.read { reads++; check(available); "recovered" }
+        }
+        assertTrue(update(0L).isFailure)
+        assertTrue(cache.retryPending)
+        assertTrue(update(1_000L).isFailure)
+        assertFalse(cache.retryPending)
+        assertNull(update(5_000L).getOrThrow())
+        assertEquals(2, reads)
+        available = true
+        assertEquals("recovered", update(30_000L).getOrThrow())
+        assertEquals(3, reads)
+    }
+
     private val song = VehicleArtworkIdentity("session", "player", "id", "title", "artist", "album")
 
     @Test

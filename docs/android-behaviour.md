@@ -30,7 +30,10 @@ a disposable Google APIs image and reinstall Slipstream.
 - [x] Position ticks reuse callback-invalidated metadata snapshots. Repeated cover
   pixels reuse the encoded JPEG; track/session changes reject late cover results,
   transient same-track missing artwork retains the previous cover, and a failed
-  encode gets one retry. [VehicleNowPlayingTest]
+  encode gets one retry. A fixed 30 s reconciliation refreshes session lists and metadata
+  even while idle, checks missed callbacks and retries callback registration. Active playback
+  ticks still run every 5 s; a transient missing/failed read gets one 1 s retry.
+  [VehicleNowPlayingTest]
 - [ ] **Vehicle** On a subscribed AutoKit connection, play, pause, seek, switch apps
   and skip to a different track. Check the device's title, artist, album, player and
   progress. Verify stale fields clear on stop. The launcher media listener needs
@@ -352,6 +355,12 @@ The process restart check does not exercise a phone reboot.
   reconnect repeatedly. Still-screen frames must continue, there must be no backward
   timestamp drops, and the encoder input Surface must be released on normal and failed
   setup. Preview output surfaces remain owned by their callers.
+- [x] Encoder shutdown returns queued output indices while forwarding is stopped. A bounded
+  EGL request/retirement grace period disconnects a stalled consumer without releasing the
+  EGL-owned Surface early; the encoder lease prevents replacement until the prior pipeline
+  has retired. A timed-out display close during reopen must retire before opening a replacement;
+  display previews are unavailable until the old pipeline has retired. Actual vendor-driver stalls still
+  require device validation. [EncoderTeardownTest]
 - [x] Available emulator encoders produce frames and exercise format fallback. [EncoderTest]
 - [x] From Android 14, apps on the device's display keep drawing with the phone asleep, its
   always-on display included. [FrameRateTest]
@@ -546,8 +555,14 @@ The process restart check does not exercise a phone reboot.
   or dropped units invalidate dependent pictures; a configured IDR restores reference
   state, mixed SPS/PPS and picture data is not flagged as config-only, and a too-small
   codec input buffer is never given a truncated unit. Input dequeue is limited to 10 ms;
-  failed decoder candidates release their resources before trying the next.
-  [AaVideoUnitTest]
+  failed decoder candidates release their resources before trying the next, and a configured
+  codec with an unusable input slot is excluded for that AA session. Sustained picture
+  demand without decoder output triggers recovery; idle time does not count. Fragmented
+  messages must match the FIRST header's declared decrypted size exactly, including the
+  message header. One-byte continuations are valid and never interpreted as message types
+  or separately acknowledged. Incomplete TCP headers do not shift the next read.
+  Empty ciphertext is rejected; an incomplete TLS write closes the AA socket.
+  [AaVideoUnitTest], [ProjectionActionTest]
 - [ ] **Parked, AA decoder recovery** Verify decoder startup, a lost video fragment,
   a full input queue, and a failed codec setup. Check the next configured IDR restores
   the picture without a full CarPlay reconnect; an exhausted AA retry budget closes
@@ -578,15 +593,19 @@ The process restart check does not exercise a phone reboot.
   Verify the receiver actually displays the fresh reference. A repeated failure escalates
   to session recovery. Duplicate self-borrow returns the current state, never steals
   the screen. Explicit Reconnect first reclaims the projection if resources permit,
-  then reopens only the screen stream with a fresh configured IDR within a 12 s
-  budget. A failure or a second explicit Reconnect within 30 s of local recovery
-  escalates to full session rejoin; an active interruption defers recovery. Check the
+  then reopens only the screen stream with bounded TEARDOWN, SETUP and configured IDR
+  waits. A resource takeover during recovery suspends it until resources return,
+  preserving AA and audio. A failure or a second explicit Reconnect within 30 s
+  of local recovery escalates to full session rejoin only when resources permit. Check the
   picture directly: local enqueue success is not presentation acknowledgement.
   Disconnect cancels an old request. Full rejoin waits for bounded TEARDOWN before Wi-Fi release.
   Hold back an RTSP /feedback reply and verify screen teardown and setup remain
   responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
-- [x] Advisory feedback still polls every second. Report successful RTT count/min/max/mean
-  every 10 s, immediately on the first reply, stream identity changes, slow replies
+  A timed-out advisory request still waiting to be serialized is discarded; control and
+  fire-and-forget requests retain their ordering.
+- [x] Advisory feedback still polls every second. Report successful local request-to-response count/min/max/mean
+  every 10 s, measured at response receipt (not actor wakeup or TCP RTT), immediately
+  on the first reply, stream identity changes, slow replies
   (at least 200 ms), or recovery. Timeouts and failures remain immediate warnings.
   [FeedbackDiagnostics tests]
 - [x] Rust logcat records use their actual Android priorities. App log files retain
@@ -603,7 +622,9 @@ The process restart check does not exercise a phone reboot.
   120 s wall-clock cap; pending link resets and occupied sockets do not spend attempts.
   An outbound connect is limited to 12 s, then first bytes to 3 s; inbound first
   bytes to 8 s. Expired handshakes cannot promote a late read or release a newer
-  dial. A spare channel may remain parked only while a session is active. Verify Retry
+  dial. Slot revocation is atomic with timeout, even if socket creation has not completed;
+  late connects from an expired owner cannot claim a fresh slot. [IapChannelTest]
+  A spare channel may remain parked only while a session is active. Verify Retry
   on exhaustion and cancellation on disable. Thirty seconds of continuous local relay
   progress replenishes the session budget. No extra retries should follow failed auth.
 
@@ -613,5 +634,7 @@ The process restart check does not exercise a phone reboot.
 [AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
 [VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
 [Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
-[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/b45972e679da1bf162888f77b0a79554c69514ae/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/22d96394bf0213c1a660134150f86e2d6e78a3ff/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
 [logcat tests]: ../slipstream-android/src/logcat.rs
+
+[EncoderTeardownTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/EncoderTeardownTest.kt

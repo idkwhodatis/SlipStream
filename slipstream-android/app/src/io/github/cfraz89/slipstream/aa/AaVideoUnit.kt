@@ -57,44 +57,55 @@ internal class AaVideoAssembler(capacity: Int) {
         data class Invalid(val why: String) : Result
     }
 
-    private val assembly = ByteBuffer.allocate(capacity)
-    private var collecting = false
+    // Store the plaintext header as well as the access unit. This preserves the exact
+    // length domain of the extended AAP field, even if a timestamp or start code is split.
+    private val assembly = ByteBuffer.allocate(capacity + MAX_HEADER)
+    private data class Fragmented(val type: Int, val expected: Int)
+    private var current: Fragmented? = null
 
     fun reset() {
-        collecting = false
+        current = null
         assembly.clear()
     }
 
-    fun accept(flags: Int, type: Int, bytes: ByteArray, size: Int): Result {
+    fun accept(flags: Int, type: Int, bytes: ByteArray, size: Int, total: Long? = null): Result {
         return when (flags) {
             ONLY, FIRST -> {
-                if (type !in 0..1) return Result.Other
-                val replaced = collecting
+                if (type !in 0..1 && type != AapMessage.UNTYPED) return Result.Other
+                val replaced = current != null
                 reset()
-                val start = payloadStart(type, bytes, size, flags == FIRST)
-                    ?: return Result.Invalid("invalid first video payload")
-                if (size - start > assembly.capacity()) return Result.Invalid("video access unit too large")
+                if (type == AapMessage.UNTYPED || size < AapMessage.TYPE_SIZE || size > bytes.size) {
+                    return Result.Invalid("invalid video message header")
+                }
                 if (flags == ONLY) {
-                    val unit = AaVideoUnit.inspect(bytes, start, size - start)
-                        ?: return Result.Invalid("invalid Annex B access unit")
+                    val unit = inspect(type, bytes, size)
+                        ?: return Result.Invalid("invalid Annex B access unit or oversized message")
                     Result.Complete(unit, replaced)
                 } else {
-                    collecting = true
-                    assembly.put(bytes, start, size - start)
+                    if (total == null || total < size.toLong() || total > assembly.capacity().toLong()) {
+                        return Result.Invalid("invalid declared video message size: $total, first=$size")
+                    }
+                    current = Fragmented(type, total.toInt())
+                    assembly.put(bytes, 0, size)
                     Result.Partial(replaced)
                 }
             }
             MIDDLE, LAST -> {
-                if (!collecting) return Result.Invalid("orphan video fragment")
-                if (size <= 0 || size > bytes.size || size > assembly.remaining()) {
+                val active = current ?: return Result.Invalid("orphan video fragment")
+                val remaining = active.expected - assembly.position()
+                if (size < 0 || size > bytes.size || size > remaining || (size == 0 && flags == MIDDLE)) {
                     reset()
-                    return Result.Invalid("video fragment overflow")
+                    return Result.Invalid("video fragment exceeds declared size")
                 }
                 assembly.put(bytes, 0, size)
                 if (flags == MIDDLE) Result.Partial()
                 else {
                     val count = assembly.position()
-                    val unit = AaVideoUnit.inspect(assembly.array(), 0, count)
+                    if (count != active.expected) {
+                        reset()
+                        return Result.Invalid("incomplete video message: $count of ${active.expected} bytes")
+                    }
+                    val unit = inspect(active.type, assembly.array(), count)
                     reset()
                     unit?.let { Result.Complete(it, false) } ?: Result.Invalid("invalid assembled Annex B access unit")
                 }
@@ -103,18 +114,19 @@ internal class AaVideoAssembler(capacity: Int) {
         }
     }
 
-    private fun payloadStart(type: Int, bytes: ByteArray, size: Int, partial: Boolean): Int? {
+    private fun inspect(type: Int, bytes: ByteArray, size: Int): AaVideoUnit? {
         if (size > bytes.size || size < 0) return null
         // DATA carries a timestamp, CONFIG does not. Accept the other header form if the peer
         // puts its Annex B data there.
-        val primary = if (type == 0) 10 else 2
-        val alternate = if (type == 0) 2 else 10
-        return when {
+        val primary = if (type == 0) MAX_HEADER else AapMessage.TYPE_SIZE
+        val alternate = if (type == 0) AapMessage.TYPE_SIZE else MAX_HEADER
+        val start = when {
             AaVideoUnit.prefixLength(bytes, primary, size) != 0 -> primary
-            partial && size - primary in 0..3 && (primary until size).all { bytes[it].toInt() == 0 } -> primary
             AaVideoUnit.prefixLength(bytes, alternate, size) != 0 -> alternate
-            else -> null
+            else -> return null
         }
+        if (size - start > assembly.capacity() - MAX_HEADER) return null
+        return AaVideoUnit.inspect(bytes, start, size - start)
     }
 
     companion object {
@@ -122,6 +134,7 @@ internal class AaVideoAssembler(capacity: Int) {
         const val FIRST = 9
         const val MIDDLE = 8
         const val LAST = 10
+        private const val MAX_HEADER = 10
     }
 }
 
@@ -179,4 +192,38 @@ internal fun <C> firstConfiguredAaCodec(
         }
     }
     return null
+}
+
+/** A stall requires sustained picture demand, not time spent on a still screen. */
+internal class AaDecoderDemand(private val stallMs: Long) {
+    private var since: Long? = null
+    private var lastInput: Long? = null
+
+    @Synchronized
+    fun input(now: Long) {
+        if (since == null || now - (lastInput ?: now) >= 1_000L) since = now
+        lastInput = now
+    }
+
+    @Synchronized
+    fun output() {
+        since = null
+    }
+
+    @Synchronized
+    fun stalled(now: Long): Boolean =
+        since?.let { now - it >= stallMs } == true &&
+            lastInput?.let { now - it < 1_000L } == true
+}
+
+/** A configured codec can still expose unusable input slots. Do not retry it in this session. */
+internal class AaCodecChoices(names: List<String>) {
+    private val candidates = if (names.isEmpty()) listOf(null) else names
+    private val rejected = mutableSetOf<String?>()
+
+    fun available(): List<String?> = candidates.filterNot { it in rejected }
+
+    fun reject(name: String?) {
+        rejected += name
+    }
 }

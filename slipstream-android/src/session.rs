@@ -63,7 +63,7 @@ pub trait Platform: Send + Sync + 'static {
     /// Start encoding at the accessory's size, feeding [`SessionCtl::encoder_frame`].
     fn start_video(&self, video: &VideoConfig);
     fn relay_progress(&self, stable: bool);
-    fn screen_reopened(&self, id: i64, local_ready: bool);
+    fn screen_reopened(&self, id: i64, outcome: libslipstream::airplay::ScreenReopenOutcome);
     fn rotary_controller(&self, detected: bool, pad: Option<(u32, u32)>);
     fn night_mode(&self, night: bool);
     fn request_keyframe(&self);
@@ -115,7 +115,7 @@ pub struct SessionCtl {
     output: watch::Sender<Output>,
     pub microphone: libslipstream::vehicle_mic::VehicleMic,
     pub resync: Arc<tokio::sync::Notify>,
-    pub reopen_screen: watch::Sender<Option<i64>>,
+    pub reopen_screen: watch::Sender<Option<libslipstream::airplay::ManualScreenRequest>>,
     pub now_playing: watch::Sender<Option<libslipstream::now_playing::NowPlaying>>,
     pub settings: watch::Sender<libslipstream::airplay::BridgeSettings>,
     pub cancel: CancellationToken,

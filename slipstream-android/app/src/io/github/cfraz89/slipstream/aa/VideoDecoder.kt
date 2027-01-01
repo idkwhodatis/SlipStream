@@ -24,11 +24,22 @@ class VideoDecoder(
 
     private val assembly = AaVideoAssembler(MAX_ACCESS_UNIT)
     private val reference = AaVideoReference()
+    private val choices by lazy {
+        AaCodecChoices(runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
+                .sortedBy { if (it.isHardwareAccelerated) 0 else 1 }
+                .distinctBy { it.canonicalName }
+                .map { it.name }
+        }.getOrElse { emptyList() })
+    }
+    private var activeCandidate: String? = null
     private val queued = AtomicLong()
     private val dropped = AtomicLong()
     private val dequeueTime = StageDurations()
     @Volatile private var codecDescription = "none"
     private class DecodeProgress {
+        val demand = AaDecoderDemand(STALL_MS)
         @Volatile var lastOutputPts = Long.MIN_VALUE
         @Volatile var firstRenderedMs = 0L
         @Volatile var lastRenderedMs = 0L
@@ -66,7 +77,7 @@ class VideoDecoder(
     /** False if not video data. */
     @Synchronized
     fun process(message: AapMessage): Boolean {
-        val result = assembly.accept(message.flags.toInt(), message.type, message.data, message.size)
+        val result = assembly.accept(message.flags.toInt(), message.type, message.data, message.size, message.totalPlaintextSize)
         if (result == AaVideoAssembler.Result.Other) return false
         if (closed || exhausted) {
             assembly.reset()
@@ -86,7 +97,9 @@ class VideoDecoder(
 
     private fun decode(unit: AaVideoUnit) {
         // Input activity includes pictures dropped during recovery or pressure.
-        if (unit.hasPicture) lastInputMs = SystemClock.elapsedRealtime()
+        val pictureAt = if (unit.hasPicture) SystemClock.elapsedRealtime().also { lastInputMs = it } else null
+        val beforeStart = progress
+        pictureAt?.let(beforeStart.demand::input)
         if (!reference.maySubmit(unit)) {
             if (unit.hasPicture) loseReference("waiting for configured IDR")
             return
@@ -95,6 +108,7 @@ class VideoDecoder(
             loseReference("decoder unavailable")
             return
         }
+        if (progress !== beforeStart) pictureAt?.let(progress.demand::input)
         try {
             val before = System.nanoTime()
             val index = try {
@@ -109,7 +123,8 @@ class VideoDecoder(
             val input = c.getInputBuffer(index)
             if (input == null || unit.size > input.capacity()) {
                 // A dequeued slot belongs to this codec until it is queued or the codec retires.
-                restart(c, "decoder input too small for ${unit.size} bytes")
+                choices.reject(activeCandidate)
+                restart(c, "decoder input unavailable or too small for ${unit.size} bytes")
                 return
             }
             input.clear()
@@ -136,15 +151,14 @@ class VideoDecoder(
             AaLog.e("Could not obtain decoder surface", it)
             null
         } ?: return null
-        val names = runCatching {
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-                .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
-                .sortedBy { if (it.isHardwareAccelerated) 0 else 1 }
-                .map { it.name }.distinct()
-        }.getOrElse { emptyList() }
         val c = firstConfiguredAaCodec(
-            if (names.isEmpty()) listOf(null) else names,
-            { name -> if (name == null) MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC) else MediaCodec.createByCodecName(name) },
+            choices.available(),
+            { name ->
+                val candidate = if (name == null) MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                else MediaCodec.createByCodecName(name)
+                activeCandidate = name
+                candidate
+            },
             { candidate ->
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_ACCESS_UNIT)
@@ -180,7 +194,6 @@ class VideoDecoder(
     /** Restarts a decoder that takes input but outputs nothing. */
     private fun drain(c: MediaCodec, p: DecodeProgress) {
         val info = MediaCodec.BufferInfo()
-        var lastOutputMs = SystemClock.elapsedRealtime()
         while (running && codec === c) {
             try {
                 val index = c.dequeueOutputBuffer(info, TIMEOUT_US)
@@ -200,7 +213,8 @@ class VideoDecoder(
                     if (picture) c.releaseOutputBuffer(index, System.nanoTime()) else c.releaseOutputBuffer(index, false)
                     if (!running || codec !== c) return
                     if (picture) {
-                        lastOutputMs = SystemClock.elapsedRealtime()
+                        val lastOutputMs = SystemClock.elapsedRealtime()
+                        p.demand.output()
                         p.lastOutputPts = maxOf(p.lastOutputPts, info.presentationTimeUs)
                         if (p.rendered == 0L) p.firstRenderedMs = lastOutputMs
                         p.lastRenderedMs = lastOutputMs
@@ -215,7 +229,7 @@ class VideoDecoder(
                 break
             }
             val now = SystemClock.elapsedRealtime()
-            if (now - lastOutputMs > STALL_MS && now - lastInputMs < 1000) {
+            if (p.demand.stalled(now)) {
                 AaLog.w("Decoder stalled; restarting")
                 Thread { restart(c, "decoder stalled") }.start()
                 break

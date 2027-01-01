@@ -30,6 +30,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /** Encodes [DeviceDisplay] for the core. */
@@ -44,6 +45,11 @@ class ScreenStream(
             private set
 
         private const val TAG = "slipstream"
+        private val encoderLease = EncoderLease()
+        internal val displayOwned: Boolean get() = encoderLease.occupied
+        private const val DISPLAY_STOP_GRACE_MS = 4_000L
+        private const val RETIRE_WAIT_MS = 8_000L
+        private const val RELAY_REQUEST_MS = 4_000L
         /** Every device's at scale 1; reported physical sizes are too often wrong to go by. */
         const val DENSITY = 240
         /** Android Auto's at scale 1, which suits its larger UI, where that leaves it a keyboard. */
@@ -270,10 +276,13 @@ class ScreenStream(
         }
     }
 
-    private val thread = HandlerThread("slipstream-encoder")
+    private val thread = HandlerThread("slipstream-encoder").apply { isDaemon = true }
+    private val stopping = AtomicBoolean()
     @Volatile private var codec: MediaCodec? = null
     private var closeDisplay: Runnable? = null
     private var closeBars: Runnable? = null
+    private var closingDisplay: ProducerClose? = null
+    private var reopenFailed = false
     @Volatile private var relay: Relay? = null
     private var encoderInput: Surface? = null
     private var encoderStarted = false
@@ -290,6 +299,8 @@ class ScreenStream(
 
     /** The display and the system bar share the view rectangle of the panel as [layout] splits it. */
     fun start(width: Int, height: Int, fps: Int, layout: Navbar.Layout, hevc: Boolean) {
+        check(!stopping.get())
+        check(encoderLease.acquire(this)) { "The previous video encoder is still retiring; retry when its cleanup finishes" }
         val density = density(context)
         val viewX = layout.display.left
         val viewY = layout.display.top
@@ -320,7 +331,7 @@ class ScreenStream(
         val overlays = bars.map { (_, strip) ->
             Relay.Overlay(strip, Bitmap.createBitmap(strip.width(), strip.height(), Bitmap.Config.ARGB_8888))
         }
-        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS, stats) {
+        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS, stats, RELAY_REQUEST_MS) {
             stats.drawn(SystemClock.uptimeMillis())
         }
         relay = r
@@ -333,16 +344,22 @@ class ScreenStream(
         backCue = Cues.back(cueSize)
         selectCue = Cues.select(cueSize)
         labelHeight = (viewHeight * LABEL_FRACTION).roundToInt()
-        reopen = {
-            closeBars?.run()
-            closeBars = null
-            closeDisplay?.run()
-            closeDisplay = null
+        reopen = reopen@{
+            if (stopping.get() || reopenFailed) return@reopen
+            val previous = retireDisplay()
+            if (previous != null && !previous.await(DISPLAY_STOP_GRACE_MS)) {
+                reopenFailed = true
+                Log.w(TAG, "Display close stalled during reopen; ending the session")
+                onError.run()
+                return@reopen
+            }
+            closingDisplay = null
             r.crop(1f, 1f)
             // A fresh surface: Android Auto's decoder may still hold the last one.
             // Fresh, for a scale changed since.
             val now = density(context)
-            closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, checkNotNull(r.newInputSurface()))
+            val target = newInputSurface() ?: return@reopen
+            closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, target)
             if (closeDisplay != null) closeBars = DeviceDisplay.showBars(context, layout)
         }
         reshowBars = {
@@ -390,7 +407,17 @@ class ScreenStream(
         reshowBars?.invoke()
     }
 
-    fun newInputSurface(): Surface? = relay?.newInputSurface()
+    fun newInputSurface(): Surface? {
+        val r = relay ?: return null
+        val input = try {
+            r.newInputSurface()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Relay input failed", e)
+            null
+        }
+        if (input == null && !stopping.get() && relay === r) onError.run()
+        return input
+    }
 
     fun crop(width: Float, height: Float) {
         relay?.crop(width, height)
@@ -403,6 +430,7 @@ class ScreenStream(
     }
 
     private var labelHeight = 0
+    private val barsLock = Any()
     private var showBars: () -> Map<Navbar.Kind, PresentedBar> = { emptyMap() }
     /** Empty with the bars in the display. */
     @Volatile private var relayBars = emptyMap<Navbar.Kind, PresentedBar>()
@@ -410,8 +438,22 @@ class ScreenStream(
     /** Rebuilt, for their parts. */
     fun redrawBars() {
         watchdogHandler.post {
-            relayBars.values.forEach { it.close() }
-            relayBars = showBars()
+            val (create, previous) = synchronized(barsLock) {
+                if (stopping.get()) return@post
+                val previous = relayBars
+                relayBars = emptyMap()
+                showBars to previous
+            }
+            previous.values.forEach { it.close() }
+            if (stopping.get()) return@post
+            val replacement = create()
+            val retained = synchronized(barsLock) {
+                if (stopping.get()) false else {
+                    relayBars = replacement
+                    true
+                }
+            }
+            if (!retained) replacement.values.forEach { it.close() }
         }
     }
 
@@ -433,6 +475,7 @@ class ScreenStream(
     /** A still screen produces frames too, so silence means the pipeline is wedged. */
     private val watchdog = object : Runnable {
         override fun run() {
+            if (stopping.get()) return
             val silent = SystemClock.uptimeMillis() - lastOutput
             if (silent >= STALL_MS) {
                 Log.w(TAG, "No frames from the encoder for ${silent}ms; ending the session")
@@ -449,6 +492,7 @@ class ScreenStream(
     }
 
     fun requestKeyframe() {
+        if (stopping.get()) return
         val c = codec ?: return
         try {
             c.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
@@ -457,38 +501,81 @@ class ScreenStream(
         }
     }
 
-    fun stop() {
-        if (current === this) current = null
-        watchdogHandler.removeCallbacks(watchdog)
-        statsLog.shutdownNow()
-        showBars = { emptyMap() }
-        val bars = relayBars
-        relayBars = emptyMap()
-        reopen = null
-        reshowBars = null
+    /** Called on the session handler; the same worker owns the close through reopen and stop. */
+    private fun retireDisplay(before: (() -> Unit)? = null): ProducerClose? {
+        closingDisplay?.let { return it }
         val barDisplay = closeBars
         closeBars = null
         val display = closeDisplay
         closeDisplay = null
+        if (before == null && barDisplay == null && display == null) return null
+        return ProducerClose {
+            before?.invoke()
+            cleanup("display bars") { barDisplay?.run() }
+            cleanup("display") { display?.run() }
+        }.also { closingDisplay = it }
+    }
+
+    fun stop() {
+        if (!stopping.compareAndSet(false, true)) return
+        if (current === this) current = null
+        watchdogHandler.removeCallbacks(watchdog)
+        statsLog.shutdownNow()
+        val bars = synchronized(barsLock) {
+            showBars = { emptyMap() }
+            relayBars.also { relayBars = emptyMap() }
+        }
+        reopen = null
+        reshowBars = null
         val r = relay
         relay = null
         val c = codec
-        codec = null
         val input = encoderInput
         encoderInput = null
         val started = encoderStarted
         encoderStarted = false
-        // Stop producers before releasing the codec surface, including partial startup failures.
-        bars.values.forEach { cleanup("bar") { it.close() } }
-        cleanup("display bars") { barDisplay?.run() }
-        cleanup("display") { display?.run() }
-        cleanup("relay") { r?.stop() }
-        if (c != null) {
-            if (started) cleanup("encoder stop") { c.stop() }
-            cleanup("encoder release") { c.release() }
+        r?.quiesce()
+        val closeRelayBars = { bars.values.forEach { cleanup("bar") { it.close() } } }
+        val previousClose = closingDisplay
+        val producersClosed = if (previousClose == null) checkNotNull(retireDisplay(closeRelayBars)) else ProducerClose {
+            closeRelayBars()
+            previousClose.await(null)
         }
-        cleanup("encoder input surface") { input?.release() }
-        thread.quitSafely()
+        val retirement = Thread({
+            val retired = try {
+                EncoderTeardown(
+                    awaitProducers = { producersClosed.await(DISPLAY_STOP_GRACE_MS) },
+                    awaitRelay = { timeout -> r?.awaitStopped(timeout) ?: true },
+                    retireCodec = {
+                        if (c != null && started) cleanup("encoder stop") { c.stop() }
+                        val released = if (c == null) true else try {
+                            c.release()
+                            true
+                        } catch (e: RuntimeException) {
+                            Log.w(TAG, "Could not release encoder; preventing an overlapping encoder", e)
+                            false
+                        }
+                        codec = null
+                        thread.quitSafely()
+                        released
+                    },
+                    releaseSurface = { cleanup("encoder input surface") { input?.release() } },
+                    warning = { Log.w(TAG, it) },
+                ).finish()
+            } catch (e: RuntimeException) {
+                Log.e(TAG, "Video retirement failed; preventing an overlapping encoder", e)
+                false
+            }
+            if (retired) {
+                // Forced disconnection may finish the codec before the producer's close returns.
+                producersClosed.await(null)
+                if (encoderLease.release(this)) Log.i(TAG, "Video pipeline retired")
+            } else Log.w(TAG, "Video retirement incomplete; reconnect cannot replace this encoder")
+        }, "slipstream-video-retire").apply { isDaemon = true; start() }
+        // A vendor stop/release may itself hang; the retirement worker retains exclusive ownership.
+        if (!awaitThreadExit(retirement, RETIRE_WAIT_MS)) {
+            Log.w(TAG, "Video cleanup still outstanding; postponing replacement encoder")
+        }
     }
 
     private inline fun cleanup(resource: String, release: () -> Unit) {
@@ -534,29 +621,33 @@ class ScreenStream(
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {}
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            if (c !== codec) return
             val callbackAt = System.nanoTime()
-            lastOutput = SystemClock.uptimeMillis()
-            val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
-            if (!config && info.size > 0) {
-                stats.encoded(lastOutput)
-                stats.stages.output(info.presentationTimeUs, callbackAt)
-            }
             try {
-                val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                if (keyframe) Log.i(TAG, "Keyframe of ${info.size} bytes")
-                if (info.size > 0 && sampled < SAMPLE_BUFFERS) {
-                    c.getOutputBuffer(index)?.let { sample(it, info) }
-                }
-                if (info.size > 0) {
-                    c.getOutputBuffer(index)?.let {
-                        Native.pushFrame(
-                            session, generation, it, info.offset, info.size, keyframe,
-                            config,
-                        )
+                // Retiring still returns every output index so EGL can finish its last swap.
+                consumeEncoderOutput(
+                    active = { c === codec && !stopping.get() },
+                    release = { c.releaseOutputBuffer(index, false) },
+                ) {
+                    lastOutput = SystemClock.uptimeMillis()
+                    val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    if (!config && info.size > 0) {
+                        stats.encoded(lastOutput)
+                        stats.stages.output(info.presentationTimeUs, callbackAt)
+                    }
+                    val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                    if (keyframe) Log.i(TAG, "Keyframe of ${info.size} bytes")
+                    if (info.size > 0 && sampled < SAMPLE_BUFFERS) {
+                        c.getOutputBuffer(index)?.let { sample(it, info) }
+                    }
+                    if (info.size > 0 && !stopping.get() && c === codec) {
+                        c.getOutputBuffer(index)?.let {
+                            Native.pushFrame(
+                                session, generation, it, info.offset, info.size, keyframe,
+                                config,
+                            )
+                        }
                     }
                 }
-                c.releaseOutputBuffer(index, false)
             } catch (ignored: IllegalStateException) {
             } finally {
                 stats.stages.handled(System.nanoTime() - callbackAt)
@@ -564,7 +655,7 @@ class ScreenStream(
         }
 
         override fun onError(c: MediaCodec, e: MediaCodec.CodecException) {
-            if (c !== codec) return
+            if (c !== codec || stopping.get()) return
             Log.e(TAG, "Encoder error", e)
             onError.run()
         }

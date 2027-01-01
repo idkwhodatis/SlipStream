@@ -30,6 +30,8 @@ open class AapMessage(
     val dataOffset: Int,
     val size: Int,
     val data: ByteArray,
+    /** Extended FIRST header declares the whole decrypted message, including its type. */
+    val totalPlaintextSize: Long? = null,
 ) {
     constructor(channel: Int, type: Int, proto: MessageLite) :
         this(channel, flags(type, channel), type, HEADER_SIZE + TYPE_SIZE, size(proto), ByteArray(size(proto))) {
@@ -42,6 +44,11 @@ open class AapMessage(
         out.checkNoSpaceLeft()
     }
 
+    val isContinuation get() = isContinuation(flags.toInt())
+
+    /** One flow-control credit per typed media message, never per continuation. */
+    val isMediaStart get() = !isContinuation && type in 0..1
+
     fun <T : MessageLite.Builder> parse(builder: T): T {
         builder.mergeFrom(data, dataOffset, size - dataOffset)
         return builder
@@ -50,6 +57,11 @@ open class AapMessage(
     companion object {
         const val HEADER_SIZE = 4
         const val TYPE_SIZE = 2
+        const val FRAME_MASK = 3
+        const val FRAME_FIRST = 1
+        private const val FRAME_MIDDLE = 0
+        private const val FRAME_LAST = 2
+        const val UNTYPED = -1
         /** Fits any encrypted body. */
         const val BUFFER_LENGTH = 131080
 
@@ -66,6 +78,24 @@ open class AapMessage(
 
         fun getShort(buf: ByteArray, offset: Int) =
             ((buf[offset].toInt() and 0xFF) shl 8) or (buf[offset + 1].toInt() and 0xFF)
+
+        /** The extended field is an unsigned big-endian 32-bit plaintext size. */
+        internal fun getUnsignedInt(buf: ByteArray, offset: Int): Long =
+            (getShort(buf, offset).toLong() shl 16) or getShort(buf, offset + 2).toLong()
+
+        private fun isContinuation(flags: Int): Boolean = when (flags and FRAME_MASK) {
+            FRAME_MIDDLE, FRAME_LAST -> true
+            else -> false
+        }
+
+        internal fun decrypted(channel: Int, flags: Int, plain: ByteArray, total: Long?): AapMessage {
+            val continuation = isContinuation(flags)
+            val typed = !continuation && plain.size >= TYPE_SIZE
+            return AapMessage(
+                channel, flags.toByte(), if (typed) getShort(plain, 0) else UNTYPED,
+                if (typed) TYPE_SIZE else 0, plain.size, plain, total,
+            )
+        }
 
         /** Plaintext, for the version exchange and TLS handshake. */
         fun raw(channel: Int, flags: Int, type: Int, payload: ByteArray): ByteArray {

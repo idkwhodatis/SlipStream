@@ -99,12 +99,15 @@ object PreviewDisplay {
      * without the service. On [worker].
      */
     fun open(context: Context, out: Surface, width: Int, height: Int, scale: Int? = null): Open? {
+        // A session's display can still be detaching after its connection ended.
+        if (ScreenStream.displayOwned) return null
         val address = previewScreens(context, Profiles.currentId(context)).firstOrNull { it.size == width to height }?.address
         val layout = Navbar.layout(context, Rect(0, 0, width, height), address, scale)
         val d = layout.display
         val relay = Relay(out, width, height, d, emptyList(), 60)
-        LauncherPreview.profile = Profiles.currentId(context)
         val density = ScreenStream.density(context, address, scale)
+        if (ScreenStream.displayOwned) return null
+        LauncherPreview.profile = Profiles.currentId(context)
         val close = DeviceDisplay.openPreview(context, d.width(), d.height(), density, relay)
         if (close == null) {
             relay.stop()

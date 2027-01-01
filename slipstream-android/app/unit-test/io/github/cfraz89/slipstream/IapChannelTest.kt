@@ -1,6 +1,8 @@
 package io.github.cfraz89.slipstream
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
@@ -55,6 +57,71 @@ class IapChannelTest {
         assertTrue(outbound.spoke())
         assertFalse(outbound.expire(IapHandshake.Phase.AWAITING_SPEECH))
         assertFalse(outbound.spoke())
+    }
+
+    @Test
+    fun timeoutBeforeSocketCreationRevokesAdmissionBeforeAnotherDialStarts() {
+        val slot = IapDialSlot<Any>()
+        val old = Any()
+        val next = Any()
+        assertTrue(slot.reserve(old))
+        val expired = slot.expire(old) { error("socket not created") }
+        assertNotNull(expired)
+        assertNull(expired!!.socket)
+        assertFalse(slot.busy)
+        assertTrue(slot.reserve(next))
+        assertFalse(slot.attach(old, Any()))
+        assertFalse(slot.release(old))
+        assertNull(slot.expire(old) { true })
+        val socket = Any()
+        assertTrue(slot.attach(next, socket))
+        assertTrue(slot.owns(next, socket))
+    }
+
+    @Test
+    fun disconnectRevokesUnattachedDialWithoutAffectingNextOwner() {
+        val slot = IapDialSlot<Any>()
+        val old = Any()
+        val next = Any()
+        assertTrue(slot.reserve(old))
+        slot.clear()
+        assertTrue(slot.reserve(next))
+        assertFalse(slot.attach(old, Any()))
+        assertFalse(slot.release(old))
+        assertNull(slot.expire(old) { true })
+        val socket = Any()
+        assertTrue(slot.attach(next, socket))
+        assertTrue(slot.owns(next, socket))
+    }
+
+    @Test
+    fun attachedTimeoutExpiresHandshakeAndLateConnectCannotClaimAnotherDial() {
+        val slot = IapDialSlot<IapHandshake>()
+        val old = Any()
+        val socket = IapHandshake(IapHandshake.Phase.CONNECTING)
+        assertTrue(slot.reserve(old))
+        assertTrue(slot.attach(old, socket))
+        val expired = slot.expire(old) { it.expire(IapHandshake.Phase.CONNECTING) }
+        assertSame(socket, expired?.socket)
+        assertFalse(socket.connected())
+        assertFalse(slot.owns(old, socket))
+        assertTrue(slot.reserve(Any()))
+        assertFalse(slot.release(old))
+    }
+
+    @Test
+    fun connectBeforeTimeoutPreservesAwaitingSpeechOwnership() {
+        val slot = IapDialSlot<IapHandshake>()
+        val owner = Any()
+        val socket = IapHandshake(IapHandshake.Phase.CONNECTING)
+        assertTrue(slot.reserve(owner))
+        assertTrue(slot.attach(owner, socket))
+        assertTrue(socket.connected())
+        assertNull(slot.expire(owner) { it.expire(IapHandshake.Phase.CONNECTING) })
+        assertTrue(slot.owns(owner, socket))
+        assertTrue(socket.spoke())
+        assertTrue(slot.release(owner))
+        assertFalse(slot.busy)
     }
 
 }

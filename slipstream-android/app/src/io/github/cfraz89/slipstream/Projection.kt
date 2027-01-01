@@ -36,7 +36,7 @@ internal class Projection {
 internal class ScreenReconnect {
     sealed interface Decision {
         data class Screen(val id: Long) : Decision
-        data object Full : Decision
+        data class Full(val id: Long) : Decision
         data object Busy : Decision
     }
 
@@ -45,16 +45,23 @@ internal class ScreenReconnect {
         private set
     private var lastLocal: Long? = null
 
+    enum class Outcome { DECLINED, LOCAL_READY, FULL_FALLBACK }
+
+    // Native waits STALL (6 s) for the handler to authorize fallback.
+    fun effectiveOutcome(outcome: Outcome, receivedAt: Long, now: Long): Outcome =
+        if (outcome == Outcome.FULL_FALLBACK && now - receivedAt >= 6_000L) Outcome.DECLINED else outcome
+
     fun request(now: Long): Decision {
         if (pending != null) return Decision.Busy
-        if (lastLocal?.let { now - it < 30_000L } == true) return Decision.Full
-        return Decision.Screen(++sequence).also { pending = it.id }
+        val id = ++sequence
+        pending = id
+        return if (lastLocal?.let { now - it < 30_000L } == true) Decision.Full(id) else Decision.Screen(id)
     }
 
-    fun finish(id: Long, localReady: Boolean, now: Long): Boolean {
+    fun finish(id: Long, outcome: Outcome, now: Long): Boolean {
         if (pending != id) return false
         pending = null
-        if (localReady) lastLocal = now
+        if (outcome == Outcome.LOCAL_READY) lastLocal = now
         return true
     }
 }

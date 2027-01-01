@@ -134,8 +134,14 @@ impl Platform for JavaPlatform {
         self.call("relayProgress", "(Z)V", &[JValue::Bool(stable as jboolean)]);
     }
 
-    fn screen_reopened(&self, id: i64, local_ready: bool) {
-        self.call("screenReopened", "(JZ)V", &[JValue::Long(id), JValue::Bool(local_ready as jboolean)]);
+    fn screen_reopened(&self, id: i64, outcome: libslipstream::airplay::ScreenReopenOutcome) {
+        use libslipstream::airplay::ScreenReopenOutcome;
+        let code = match outcome {
+            ScreenReopenOutcome::Declined => 0,
+            ScreenReopenOutcome::LocalReady => 1,
+            ScreenReopenOutcome::FullFallback => 2,
+        };
+        self.call("screenReopened", "(JI)V", &[JValue::Long(id), JValue::Int(code)]);
     }
 
     fn start_video(&self, video: &VideoConfig) {
@@ -331,9 +337,10 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_reopenScreen(
     _class: JClass,
     handle: jlong,
     request: jlong,
+    full: jboolean,
 ) {
     if let Some(ctl) = session(handle) {
-        ctl.reopen_screen.send_replace(Some(request));
+        ctl.reopen_screen.send_replace(Some(libslipstream::airplay::ManualScreenRequest { id: request, full: full != 0 }));
     }
 }
 
@@ -346,7 +353,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_cancelScreenReop
 ) {
     if let Some(ctl) = session(handle) {
         ctl.reopen_screen.send_if_modified(|current| {
-            if *current == Some(request) {
+            if current.map(|r| r.id) == Some(request) {
                 *current = None;
                 true
             } else {

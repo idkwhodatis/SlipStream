@@ -152,16 +152,17 @@ class AaSession(
     private fun handle(message: AapMessage) {
         val type = message.type
         if (message.channel == Channel.VIDEO && decoder.process(message)) {
-            if (type == Media.MsgType.MEDIA_MESSAGE_DATA_VALUE || type == Media.MsgType.MEDIA_MESSAGE_CODEC_CONFIG_VALUE) {
+            if (message.isMediaStart) {
                 send(mediaAck(message.channel, sessionIds.get(message.channel)))
             }
             return
         }
         // Acked so the window never fills, then dropped.
-        if (Channel.isAudio(message.channel) && (type == 0 || type == 1)) {
+        if (Channel.isAudio(message.channel) && message.isMediaStart) {
             send(mediaAck(message.channel, sessionIds.get(message.channel)))
             return
         }
+        if (message.isContinuation || type == AapMessage.UNTYPED) return
         if (type == Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE) {
             send(
                 AapMessage(

@@ -46,6 +46,28 @@ class ProjectionActionTest {
     }
 
     @Test
+    fun truncatedAnnexBFragmentRequestsRecoveryWithoutStartingCodec() {
+        val looper = Looper.getMainLooper()
+        var surfaceRequests = 0
+        var requests = 0
+        val decoder = VideoDecoder({ surfaceRequests++; null }, 800, 480, Handler(looper))
+        decoder.onNeedKeyframe = { requests++ }
+        // This contains valid SPS, PPS and IDR NAL headers, but the rest of the
+        // fragmented plaintext declared in FIRST is missing.
+        val bytes = ByteArray(10) + byteArrayOf(0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 1)
+        val first = AapMessage.decrypted(Channel.VIDEO, 9, bytes, (bytes.size + 6).toLong())
+        val last = AapMessage.decrypted(Channel.VIDEO, 10, byteArrayOf(2), null)
+        assertTrue(decoder.process(first))
+        assertEquals(0, requests)
+        assertTrue(decoder.process(last))
+        assertEquals(1, requests)
+        assertEquals(0, surfaceRequests)
+        assertTrue(decoder.process(last))
+        assertEquals(1, requests)
+        decoder.stop()
+    }
+
+    @Test
     fun notificationDeliversTheExactTargetAndNeverReusesAnOldCommand() {
         val app = RuntimeEnvironment.getApplication()
         val recovery = Recovery()

@@ -34,3 +34,53 @@ internal class IapHandshake(initial: Phase) {
         (expected == Phase.CONNECTING || expected == Phase.AWAITING_SPEECH) &&
             state.compareAndSet(expected, Phase.EXPIRED)
 }
+
+
+/** A timed-out dial loses ownership even if socket creation has not returned yet. */
+internal class IapDialSlot<T : Any> {
+    private data class Attempt<T>(val owner: Any, val socket: T?)
+    data class Expired<T>(val socket: T?)
+
+    @Volatile private var active: Attempt<T>? = null
+    val busy get() = active != null
+
+    @Synchronized
+    fun reserve(owner: Any): Boolean {
+        if (active != null) return false
+        active = Attempt(owner, null)
+        return true
+    }
+
+    @Synchronized
+    fun attach(owner: Any, socket: T): Boolean {
+        val attempt = active ?: return false
+        if (attempt.owner !== owner || attempt.socket != null) return false
+        active = Attempt(owner, socket)
+        return true
+    }
+
+    @Synchronized
+    fun owns(owner: Any, socket: T): Boolean = active?.let {
+        it.owner === owner && it.socket === socket
+    } == true
+
+    @Synchronized
+    fun expire(owner: Any, expireConnecting: (T) -> Boolean): Expired<T>? {
+        val attempt = active ?: return null
+        if (attempt.owner !== owner) return null
+        val socket = attempt.socket
+        if (socket != null && !expireConnecting(socket)) return null
+        active = null
+        return Expired(socket)
+    }
+
+    @Synchronized
+    fun release(owner: Any): Boolean {
+        if (active?.owner !== owner) return false
+        active = null
+        return true
+    }
+
+    @Synchronized
+    fun clear() { active = null }
+}

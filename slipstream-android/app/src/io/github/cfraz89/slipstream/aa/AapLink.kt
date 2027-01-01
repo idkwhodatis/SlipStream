@@ -19,9 +19,16 @@ import java.security.spec.PKCS8EncodedKeySpec
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLEngineResult
 import javax.net.ssl.SSLEngineResult.HandshakeStatus
 import javax.net.ssl.SSLEngineResult.Status
 import javax.net.ssl.X509TrustManager
+
+internal fun validAapCiphertextLength(length: Int): Boolean = length in 1..0xffff
+
+internal fun completeAapWrap(result: SSLEngineResult, plaintextSize: Int): Boolean =
+    result.status == Status.OK && result.bytesConsumed() == plaintextSize &&
+        validAapCiphertextLength(result.bytesProduced())
 
 /** AAP over TCP, with TLS carried in ENCAPSULATED_SSL messages; the head unit is the TLS client. */
 class AapLink(private val socket: Socket, context: Context) {
@@ -33,7 +40,6 @@ class AapLink(private val socket: Socket, context: Context) {
         const val TYPE_ENCAPSULATED_SSL = 3
         const val TYPE_VERSION_RESPONSE = 2
         /** Fragment flags. */
-        const val FLAG_FIRST = 0x09
         const val FLAG_ENCRYPTED = 0x08
     }
 
@@ -48,7 +54,7 @@ class AapLink(private val socket: Socket, context: Context) {
     private val appBuffer = ByteBuffer.allocateDirect(maxOf(AapMessage.BUFFER_LENGTH, engine.session.applicationBufferSize + 50))
     private val header = ByteArray(4)
     private val body = ByteArray(4 * 1024 * 1024)
-    private val skip = ByteArray(4)
+    private val extended = ByteArray(4)
 
     init {
         socket.tcpNoDelay = true
@@ -162,10 +168,17 @@ class AapLink(private val socket: Socket, context: Context) {
         val encrypted = synchronized(engine) {
             netBuffer.clear()
             val plain = ByteBuffer.wrap(message.data, AapMessage.HEADER_SIZE, message.size - AapMessage.HEADER_SIZE)
+            val plaintextSize = plain.remaining()
             val result = try {
                 engine.wrap(plain, netBuffer)
             } catch (e: IOException) {
                 AaLog.e("Encrypt failed", e)
+                close()
+                return false
+            }
+            if (!completeAapWrap(result, plaintextSize)) {
+                AaLog.e("Incomplete encrypted write: ${result.status}, consumed=${result.bytesConsumed()} of $plaintextSize")
+                close()
                 return false
             }
             val out = ByteArray(AapMessage.HEADER_SIZE + result.bytesProduced())
@@ -176,7 +189,7 @@ class AapLink(private val socket: Socket, context: Context) {
         encrypted[0] = message.data[0]
         encrypted[1] = message.data[1]
         AapMessage.putShort(encrypted.size - AapMessage.HEADER_SIZE, 2, encrypted)
-        return send(encrypted, encrypted.size)
+        return send(encrypted, encrypted.size).also { if (!it) close() }
     }
 
     /** Asked once per silence between messages, e.g. to ping; false gives the connection up. */
@@ -188,8 +201,18 @@ class AapLink(private val socket: Socket, context: Context) {
         while (true) {
             try {
                 socket.soTimeout = READ_TIMEOUT_MS
-                input.readFully(header, 0, 4)
-                return true
+                val first = input.read()
+                if (first < 0) return false
+                header[0] = first.toByte()
+                // Once any header byte arrived, a timeout in the remaining three bytes makes
+                // the TCP stream ambiguous. Never read a new header at the partial offset.
+                return try {
+                    input.readFully(header, 1, 3)
+                    true
+                } catch (e: IOException) {
+                    AaLog.w("Incomplete Android Auto frame header")
+                    false
+                }
             } catch (e: SocketTimeoutException) {
                 if (asked || !onQuiet()) {
                     AaLog.w("Android Auto went quiet")
@@ -206,15 +229,18 @@ class AapLink(private val socket: Socket, context: Context) {
     fun read(): AapMessage? {
         while (true) {
             if (!awaitHeader()) return null
-            val channel = header[0].toInt()
-            val flags = header[1].toInt()
+            val channel = header[0].toInt() and 0xff
+            val flags = header[1].toInt() and 0xff
             val length = AapMessage.getShort(header, 2)
-            // A first fragment also carries the total size.
-            if (flags and 0xff == FLAG_FIRST && !readFully(skip, 4)) return null
-            if (length > body.size) {
-                AaLog.e("Message of $length bytes is too big")
+            if (!validAapCiphertextLength(length) || length > body.size) {
+                AaLog.e("Invalid Android Auto frame length $length")
                 return null
             }
+            // The extended total is in the plaintext domain; length below is ciphertext.
+            val total = if (flags and AapMessage.FRAME_MASK == AapMessage.FRAME_FIRST) {
+                if (!readFully(extended, 4)) return null
+                AapMessage.getUnsignedInt(extended, 0)
+            } else null
             if (!readFully(body, length)) return null
             if (flags and FLAG_ENCRYPTED == 0) {
                 AaLog.w("Unencrypted message on channel $channel, skipped")
@@ -222,8 +248,15 @@ class AapLink(private val socket: Socket, context: Context) {
             }
             val plain = synchronized(engine) {
                 appBuffer.clear()
+                val encrypted = ByteBuffer.wrap(body, 0, length)
                 try {
-                    engine.unwrap(ByteBuffer.wrap(body, 0, length), appBuffer)
+                    while (encrypted.hasRemaining()) {
+                        val result = engine.unwrap(encrypted, appBuffer)
+                        if (result.status != Status.OK || result.bytesConsumed() == 0) {
+                            AaLog.e("Incomplete encrypted frame: ${result.status}, remaining=${encrypted.remaining()}")
+                            return null
+                        }
+                    }
                 } catch (e: IOException) {
                     AaLog.e("Decrypt failed", e)
                     return null
@@ -233,8 +266,7 @@ class AapLink(private val socket: Socket, context: Context) {
                     appBuffer.get(it)
                 }
             }
-            if (plain.size < AapMessage.TYPE_SIZE) continue
-            return AapMessage(channel, flags.toByte(), AapMessage.getShort(plain, 0), AapMessage.TYPE_SIZE, plain.size, plain)
+            return AapMessage.decrypted(channel, flags, plain, total)
         }
     }
 

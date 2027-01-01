@@ -16,12 +16,14 @@ import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import java.util.concurrent.ExecutionException
+import java.util.concurrent.CancellationException
 import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeoutException
 
 /**
  * GL copy from the display into the encoder: places the picture in the view rectangle of the
@@ -38,6 +40,8 @@ class Relay(
     fps: Int,
     private val idleRedrawMs: Long = 500L,
     private val stats: StreamStats? = null,
+    /** An owner capable of disconnecting the consumer can defer cleanup after a stalled GL request. */
+    private val requestTimeoutMs: Long? = null,
     /** For each frame the display draws. On the relay's thread. */
     private val onFrame: () -> Unit = {},
 ) {
@@ -118,9 +122,12 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         }
     }
 
-    private val thread = HandlerThread("slipstream-relay")
+    private val thread = HandlerThread("slipstream-relay").apply { isDaemon = true }
     private lateinit var handler: Handler
     @Volatile private var stopped = false
+    private var cleanupPosted = false
+    /** Stop cancels pending callers even if the GL thread is blocked in a swap. */
+    private val requests = mutableSetOf<FutureTask<*>>()
     private lateinit var eglDisplay: EGLDisplay
     private lateinit var eglContext: EGLContext
     private lateinit var eglSurface: EGLSurface
@@ -147,46 +154,41 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     private var cueStartMs = 0L
 
     /** Returns the display's surface. */
-    @Synchronized
     fun start(): Surface {
-        check(!stopped)
-        thread.start()
-        handler = Handler(thread.looper)
-        return try {
-            onRelay {
+        val task = synchronized(this) {
+            check(!stopped)
+            thread.start()
+            handler = Handler(thread.looper)
+            enqueue {
                 setUp()
-                handler.postDelayed(idleRedraw, idleRedrawMs)
+                if (!stopped) handler.postDelayed(idleRedraw, idleRedrawMs)
                 checkNotNull(input)
             }
+        }
+        return try {
+            awaitRequest(task)
+        } catch (e: TimeoutException) {
+            quiesce()
+            throw IllegalStateException("Relay setup timed out", e)
         } catch (e: RuntimeException) {
-            try {
-                stop()
-            } catch (cleanup: RuntimeException) {
-                e.addSuppressed(cleanup)
-            }
+            // The bounded owner coordinates consumer shutdown if GL still uses its Surface.
+            if (requestTimeoutMs != null) quiesce() else stop()
             throw e
         }
     }
 
-    /** Surface and EGL operations are serialized with rendering. Propagate setup failures. */
-    private fun <T> onRelay(action: () -> T): T {
+    /** Called under the lifecycle monitor, which must never be held while waiting for GL. */
+    private fun <T> enqueue(action: () -> T): FutureTask<T> {
         val task = FutureTask(action)
         check(handler.post(task)) { "Relay thread is closed" }
-        var interrupted = false
-        try {
-            while (true) {
-                try {
-                    return task.get()
-                } catch (e: InterruptedException) {
-                    // The owner cannot release the output while EGL still uses it.
-                    interrupted = true
-                } catch (e: ExecutionException) {
-                    throw (e.cause ?: e)
-                }
-            }
-        } finally {
-            if (interrupted) Thread.currentThread().interrupt()
-        }
+        requests += task
+        return task
+    }
+
+    private fun <T> awaitRequest(task: FutureTask<T>): T = try {
+        awaitRelayRequest(task, requestTimeoutMs)
+    } finally {
+        synchronized(this) { requests -= task }
     }
 
     private fun setUp() {
@@ -256,12 +258,24 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     }
 
     /** A released producer, like a decoder, may still hold the old surface and block a new one. */
-    @Synchronized
     fun newInputSurface(): Surface? {
-        if (stopped) return null
-        return onRelay {
-            newInput()
-            checkNotNull(input)
+        val task = synchronized(this) {
+            if (stopped) return null
+            enqueue {
+                if (stopped) null else {
+                    newInput()
+                    if (stopped) null else input
+                }
+            }
+        }
+        return try {
+            awaitRequest(task).takeUnless { stopped }
+        } catch (ignored: CancellationException) {
+            null
+        } catch (ignored: TimeoutException) {
+            Log.w("slipstream", "Relay input request timed out")
+            quiesce()
+            null
         }
     }
 
@@ -296,7 +310,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** Same size as the original. */
     fun overlay(index: Int, image: Bitmap) {
         handler.post {
-            if (texture == null || index !in overlays.indices) return@post
+            if (stopped || texture == null || index !in overlays.indices) return@post
             GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, overlayTextures[index])
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, image, 0)
@@ -308,7 +322,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** Fades out over [ms]. */
     fun cue(badge: Bitmap, ms: Long = CUE_MS) {
         handler.post {
-            if (texture == null) return@post
+            if (stopped || texture == null) return@post
             GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, cueTexture)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, badge, 0)
@@ -325,13 +339,14 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** Drives the fade on a still screen. */
     private val cueFrame = object : Runnable {
         override fun run() {
-            if (texture == null || cueStartMs == 0L) return
+            if (stopped || texture == null || cueStartMs == 0L) return
             render()
             if (cueStartMs != 0L) handler.postDelayed(this, CUE_FRAME_MS)
         }
     }
 
     private fun draw() {
+        if (stopped) return
         val t = texture ?: return
         val acquiredAt = if (stats != null) System.nanoTime() else 0L
         t.updateTexImage()
@@ -345,7 +360,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** The relay is the sole source of still-screen frames. */
     private val idleRedraw = object : Runnable {
         override fun run() {
-            if (texture == null) return
+            if (stopped || texture == null) return
             // Even before the first frame: black lets the session start.
             val remaining = idleRedrawMs - (SystemClock.uptimeMillis() - lastDrawMs)
             if (remaining <= 0L) render()
@@ -356,12 +371,13 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** Supplies a fresh frame for a sync request even while the display is still. */
     fun redraw() {
         if (stopped || !::handler.isInitialized) return
-        handler.post { if (texture != null) render() }
+        handler.post { if (!stopped && texture != null) render() }
     }
 
     /** Draws only the centre fraction of each frame, for letterboxed sources. 1, 1 for all. */
     fun crop(width: Float, height: Float) {
         handler.post {
+            if (stopped) return@post
             android.opengl.Matrix.setIdentityM(crop, 0)
             android.opengl.Matrix.translateM(crop, 0, (1 - width) / 2, (1 - height) / 2, 0f)
             android.opengl.Matrix.scaleM(crop, 0, width, height, 1f)
@@ -371,7 +387,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     /** The next frame with the bar, before any cue, scaled by [scale]. */
     fun captureScreen(scale: Float, sink: (Bitmap) -> Unit) {
         handler.post {
-            if (texture == null || !haveFrame) return@post
+            if (stopped || texture == null || !haveFrame) return@post
             pendingScreen = sink
             screenScale = scale
             render()
@@ -395,6 +411,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     }
 
     private fun render() {
+        if (stopped) return
         val renderAt = if (stats != null) System.nanoTime() else 0L
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -446,6 +463,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
                 GLES20.glViewport(viewX, height - viewY - viewHeight, viewWidth, viewHeight)
             }
         }
+        if (stopped) return
         // Every producer shares the same monotonic presentation clock at submission.
         val ptsNs = timestamps.next(System.nanoTime())
         val presentationOk = EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
@@ -457,35 +475,55 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         lastDrawMs = SystemClock.uptimeMillis()
     }
 
+    /** No new swaps or input requests; the GL context still belongs to the relay thread. */
     @Synchronized
-    fun stop() {
+    internal fun quiesce() {
         if (stopped) return
         stopped = true
-        if (!::handler.isInitialized || !thread.isAlive) return
-        try {
-            onRelay {
-                handler.removeCallbacks(idleRedraw)
-                handler.removeCallbacks(cueFrame)
-                texture?.release()
-                texture = null
-                input?.release()
-                input = null
-                pendingScreen = null
-                if (::eglDisplay.isInitialized && eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                    EGL14.eglMakeCurrent(
-                        eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
-                    )
-                    if (::eglSurface.isInitialized && eglSurface != EGL14.EGL_NO_SURFACE) {
-                        EGL14.eglDestroySurface(eglDisplay, eglSurface)
+        requests.forEach { it.cancel(false) }
+    }
+
+    @Synchronized
+    private fun requestCleanup() {
+        quiesce()
+        if (cleanupPosted || !::handler.isInitialized || !thread.isAlive) return
+        cleanupPosted = true
+        if (!handler.post {
+                try {
+                    handler.removeCallbacks(idleRedraw)
+                    handler.removeCallbacks(cueFrame)
+                    texture?.release()
+                    texture = null
+                    input?.release()
+                    input = null
+                    pendingScreen = null
+                    if (::eglDisplay.isInitialized && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                        EGL14.eglMakeCurrent(
+                            eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
+                        )
+                        if (::eglSurface.isInitialized && eglSurface != EGL14.EGL_NO_SURFACE) {
+                            EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                        }
+                        if (::eglContext.isInitialized && eglContext != EGL14.EGL_NO_CONTEXT) {
+                            EGL14.eglDestroyContext(eglDisplay, eglContext)
+                        }
+                        EGL14.eglTerminate(eglDisplay)
                     }
-                    if (::eglContext.isInitialized && eglContext != EGL14.EGL_NO_CONTEXT) {
-                        EGL14.eglDestroyContext(eglDisplay, eglContext)
-                    }
-                    EGL14.eglTerminate(eglDisplay)
+                } catch (e: RuntimeException) {
+                    Log.w("slipstream", "Relay cleanup failed", e)
+                } finally {
+                    thread.quitSafely()
                 }
-            }
-        } finally {
-            thread.quitSafely()
-        }
+            }) thread.quitSafely()
+    }
+
+    /** True only when the GL thread can no longer use the caller's Surface. */
+    internal fun awaitStopped(timeoutMs: Long?): Boolean {
+        requestCleanup()
+        return awaitThreadExit(thread, timeoutMs)
+    }
+
+    fun stop() {
+        awaitStopped(null)
     }
 }

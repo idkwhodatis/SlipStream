@@ -58,6 +58,26 @@ internal fun selectVehicleTrack(tracks: List<VehicleTrack>): VehicleTrack {
     return first
 }
 
+/** Fixed reconciliation deadline, independent of the faster playback and callback updates. */
+internal class VehicleNowPlayingPoll {
+    private var reconciliationAt = 0L
+
+    fun reconcile(now: Long): Boolean {
+        if (now < reconciliationAt) return false
+        reconciliationAt = now + 30_000L
+        return true
+    }
+
+    fun delay(now: Long, playing: Boolean, metadataAwaited: Boolean): Long {
+        val deadline = (reconciliationAt - now).coerceAtLeast(0L)
+        return when {
+            metadataAwaited -> minOf(deadline, 1_000L)
+            playing -> minOf(deadline, 5_000L)
+            else -> deadline
+        }
+    }
+}
+
 /** Metadata callbacks invalidate this cache; elapsed-position ticks use its existing snapshot. */
 internal class VehicleMetadataCache<T> {
     private enum class Refresh { DIRTY, RETRY, READY }
@@ -150,6 +170,11 @@ internal class VehicleNowPlaying(
     private val sessions = context.getSystemService(MediaSessionManager::class.java)
     private val listener = ComponentName(context, "io.github.cfraz89.slipstream.launcher.MediaListener")
     private var active = false
+    private val poll = VehicleNowPlayingPoll()
+    private var listenerRegistered = false
+    private var listenerFailure: String? = null
+    private var readFailure: String? = null
+    private var sessionListRetry = false
     private var last: VehicleTrack? = null
     private val encoder = ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
         LinkedBlockingDeque<Runnable>(1), ThreadPoolExecutor.DiscardOldestPolicy())
@@ -165,6 +190,9 @@ internal class VehicleNowPlaying(
 
     private inner class WatchedPlayer(val player: MediaController) {
         val metadata = VehicleMetadataCache<MetadataSnapshot>()
+        private var callbackRegistered = false
+        private var callbackFailure: String? = null
+        private var sampleFailure: String? = null
         var destroyed = false
             private set
         private fun isWatched() = watched[player.sessionToken] === this
@@ -183,20 +211,62 @@ internal class VehicleNowPlaying(
                 schedule()
             }
         }
+
+        fun register() {
+            if (callbackRegistered || destroyed) return
+            try {
+                player.registerCallback(callback, handler)
+                callbackRegistered = true
+                callbackFailure = null
+            } catch (e: RuntimeException) {
+                val failure = e.javaClass.simpleName
+                if (callbackFailure != failure) Log.w("slipstream", "Now Playing callback unavailable ($failure)")
+                callbackFailure = failure
+            }
+        }
+
+        fun unregister() {
+            runCatching { player.unregisterCallback(callback) }
+        }
+
+        fun sample(reconcile: Boolean): Sample? {
+            if (destroyed) return null
+            if (reconcile) metadata.invalidate()
+            return try {
+                val data = metadata.read {
+                    player.metadata?.let { MetadataSnapshot(it, embeddedArtwork(it)) }
+                }
+                val track = data?.let { trackFor(player, it.value) }
+                sampleFailure = null
+                if (data != null && track != null) Sample(player, track, data) else null
+            } catch (e: RuntimeException) {
+                val failure = e.javaClass.simpleName
+                if (sampleFailure != failure) Log.w("slipstream", "Now Playing controller read failed ($failure)")
+                sampleFailure = failure
+                null
+            }
+        }
     }
     private val update = Runnable { read() }
     private var scheduled = false
 
     fun start() {
         if (active) return
+        active = true
+        schedule()
+    }
+
+    private fun registerListener() {
+        if (listenerRegistered) return
         try {
             sessions.addOnActiveSessionsChangedListener(changed, listener, handler)
-            active = true
+            listenerRegistered = true
+            listenerFailure = null
             Log.i("slipstream", "AutoKit Now Playing listener connected")
-            schedule()
         } catch (e: RuntimeException) {
-            Log.w("slipstream", "Now Playing unavailable. Check notification access (${e.javaClass.simpleName})")
-            publish(VehicleTrack())
+            val failure = e.javaClass.simpleName
+            if (listenerFailure != failure) Log.w("slipstream", "Now Playing unavailable. Check notification access ($failure)")
+            listenerFailure = failure
         }
     }
 
@@ -206,7 +276,8 @@ internal class VehicleNowPlaying(
         handler.removeCallbacks(update)
         scheduled = false
         runCatching { sessions.removeOnActiveSessionsChangedListener(changed) }
-        for (entry in watched.values) runCatching { entry.player.unregisterCallback(entry.callback) }
+        listenerRegistered = false
+        for (entry in watched.values) entry.unregister()
         watched.clear()
         last = null
         artwork.select(null, null)
@@ -224,12 +295,24 @@ internal class VehicleNowPlaying(
     private fun read() {
         scheduled = false
         if (!active) return
+        val reconcile = poll.reconcile(SystemClock.elapsedRealtime())
+        if (reconcile || sessionListRetry) registerListener()
         val selected = try {
-            currentTrack()
+            currentTrack(reconcile || readFailure != null).also {
+                readFailure = null
+                sessionListRetry = false
+            }
         } catch (e: RuntimeException) {
-            Log.w("slipstream", "Now Playing read failed (${e.javaClass.simpleName})")
+            val failure = e.javaClass.simpleName
+            if (readFailure != failure) Log.w("slipstream", "Now Playing read failed ($failure)")
+            sessionListRetry = readFailure == null
+            readFailure = failure
+            // Notification access can be revoked and restored while projection remains active.
+            runCatching { sessions.removeOnActiveSessionsChangedListener(changed) }
+            listenerRegistered = false
+            for (entry in watched.values) entry.unregister()
+            watched.clear()
             artwork.select(null, null)
-            if (e is SecurityException) stop()
             VehicleTrack()
         }
         // A callback may have arrived while an image was being encoded. Apply its result only
@@ -249,28 +332,25 @@ internal class VehicleNowPlaying(
             publish(track)
         }
         if (active && !scheduled) {
-            val metadataAwaited = watched.values.any { !it.destroyed && it.metadata.retryPending }
-            // A playing controller doesn't announce elapsed position changes.
-            if (metadataAwaited) handler.postDelayed(update, 1_000L)
-            else if (track.status == 1) handler.postDelayed(update, 5_000L)
+            val metadataAwaited = sessionListRetry || watched.values.any { !it.destroyed && it.metadata.retryPending }
+            // A playing controller doesn't announce elapsed position changes. Even idle sessions
+            // can miss media callbacks, so keep the reconciliation deadline while projected.
+            handler.postDelayed(update, poll.delay(SystemClock.elapsedRealtime(), track.status == 1, metadataAwaited))
         }
     }
 
-    private fun currentTrack(): VehicleTrack {
+    private fun currentTrack(reconcile: Boolean): VehicleTrack {
         val players = sessions.getActiveSessions(listener)
         val tokens = players.map { it.sessionToken }.toSet()
-        for (obsolete in watched.keys - tokens) watched.remove(obsolete)?.let {
-            runCatching { it.player.unregisterCallback(it.callback) }
-        }
+        for (obsolete in watched.keys - tokens) watched.remove(obsolete)?.unregister()
         val samples = players.mapNotNull { candidate ->
-            val entry = watched.getOrPut(candidate.sessionToken) {
-                WatchedPlayer(candidate).also { candidate.registerCallback(it.callback, handler) }
+            val entry = watched[candidate.sessionToken]?.also {
+                if (reconcile) it.register()
+            } ?: WatchedPlayer(candidate).also {
+                watched[candidate.sessionToken] = it
+                it.register()
             }
-            if (entry.destroyed) return@mapNotNull null
-            val metadata = entry.metadata.read {
-                entry.player.metadata?.let { MetadataSnapshot(it, embeddedArtwork(it)) }
-            } ?: return@mapNotNull null
-            trackFor(entry.player, metadata.value)?.let { Sample(entry.player, it, metadata) }
+            entry.sample(reconcile)
         }
         val selected = selectVehicleTrack(samples.map { it.track })
         val own = samples.firstOrNull { it.track === selected }
