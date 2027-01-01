@@ -535,6 +535,8 @@ The process restart check does not exercise a phone reboot.
   Verify the receiver actually displays the fresh reference. A repeated failure escalates
   to session recovery. Duplicate self-borrow returns the current state, never steals
   the screen. Explicit Reconnect waits for bounded TEARDOWN before Wi-Fi release.
+  Hold back an RTSP /feedback reply and verify screen teardown and setup remain
+  responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
 - [ ] **Parked, cancel during recovery** With the accessory powered, interrupt Wi-Fi.
   During backoff, tap Disconnect in the notification. Let all three dial windows pass
   with Bluetooth still linked. Check there is no outgoing attempt. Reconnect once and
@@ -542,7 +544,10 @@ The process restart check does not exercise a phone reboot.
 - [ ] **Parked, repeated loss** After a streamed failure expect 2, 5 and 12 second
   session waits plus up to 500 ms jitter, subject to link rate limits and switch-off
   grace. Each recovery has at most three admitted outbound RFCOMM attempts, with a
-  120 s wall-clock cap; pending link resets and occupied sockets do not spend attempts. Verify Retry
+  120 s wall-clock cap; pending link resets and occupied sockets do not spend attempts.
+  An outbound connect is limited to 12 s, then first bytes to 3 s; inbound first
+  bytes to 8 s. Expired handshakes cannot promote a late read or release a newer
+  dial. A spare channel may remain parked only while a session is active. Verify Retry
   on exhaustion and cancellation on disable. Thirty seconds of continuous local relay
   progress replenishes the session budget. No extra retries should follow failed auth.
 

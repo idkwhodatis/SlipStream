@@ -560,7 +560,7 @@ class SlipstreamService : Service() {
                     waitingSince = now()
                     holdScanning()
                     status("Reconnecting to ${shown(device)}")
-                    if (bluetooth.tryDial(device, expireSilent = true)) {
+                    if (bluetooth.tryDial(device)) {
                         Log.i(TAG, "projection stage=rfcomm epoch=$owner attempt=${budget.attempts + 1}")
                         retryScreen(device, budget.dialStarted())
                     } else {

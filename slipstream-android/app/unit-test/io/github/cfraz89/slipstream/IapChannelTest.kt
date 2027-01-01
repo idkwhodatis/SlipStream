@@ -1,6 +1,8 @@
 package io.github.cfraz89.slipstream
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -31,4 +33,28 @@ class IapChannelTest {
         }
         assertNull(spokenOn(dropped))
     }
+
+    @Test
+    fun expiredHandshakeNeverPromotesLateBytes() {
+        val inbound = IapHandshake(IapHandshake.Phase.AWAITING_SPEECH)
+        assertTrue(inbound.expire(IapHandshake.Phase.AWAITING_SPEECH))
+        assertFalse(inbound.spoke())
+        assertFalse(inbound.expire(IapHandshake.Phase.AWAITING_SPEECH))
+
+        val outbound = IapHandshake(IapHandshake.Phase.CONNECTING)
+        assertTrue(outbound.expire(IapHandshake.Phase.CONNECTING))
+        assertFalse(outbound.connected())
+        assertFalse(outbound.spoke())
+    }
+
+    @Test
+    fun previousDeadlineCannotCloseANewerHandshakePhase() {
+        val outbound = IapHandshake(IapHandshake.Phase.CONNECTING)
+        assertTrue(outbound.connected())
+        assertFalse(outbound.expire(IapHandshake.Phase.CONNECTING))
+        assertTrue(outbound.spoke())
+        assertFalse(outbound.expire(IapHandshake.Phase.AWAITING_SPEECH))
+        assertFalse(outbound.spoke())
+    }
+
 }

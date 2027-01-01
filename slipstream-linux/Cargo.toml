@@ -38,9 +38,9 @@ ring = "0.17"
 # associated WiFi MAC as `macAddress`) and `fix/aarch64-asm-base-macros` (catplay_hap's asm_base.h
 # stub lacks the aarch64 link-register macros, so its chacha20_poly1305 asm won't assemble for
 # arm64), both up as draft PRs upstream.
-catplay_hap = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "86df2a3e6960f09ba309d1c1ede49b2bcb154bb0", default-features=false, features = ["std"] }
-catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "86df2a3e6960f09ba309d1c1ede49b2bcb154bb0", default-features = false, features = ["tx"]}
-catplay_util = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "86df2a3e6960f09ba309d1c1ede49b2bcb154bb0" }
+catplay_hap = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f", default-features=false, features = ["std"] }
+catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f", default-features = false, features = ["tx"]}
+catplay_util = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "344f6c3af5ec3f0bf2fd72807878406a2a5daf7f" }
 bytes = "1.12.1"
 gstreamer = "0.24"
 gstreamer-app = "0.24"
