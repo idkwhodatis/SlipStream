@@ -22,7 +22,7 @@ object LogFiles {
         try {
             logcat = ProcessBuilder(
                 "logcat", "-v", "time", "-T", "1", "-f", File(dir, APP_LOG).path,
-                "-r", Logging.appFileKb(context).toString(), "-n", (Logging.APP_FILES - 1).toString(), "*:I",
+                "-r", Logging.appFileKb(context).toString(), "-n", (Logging.APP_FILES - 1).toString(), "*:I", "slipstream:D",
             ).start()
         } catch (e: IOException) {
             Log.w(TAG, "No log file", e)

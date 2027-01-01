@@ -1468,7 +1468,7 @@ async fn handle_accessory_commands(
                 continue;
             }
         };
-        if !matches!(cmd.command(), Command::HidSendReport(_)) {
+        if !matches!(cmd.command(), Command::HidSendReport(_) | Command::IApSendMessage(_)) {
             tracing::debug!("Accessory command: {:?}", cmd.command().get_type());
         }
         match cmd.command() {

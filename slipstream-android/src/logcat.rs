@@ -3,10 +3,26 @@
 use std::ffi::CString;
 use std::io::{self, Write};
 
+use tracing::{Level, Metadata};
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 
+const ANDROID_LOG_VERBOSE: i32 = 2;
+const ANDROID_LOG_DEBUG: i32 = 3;
 const ANDROID_LOG_INFO: i32 = 4;
+const ANDROID_LOG_WARN: i32 = 5;
+const ANDROID_LOG_ERROR: i32 = 6;
+
+fn priority(level: &Level) -> i32 {
+    match *level {
+        Level::TRACE => ANDROID_LOG_VERBOSE,
+        Level::DEBUG => ANDROID_LOG_DEBUG,
+        Level::INFO => ANDROID_LOG_INFO,
+        Level::WARN => ANDROID_LOG_WARN,
+        Level::ERROR => ANDROID_LOG_ERROR,
+    }
+}
 
 #[cfg(target_os = "android")]
 #[link(name = "log")]
@@ -27,11 +43,28 @@ unsafe fn __android_log_write(
 }
 
 /// Buffers one formatted event and writes it to logcat on drop.
-pub struct LogcatWriter(Vec<u8>);
+struct LogcatWriter {
+    priority: i32,
+    bytes: Vec<u8>,
+}
+
+struct LogcatMakeWriter;
+
+impl<'a> MakeWriter<'a> for LogcatMakeWriter {
+    type Writer = LogcatWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogcatWriter { priority: ANDROID_LOG_INFO, bytes: Vec::new() }
+    }
+
+    fn make_writer_for(&'a self, metadata: &Metadata<'_>) -> Self::Writer {
+        LogcatWriter { priority: priority(metadata.level()), bytes: Vec::new() }
+    }
+}
 
 impl Write for LogcatWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(buf);
+        self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -42,7 +75,7 @@ impl Write for LogcatWriter {
 
 impl Drop for LogcatWriter {
     fn drop(&mut self) {
-        write_bytes(ANDROID_LOG_INFO, &self.0);
+        write_bytes(self.priority, &self.bytes);
     }
 }
 
@@ -64,21 +97,36 @@ pub fn init() {
     let logcat = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .without_time()
-        .with_writer(|| LogcatWriter(Vec::new()))
+        .with_writer(LogcatMakeWriter)
         .with_filter(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::DEBUG.into())
                 // catplay's per-frame noise would rotate useful lines out.
                 .parse_lossy(
                     "debug,catplay_carplay=info,\
-                     catplay_carplay::screen::tx::screen_tx_session=error,\
-                     catplay_carplay::rtsp_session::rtsp_transmitter=error,\
-                     catplay_carplay::events::events_server=error,\
-                     catplay_hap::cipher=error",
+                     catplay_carplay::screen::tx::screen_tx_session=warn,\
+                     catplay_carplay::rtsp_session::rtsp_transmitter=warn,\
+                     catplay_carplay::events::events_server=warn,\
+                     catplay_hap::cipher=warn",
                 ),
         );
     let _ = tracing_subscriber::registry()
         .with(logcat)
         .with(crate::report::layer())
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn android_priorities_preserve_tracing_severity() {
+        for (level, expected) in [
+            (Level::TRACE, 2), (Level::DEBUG, 3), (Level::INFO, 4),
+            (Level::WARN, 5), (Level::ERROR, 6),
+        ] {
+            assert_eq!(priority(&level), expected);
+        }
+    }
 }

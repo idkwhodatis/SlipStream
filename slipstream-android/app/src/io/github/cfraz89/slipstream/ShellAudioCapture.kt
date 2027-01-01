@@ -50,8 +50,7 @@ internal class ShellAudioCapture(
     private fun forward(input: DataInputStream) {
         val samples = ShortArray(sampleRate * channels / 100)
         val bytes = ByteArray(samples.size * 2)
-        var total = 0L
-        var peak = 0
+        val stats = Pcm16WindowStats(sampleRate.toLong() * channels * 5L)
         try {
             while (true) {
                 input.readFully(bytes)
@@ -61,17 +60,17 @@ internal class ShellAudioCapture(
                     if (!running) return
                     Native.pushAudio(handle, samples, samples.size)
                 }
-                for (sample in samples) peak = maxOf(peak, kotlin.math.abs(sample.toInt()))
-                total += samples.size
-                if (total >= sampleRate * channels * 5L) {
-                    if (peak > 0) Log.i("slipstream", "Audio capture active: $total PCM samples, peak=$peak")
-                    total = 0
-                    peak = 0
-                }
+                stats.observe(samples)?.let { logStats(it) }
             }
         } catch (e: IOException) {
             if (running) Log.w("slipstream", "Audio capture pipe closed", e)
             running = false
+        } finally {
+            stats.take()?.let { logStats(it) }
         }
+    }
+
+    private fun logStats(stats: Pcm16Stats) {
+        Log.i("slipstream", "Audio capture: ${stats.summary()}")
     }
 }

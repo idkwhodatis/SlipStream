@@ -358,6 +358,18 @@ The process restart check does not exercise a phone reboot.
 - [x] An app that won't take its bounds is asked 8 times in a row, then every 5 s. [AttemptsTest]
 - [x] Every 5 s a session logs frame rates, touches lost or slow, task resizes, heat and free
   memory, to Sentry too where reports are on. [StreamStatsTest], [ServerStatsTest]
+- [x] Local video stage summaries report average/maximum wall-clock milliseconds and
+  count for texture acquisition, GL submission, EGL swap, exact-PTS submission to
+  encoder callback and callback work including JNI. Unmatched PTS and EGL failures
+  are counted; bounded timestamp-only history spans report windows. App CPU core
+  percentage uses process CPU time (100 = one occupied core), not device-wide or
+  VPU load. Decoder input dequeue times, submission/drop counts, codec hardware/software
+  flags, thermal status and free memory are reported without changing quality.
+  These are local timings, not GPU execution or vehicle presentation measurements.
+  [VideoStageStatsTest]
+- [ ] **Parked, long connection** Compare video stage statistics, CPU and thermal
+  status as the phone warms; check whether display and encoder frame rates remain
+  stable before adjusting resolution, FPS or bitrate.
 - [x] Android Auto resolution defaults to Auto per device. The user can select 720p or 1080p
   under Display. [AaResolutionPrefsTest]
 - [x] Auto fits the usable viewport with the smallest 720p or 1080p frame that covers both
@@ -376,6 +388,11 @@ The process restart check does not exercise a phone reboot.
 - [ ] **Sound on demand** With the device's radio on, play music on the phone. It moves to the
   device's speakers, with nothing heard from the phone. Skip a track, and it stays there. Pause, and
   the radio is back within 10 s.
+- [x] Capture diagnostics summarize every five seconds of forwarded PCM16 (and the
+  final partial window): sample count, peak, RMS/dBFS, full-scale and zero-sample
+  counts/ratios (0–1). Full-scale samples indicate possible clipping, not proof
+  of audible distortion; silence has RMS dBFS of negative infinity. Samples are
+  neither retained nor changed. [Pcm16WindowStatsTest]
 - [x] Sound on the device ignores the phone's volume. Media volume at 0 is lifted to its lowest step
   for the session, then put back. [ShellAudioTest]
 - [x] The phone's music pauses when the device disconnects or Slipstream dies, but plays on where the
@@ -525,6 +542,16 @@ The process restart check does not exercise a phone reboot.
 - [x] Repeatedly accepted, short-lived Android Auto sockets back off independently.
   A pending approval keeps its original grace period. If only deltas arrive, request
   two fresh pictures before closing that AA socket. [AaProjectionTest], [ProjectionActionTest]
+- [x] Android Auto video accepts only complete bounded Annex B access units. Malformed
+  or dropped units invalidate dependent pictures; a configured IDR restores reference
+  state, mixed SPS/PPS and picture data is not flagged as config-only, and a too-small
+  codec input buffer is never given a truncated unit. Input dequeue is limited to 10 ms;
+  failed decoder candidates release their resources before trying the next.
+  [AaVideoUnitTest]
+- [ ] **Parked, AA decoder recovery** Verify decoder startup, a lost video fragment,
+  a full input queue, and a failed codec setup. Check the next configured IDR restores
+  the picture without a full CarPlay reconnect; an exhausted AA retry budget closes
+  only its own socket. An intentionally still screen must not be treated as lost input.
 - [ ] **Package identity** Match the Actions run number to both the ZIP and APK
   names. Verify SHA256SUMS in the extracted directory. Compare the signing certificate
   with the installed package before attempting an update. Keep app data intact.
@@ -558,6 +585,14 @@ The process restart check does not exercise a phone reboot.
   Disconnect cancels an old request. Full rejoin waits for bounded TEARDOWN before Wi-Fi release.
   Hold back an RTSP /feedback reply and verify screen teardown and setup remain
   responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
+- [x] Advisory feedback still polls every second. Report successful RTT count/min/max/mean
+  every 10 s, immediately on the first reply, stream identity changes, slow replies
+  (at least 200 ms), or recovery. Timeouts and failures remain immediate warnings.
+  [FeedbackDiagnostics tests]
+- [x] Rust logcat records use their actual Android priorities. App log files retain
+  Slipstream debug entries; normal RTSP/event payload traces and repeated iAP2 commands
+  do not overwhelm the report, and warnings/errors remain visible. Now Playing progress
+  logs are summarized without suppressing actual metadata transmission. [logcat tests]
 - [ ] **Parked, cancel during recovery** With the accessory powered, interrupt Wi-Fi.
   During backoff, tap Disconnect in the notification. Let all three dial windows pass
   with Bluetooth still linked. Check there is no outgoing attempt. Reconnect once and
@@ -575,3 +610,8 @@ The process restart check does not exercise a phone reboot.
 [ProjectionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionTest.kt
 [DisconnectedTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/DisconnectedTest.kt
 [ProjectionActionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionActionTest.kt
+[AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
+[VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
+[Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
+[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/b45972e679da1bf162888f77b0a79554c69514ae/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[logcat tests]: ../slipstream-android/src/logcat.rs

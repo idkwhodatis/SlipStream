@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import io.github.cfraz89.slipstream.aa.AndroidAuto
@@ -281,6 +282,7 @@ class ScreenStream(
     @Volatile private var lastOutput = 0L
     val stats = StreamStats(SystemClock.uptimeMillis())
     private val statsLog = Executors.newSingleThreadScheduledExecutor()
+    private val cpuShare = ProcessCpuShare(Process.getElapsedCpuTime(), SystemClock.elapsedRealtime())
     private var backCue: Bitmap? = null
     private var selectCue: Bitmap? = null
     private var sampled = 0
@@ -304,7 +306,8 @@ class ScreenStream(
         codec = c
         Log.i(
             TAG,
-            "Encoding ${width}x$height@$fps with ${c.name}; display ${viewWidth}x$viewHeight at " +
+            "Encoding ${width}x$height@$fps with ${c.name} hardware=${c.codecInfo.isHardwareAccelerated} " +
+                "softwareOnly=${c.codecInfo.isSoftwareOnly}; display ${viewWidth}x$viewHeight at " +
                 "($viewX,$viewY), ${density}dpi",
         )
         val input = c.createInputSurface()
@@ -317,7 +320,7 @@ class ScreenStream(
         val overlays = bars.map { (_, strip) ->
             Relay.Overlay(strip, Bitmap.createBitmap(strip.width(), strip.height(), Bitmap.Config.ARGB_8888))
         }
-        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS) {
+        val r = Relay(input, width, height, layout.display, overlays, fps, STILL_REDRAW_MS, stats) {
             stats.drawn(SystemClock.uptimeMillis())
         }
         relay = r
@@ -360,10 +363,16 @@ class ScreenStream(
     private fun logStats() {
         val memory = ActivityManager.MemoryInfo().also(context.getSystemService(ActivityManager::class.java)::getMemoryInfo)
         val thermal = context.getSystemService(PowerManager::class.java).currentThermalStatus
+        val cpu = cpuShare.take(Process.getElapsedCpuTime(), SystemClock.elapsedRealtime())
+        val cpuText = cpu?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "n/a"
+        val frames = stats.take(SystemClock.uptimeMillis())
+        val stages = stats.stages.take()
+        val decoder = AndroidAuto.videoProgress()
         Reports.log(
-            "Stream: ${stats.take(SystemClock.uptimeMillis())}; ${Shell.workload() ?: "no shell display"}; " +
-                "${AndroidAuto.videoProgress()} thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
-                if (memory.lowMemory) ", low" else "",
+            "Stream: $frames; ${Shell.workload() ?: "no shell display"}; " +
+                "$decoder thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
+                (if (memory.lowMemory) ", low" else "") +
+                "; appCpuCorePct=$cpuText; $stages",
         )
     }
 
@@ -526,8 +535,13 @@ class ScreenStream(
 
         override fun onOutputBufferAvailable(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
             if (c !== codec) return
+            val callbackAt = System.nanoTime()
             lastOutput = SystemClock.uptimeMillis()
-            if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) stats.encoded(lastOutput)
+            val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+            if (!config && info.size > 0) {
+                stats.encoded(lastOutput)
+                stats.stages.output(info.presentationTimeUs, callbackAt)
+            }
             try {
                 val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                 if (keyframe) Log.i(TAG, "Keyframe of ${info.size} bytes")
@@ -538,12 +552,14 @@ class ScreenStream(
                     c.getOutputBuffer(index)?.let {
                         Native.pushFrame(
                             session, generation, it, info.offset, info.size, keyframe,
-                            info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0,
+                            config,
                         )
                     }
                 }
                 c.releaseOutputBuffer(index, false)
             } catch (ignored: IllegalStateException) {
+            } finally {
+                stats.stages.handled(System.nanoTime() - callbackAt)
             }
         }
 

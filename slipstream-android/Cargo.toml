@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 backon = "1.6.0"
-catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "8bd6e87cbb5ed096bf2aed7a75ab74e5c7148ded", default-features = false, features = ["tx", "setup-diagnostics"] }
+catplay_carplay = { git = "https://github.com/idkwhodatis/CatPlay.git", rev = "b45972e679da1bf162888f77b0a79554c69514ae", default-features = false, features = ["tx", "setup-diagnostics"] }
 eyre = "0.6.12"
 iap2-proto = { path = "../iap2-proto" }
 jni = "0.21"

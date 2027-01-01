@@ -6,7 +6,8 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.SystemClock
 import android.view.Surface
-import java.nio.ByteBuffer
+import io.github.cfraz89.slipstream.StageDurations
+import java.util.concurrent.atomic.AtomicLong
 
 /** Reassembles Android Auto's H.264 fragments and decodes onto [surface], asked for at the first frame. */
 class VideoDecoder(
@@ -17,179 +18,167 @@ class VideoDecoder(
 ) {
     private companion object {
         const val TIMEOUT_US = 10_000L
-        /** Fragment flags, including the encrypted bit. */
-        const val ONLY = 11
-        const val FIRST = 9
-        const val MIDDLE = 8
-        const val LAST = 10
+        const val MAX_ACCESS_UNIT = 2 * 1024 * 1024
         const val STALL_MS = 3_000L
     }
 
-    private val assembly = ByteBuffer.allocate(AapMessage.BUFFER_LENGTH * 16)
-    private var corrupt = false
+    private val assembly = AaVideoAssembler(MAX_ACCESS_UNIT)
+    private val reference = AaVideoReference()
+    private val queued = AtomicLong()
+    private val dropped = AtomicLong()
+    private val dequeueTime = StageDurations()
+    @Volatile private var codecDescription = "none"
+    private class DecodeProgress {
+        @Volatile var lastOutputPts = Long.MIN_VALUE
+        @Volatile var firstRenderedMs = 0L
+        @Volatile var lastRenderedMs = 0L
+        @Volatile var rendered = 0L
+
+        val stable get() = rendered >= 30 && lastRenderedMs - firstRenderedMs >= 30_000L
+    }
+
+    @Volatile private var progress = DecodeProgress()
+    private var syncPts: Long? = null
+    private var closed = false
+    private var exhausted = false
     @Volatile private var codec: MediaCodec? = null
     private var output: Thread? = null
     @Volatile private var running = false
     @Volatile private var lastInputMs = 0L
-    @Volatile private var lastRenderedMs = 0L
-    @Volatile private var rendered = 0L
     private var startNs = 0L
     private var restarts = 0
     private var deadline: Runnable? = null
-    private var firstRenderedMs = 0L
     var onFailure: (() -> Unit)? = null
-    val stable get() = rendered >= 30 && lastRenderedMs - firstRenderedMs >= 30_000L
+    val stable get() = progress.stable
 
     internal fun progress(): String {
         val now = SystemClock.elapsedRealtime()
         fun age(at: Long) = if (at == 0L) "none" else (now - at).coerceAtLeast(0L).toString()
-        return "AA decoded=$rendered inputAgeMs=${age(lastInputMs)} outputAgeMs=${age(lastRenderedMs)}"
+        val p = progress
+        return "AA decoded=${p.rendered} inputAgeMs=${age(lastInputMs)} outputAgeMs=${age(p.lastRenderedMs)} " +
+            "aaQueued=${queued.get()} aaDropEvents=${dropped.get()} aaCodec=$codecDescription " +
+            "aaDequeueMs(avg/max/n)=${dequeueTime.take()}"
     }
 
     /** After a lost fragment or a stall. */
     var onNeedKeyframe: (() -> Unit)? = null
 
     /** False if not video data. */
+    @Synchronized
     fun process(message: AapMessage): Boolean {
-        val buf = message.data
-        val len = message.size
-        when (message.flags.toInt()) {
-            ONLY -> {
-                corrupt = false
-                assembly.clear()
-                val start = payloadStart(buf, len) ?: return false
-                decode(buf, start, len - start)
+        val result = assembly.accept(message.flags.toInt(), message.type, message.data, message.size)
+        if (result == AaVideoAssembler.Result.Other) return false
+        if (closed || exhausted) {
+            assembly.reset()
+            return true
+        }
+        when (result) {
+            is AaVideoAssembler.Result.Invalid -> loseReference(result.why)
+            is AaVideoAssembler.Result.Partial -> if (result.replaced) loseReference("unfinished access unit")
+            is AaVideoAssembler.Result.Complete -> {
+                if (result.replaced) loseReference("unfinished access unit")
+                decode(result.unit)
             }
-            FIRST -> {
-                corrupt = false
-                assembly.clear()
-                val start = payloadStart(buf, len) ?: return false
-                assembly.put(buf, start, len - start)
-            }
-            MIDDLE, LAST -> {
-                if (corrupt) return true
-                if (assembly.remaining() < len) {
-                    AaLog.w("Video fragment overflow; waiting for a keyframe")
-                    corrupt = true
-                    assembly.clear()
-                    onNeedKeyframe?.invoke()
-                    return true
-                }
-                assembly.put(buf, 0, len)
-                if (message.flags.toInt() == LAST) {
-                    decode(assembly.array(), 0, assembly.position())
-                    assembly.clear()
-                }
-            }
-            else -> return false
+            AaVideoAssembler.Result.Other -> Unit
         }
         return true
     }
 
-    /** Skips type and timestamp (10 bytes) for data, type only (2) for config. */
-    private fun payloadStart(buf: ByteArray, len: Int): Int? {
-        for (start in intArrayOf(10, 2)) {
-            if (len > start + 4 && buf[start].toInt() == 0 && buf[start + 1].toInt() == 0 &&
-                (buf[start + 2].toInt() == 1 || (buf[start + 2].toInt() == 0 && buf[start + 3].toInt() == 1))
-            ) {
-                return start
-            }
-        }
-        return null
-    }
-
-    @Synchronized
-    private fun decode(buf: ByteArray, offset: Int, size: Int) {
-        val types = nalTypes(buf, offset, size)
-        if (codec == null && types.none { it == 5 || it == 7 }) {
-            if (1 in types && deadline == null) failed()
+    private fun decode(unit: AaVideoUnit) {
+        // Input activity includes pictures dropped during recovery or pressure.
+        if (unit.hasPicture) lastInputMs = SystemClock.elapsedRealtime()
+        if (!reference.maySubmit(unit)) {
+            if (unit.hasPicture) loseReference("waiting for configured IDR")
             return
         }
-        // A full input queue can itself be the symptom of a wedged decoder.
-        if (types.any { it == 1 || it == 5 }) lastInputMs = SystemClock.elapsedRealtime()
         val c = codec ?: start() ?: run {
-            failed()
+            loseReference("decoder unavailable")
             return
         }
         try {
-            val index = c.dequeueInputBuffer(TIMEOUT_US * 30)
+            val before = System.nanoTime()
+            val index = try {
+                c.dequeueInputBuffer(TIMEOUT_US)
+            } finally {
+                dequeueTime.add(System.nanoTime() - before)
+            }
             if (index < 0) {
-                AaLog.w("Decoder input full; frame dropped")
+                loseReference("decoder input full", configurationLost = unit.parameters != 0)
                 return
             }
-            val input = c.getInputBuffer(index) ?: return
+            val input = c.getInputBuffer(index)
+            if (input == null || unit.size > input.capacity()) {
+                // A dequeued slot belongs to this codec until it is queued or the codec retires.
+                restart(c, "decoder input too small for ${unit.size} bytes")
+                return
+            }
             input.clear()
-            val n = minOf(size, input.capacity())
-            input.put(buf, offset, n)
-            val config = isConfig(buf, offset, size)
+            input.put(unit.bytes, unit.offset, unit.size)
+            val pts = (System.nanoTime() - startNs) / 1_000
             c.queueInputBuffer(
-                index, 0, n, (System.nanoTime() - startNs) / 1000,
-                if (config) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
+                index, 0, unit.size, pts,
+                if (unit.configOnly) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0,
             )
+            queued.incrementAndGet()
+            if (!reference.synced && unit.hasIdr) syncPts = pts
+            reference.submitted(unit)
         } catch (e: IllegalStateException) {
             AaLog.e("Decoder input failed", e)
-            restart(c)
+            restart(c, "decoder input failed")
+        } catch (e: IllegalArgumentException) {
+            AaLog.e("Decoder rejected access unit", e)
+            restart(c, "decoder rejected access unit")
         }
-    }
-
-    /** NAL unit types in Annex B data. */
-    private fun nalTypes(buf: ByteArray, offset: Int, size: Int): List<Int> {
-        val types = mutableListOf<Int>()
-        val end = offset + size
-        var i = offset
-        while (i + 3 < end) {
-            if (buf[i].toInt() == 0 && buf[i + 1].toInt() == 0 && buf[i + 2].toInt() == 1) {
-                types += buf[i + 3].toInt() and 0x1F
-                i += 3
-            } else {
-                i++
-            }
-        }
-        return types
-    }
-
-    /** Starts with SPS or PPS. */
-    private fun isConfig(buf: ByteArray, offset: Int, size: Int): Boolean {
-        val nal = if (size > 4 && buf[offset + 2].toInt() == 1) offset + 3 else offset + 4
-        if (nal >= offset + size) return false
-        val type = buf[nal].toInt() and 0x1F
-        return type == 7 || type == 8
     }
 
     private fun start(): MediaCodec? {
-        val surface = surface()?.takeIf { it.isValid } ?: return null
-        val name = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
-            .sortedBy { if (it.isHardwareAccelerated) 0 else 1 }
-            .firstOrNull()?.name
+        val surface = runCatching { surface()?.takeIf { it.isValid } }.getOrElse {
+            AaLog.e("Could not obtain decoder surface", it)
+            null
+        } ?: return null
+        val names = runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
+                .sortedBy { if (it.isHardwareAccelerated) 0 else 1 }
+                .map { it.name }.distinct()
+        }.getOrElse { emptyList() }
+        val c = firstConfiguredAaCodec(
+            if (names.isEmpty()) listOf(null) else names,
+            { name -> if (name == null) MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC) else MediaCodec.createByCodecName(name) },
+            { candidate ->
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_ACCESS_UNIT)
+                // The stream doesn't bound reordering, so decoders buffer a dozen frames without this.
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                candidate.configure(format, surface, null, 0)
+                candidate.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+                candidate.start()
+            },
+            { it.release() },
+            { name, e -> AaLog.e("Could not start decoder ${name ?: "default"}", e) },
+        ) ?: return null
+        codecDescription = runCatching {
+            "${c.name}(hw=${c.codecInfo.isHardwareAccelerated},sw=${c.codecInfo.isSoftwareOnly})"
+        }.getOrDefault("unknown")
+        AaLog.i("Decoder configured for ${width}x$height with $codecDescription")
+        val p = DecodeProgress()
+        progress = p
+        codec = c
+        startNs = System.nanoTime()
+        running = true
         return try {
-            val c = if (name != null) {
-                MediaCodec.createByCodecName(name)
-            } else {
-                MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            }
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024)
-            // The stream doesn't bound reordering, so decoders buffer a dozen frames without this.
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            c.configure(format, surface, null, 0)
-            c.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-            c.start()
-            AaLog.i("Decoder configured for ${width}x$height with ${c.name}")
-            codec = c
-            startNs = System.nanoTime()
-            running = true
-            output = Thread({ drain(c) }, "slipstream-aa-decoder").apply { start() }
+            output = Thread({ drain(c, p) }, "slipstream-aa-decoder").apply { start() }
             c
-        } catch (e: Exception) {
-            AaLog.e("Could not start the decoder", e)
+        } catch (e: RuntimeException) {
+            AaLog.e("Could not start decoder drain", e)
+            retireCodec()
             null
         }
     }
 
     /** Restarts a decoder that takes input but outputs nothing. */
-    private fun drain(c: MediaCodec) {
+    private fun drain(c: MediaCodec, p: DecodeProgress) {
         val info = MediaCodec.BufferInfo()
         var lastOutputMs = SystemClock.elapsedRealtime()
         while (running && codec === c) {
@@ -205,55 +194,82 @@ class VideoDecoder(
                     val bottom = format.getInteger("crop-bottom", h - 1)
                     AaLog.i("Decoder output ${w}x$h, crop ($left,$top)–($right,$bottom), requested ${width}x$height")
                 } else if (index >= 0) {
-                    // On the relay's clock, or the encoder drops it as older than the redraws.
-                    c.releaseOutputBuffer(index, System.nanoTime())
-                    lastOutputMs = SystemClock.elapsedRealtime()
-                    if (codec !== c) return
-                    if (rendered == 0L) firstRenderedMs = lastOutputMs
-                    lastRenderedMs = lastOutputMs
-                    rendered++
+                    // Surface-output codecs need not report a byte size for a rendered picture.
+                    val picture = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 &&
+                        (info.size > 0 || info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0)
+                    if (picture) c.releaseOutputBuffer(index, System.nanoTime()) else c.releaseOutputBuffer(index, false)
+                    if (!running || codec !== c) return
+                    if (picture) {
+                        lastOutputMs = SystemClock.elapsedRealtime()
+                        p.lastOutputPts = maxOf(p.lastOutputPts, info.presentationTimeUs)
+                        if (p.rendered == 0L) p.firstRenderedMs = lastOutputMs
+                        p.lastRenderedMs = lastOutputMs
+                        p.rendered++
+                    }
                 }
             } catch (e: IllegalStateException) {
                 if (running && codec === c) {
                     AaLog.w("Decoder output failed: ${e.message}")
-                    Thread { restart(c) }.start()
+                    Thread { restart(c, "decoder output failed") }.start()
                 }
                 break
             }
             val now = SystemClock.elapsedRealtime()
             if (now - lastOutputMs > STALL_MS && now - lastInputMs < 1000) {
                 AaLog.w("Decoder stalled; restarting")
-                Thread { restart(c) }.start()
+                Thread { restart(c, "decoder stalled") }.start()
                 break
             }
         }
     }
 
     @Synchronized
-    private fun restart(owner: MediaCodec) {
-        if (codec !== owner || !running) return
-        stop()
-        failed()
+    private fun restart(owner: MediaCodec, why: String) {
+        if (codec !== owner || !running || closed) return
+        loseReference(why, retire = true)
     }
 
-    private fun failed() {
+    private fun syncOutputArrived(): Boolean =
+        reference.synced && syncPts?.let { progress.lastOutputPts >= it } == true
+
+    private fun loseReference(why: String, configurationLost: Boolean = false, retire: Boolean = false) {
+        dropped.incrementAndGet()
+        val alreadyWaiting = deadline != null && !syncOutputArrived()
+        if (retire) retireCodec()
+        else if (configurationLost) reference.reset()
+        else reference.lose()
+        syncPts = null
+        if (alreadyWaiting || exhausted || closed) return
+        cancelDeadline()
         if (stable) restarts = 0
-        firstRenderedMs = 0
-        lastRenderedMs = 0
-        rendered = 0
-        if (deadline != null) return
+        val p = progress
+        p.firstRenderedMs = 0
+        p.lastRenderedMs = 0
+        p.rendered = 0
+        AaLog.w("AA video reference lost: $why")
+        requestRecovery()
+    }
+
+    private fun cancelDeadline() {
+        deadline?.let(handler::removeCallbacks)
+        deadline = null
+    }
+
+    private fun requestRecovery() {
+        if (closed || exhausted || deadline != null) return
         if (++restarts > 2) {
+            exhausted = true
             onFailure?.invoke()
             return
         }
-        // An ignored focus request leaves no decoder thread to observe a stall.
+        // A rejected focus request may leave no decoder thread to observe a stall.
         val wait = object : Runnable {
             override fun run(): Unit = synchronized(this@VideoDecoder) {
-                if (deadline !== this) return@synchronized
+                if (deadline !== this || closed) return@synchronized
                 deadline = null
-                if (rendered == 0L) {
-                    stop()
-                    failed()
+                if (!syncOutputArrived()) {
+                    retireCodec()
+                    requestRecovery()
                 }
             }
         }
@@ -262,21 +278,43 @@ class VideoDecoder(
         onNeedKeyframe?.invoke()
     }
 
-    @Synchronized
-    fun stop() {
-        deadline?.let(handler::removeCallbacks)
-        deadline = null
+    private fun retireCodec() {
+        // Reject stale output before stopping the Android component.
         running = false
         val t = output
         output = null
-        if (t != null && t !== Thread.currentThread()) t.join(500)
-        codec?.let {
-            try {
-                it.stop()
-            } catch (ignored: IllegalStateException) {
-            }
-            it.release()
-        }
+        val c = codec
         codec = null
+        codecDescription = "none"
+        reference.reset()
+        assembly.reset()
+        syncPts = null
+        if (t != null && t !== Thread.currentThread()) {
+            try {
+                t.join(500)
+            } catch (ignored: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        if (c != null) {
+            try {
+                c.stop()
+            } catch (e: RuntimeException) {
+                AaLog.w("Decoder stop failed: ${e.message}")
+            } finally {
+                try {
+                    c.release()
+                } catch (e: RuntimeException) {
+                    AaLog.w("Decoder release failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        closed = true
+        cancelDeadline()
+        retireCodec()
     }
 }

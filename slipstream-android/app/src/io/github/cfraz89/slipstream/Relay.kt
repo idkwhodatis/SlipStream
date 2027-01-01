@@ -37,6 +37,7 @@ class Relay(
     private val overlays: List<Overlay>,
     fps: Int,
     private val idleRedrawMs: Long = 500L,
+    private val stats: StreamStats? = null,
     /** For each frame the display draws. On the relay's thread. */
     private val onFrame: () -> Unit = {},
 ) {
@@ -332,8 +333,10 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
 
     private fun draw() {
         val t = texture ?: return
+        val acquiredAt = if (stats != null) System.nanoTime() else 0L
         t.updateTexImage()
         t.getTransformMatrix(matrix)
+        stats?.stages?.acquired(System.nanoTime() - acquiredAt)
         haveFrame = true
         onFrame()
         render()
@@ -392,6 +395,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     }
 
     private fun render() {
+        val renderAt = if (stats != null) System.nanoTime() else 0L
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -443,8 +447,13 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
             }
         }
         // Every producer shares the same monotonic presentation clock at submission.
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestamps.next(System.nanoTime()))
-        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        val ptsNs = timestamps.next(System.nanoTime())
+        val presentationOk = EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
+        val submitAt = if (stats != null) System.nanoTime() else 0L
+        stats?.stages?.submitting(ptsNs / 1_000L, submitAt, submitAt - renderAt, presentationOk)
+        val swapAt = if (stats != null) System.nanoTime() else 0L
+        val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        stats?.stages?.swapped(ptsNs / 1_000L, System.nanoTime() - swapAt, swapped)
         lastDrawMs = SystemClock.uptimeMillis()
     }
 

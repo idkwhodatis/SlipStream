@@ -132,6 +132,8 @@ pub(crate) async fn run_with_metadata<S>(
     let mut artwork = Artwork::default();
     let mut subscription = Subscription::default();
     let mut connected = true;
+    let mut last_update_log = None;
+    let mut queued_updates = 0u64;
     let mut fallback_pending = allow_fallback;
     // Let an ordinary subscription arrive first; the captured AutoKit request was ~1s after SYN.
     let fallback_at = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -227,7 +229,15 @@ pub(crate) async fn run_with_metadata<S>(
                             let groups = update.parameters.len();
                             match iap2.send_packet(ControlByte::with_ack(), sid, bytes).await {
                                 Ok(()) => {
-                                    tracing::info!(status, groups, has_title = !item.title.is_empty(), "iAP2 NowPlayingUpdate queued");
+                                    queued_updates += 1;
+                                    let identity = (item.id(), status, reference);
+                                    if last_update_log.is_none_or(|(previous, at)| {
+                                        previous != identity || now - at >= Duration::from_secs(30)
+                                    }) {
+                                        tracing::info!(status, groups, queued_updates, has_title = !item.title.is_empty(), "iAP2 NowPlayingUpdate queued");
+                                        last_update_log = Some((identity, now));
+                                        queued_updates = 0;
+                                    }
                                     subscription.sent_with_artwork(item, reference);
                                     if let (Some(entry), Some(setup)) = (&file, setup) {
                                         tracing::info!(version=entry.version, "iAP2 artwork setup");

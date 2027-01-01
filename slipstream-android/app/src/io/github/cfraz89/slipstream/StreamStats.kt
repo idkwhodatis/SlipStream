@@ -4,6 +4,7 @@ import java.util.Locale
 
 /** A stream's frames and touches between log lines. Times in ms, on any one clock. */
 class StreamStats(private var since: Long) {
+    internal val stages = VideoStageStats()
     private var drawn = 0
     private var encoded = 0
     private var lastEncoded = since
