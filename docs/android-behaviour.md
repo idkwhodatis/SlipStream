@@ -624,14 +624,19 @@ The process restart check does not exercise a phone reboot.
 - [x] AA transport startup still permits a placeholder frame so SETUP/RECORD
   need not wait for the phone. Each decoder gets a dedicated relay input; a
   Canvas notice, old producer, idle black draw or failed EGL swap cannot publish
-  real-content readiness. The first successfully submitted AA picture per
+  real-content readiness. Retiring an AA decoder immediately invalidates its
+  readiness lease without discarding the held image; a late retirement cannot
+  revoke a replacement. The first successfully submitted AA picture per
   encoder/input generation requests one configured IDR through the shared
   ownership/backpressure budget. Check the visible car display separately from
   the `AA content ready` local-submission log. [RelayContentTest]
 - [x] A broken audio pipe triggers a bounded asynchronous media-pause command
-  and drains/discards PCM during the pause grace instead of sleeping with an
-  unread recorder. The retiring capture owns its pause command and muted route;
-  replacement cancels it before opening a new route. Parked acceptance: end a
+  and drains/discards PCM immediately, including playback query and inert process
+  preparation, instead of sleeping with an unread recorder. A single worker
+  with no stale queue prepares the command, then a live capture may permit it
+  before the absolute deadline. The retiring capture owns its pause attempt and
+  muted route; replacement revokes it and cancels any admitted command before
+  opening a new route. An already dispatched Binder pause cannot be recalled. Parked acceptance: end a
   playing session, reconnect promptly, verify no speaker burst or late pause of
   the replacement and inspect AudioFlinger overflow logs. [AudioPauseDrainTest]
 - [x] Wi-Fi candidates use ordered callback snapshots and exact primary network
@@ -682,7 +687,11 @@ The process restart check does not exercise a phone reboot.
   bytes have a 20 s lease, and accept-to-listen, first-byte and dispatch timing
   are logged separately. A live inbound channel defers competing dial/renewal
   timers; expired handshakes cannot promote a late read or release a newer
-  dial. Slot revocation is atomic with timeout, even if socket creation has not completed;
+  dial. Admission also prunes logically expired unowned sockets before testing
+  capacity if the Handler timeout is delayed. An already joined unclaimed early
+  Wi-Fi route has a fixed maximum 40 s elapsed window through iAP negotiation,
+  until the actual Wi-Fi claim. Repeated incoming sockets do not restart the
+  deadline; a genuine relink may retry within the same window. Slot revocation is atomic with timeout, even if socket creation has not completed;
   late connects from an expired owner cannot claim a fresh slot. [IapChannelTest]
   A spare channel may remain parked only while a session is active. Verify Retry
   on exhaustion and cancellation on disable. Thirty seconds of continuous local relay

@@ -122,6 +122,17 @@ class AccessoryWifiTest {
     }
 
     @Test
+    fun aScopedTimeoutOnlyLeavesItsOwnUnclaimedJoin() {
+        assumeTrue(shellMaySwitch)
+        early(EMULATORS)
+        phone.waitFor("the early join", timeoutMs = 40_000) { wifi.primary }
+        instrumentation.runOnMainSync { wifi.leaveUnclaimed(MISSING) }
+        assertTrue(wifi.primary)
+        instrumentation.runOnMainSync { wifi.leaveUnclaimed(EMULATORS) }
+        assertFalse(wifi.primary)
+    }
+
+    @Test
     fun aClaimedJoinOutlastsAnotherSessionsEnd() {
         assumeTrue(shellMaySwitch)
         val first = Outcome()
@@ -130,6 +141,7 @@ class AccessoryWifiTest {
         assertEquals("joined", join(EMULATORS))
         instrumentation.runOnMainSync {
             wifi.leave(first)
+            wifi.leaveUnclaimed(EMULATORS)
             wifi.leaveUnclaimed()
         }
         assertTrue(wifi.primary)

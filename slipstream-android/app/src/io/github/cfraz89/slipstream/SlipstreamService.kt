@@ -108,7 +108,7 @@ class SlipstreamService : Service() {
     private lateinit var handler: Handler
     private lateinit var bluetooth: Bluetooth
     private lateinit var wifi: AccessoryWifi
-    private var session: Session? = null
+    @Volatile private var session: Session? = null
         set(value) {
             field = value
             changed()
@@ -166,13 +166,27 @@ class SlipstreamService : Service() {
     private lateinit var retryAction: Notification.Action
     private lateinit var useSlipstreamAction: Notification.Action
     /** The session's device. */
-    private var sessionDevice: BluetoothDevice? = null
+    @Volatile private var sessionDevice: BluetoothDevice? = null
     /** Disabled devices already notified about while linked; they aren't again until they relink. */
     private val offered = HashSet<String>()
     private var disconnected: Disconnected? = null
 
-    /** A linked device's WiFi being joined before its session; [giveUp] is due if none starts. */
-    private class EarlyWifi(val address: String, val giveUp: Runnable)
+    /** A linked device's WiFi being joined before its session; it has one elapsed-time budget. */
+    private inner class EarlyWifi(val device: BluetoothDevice, val details: WifiDetails, val window: EarlyWifiWindow) {
+        val address = device.address
+        val giveUp = Runnable { check() }
+
+        fun check() {
+            if (earlyWifi !== this) return
+            handler.removeCallbacks(giveUp)
+            val wait = window.waitMs(now(), bluetooth.inboundWaitMs(device))
+            if (wait != null) handler.postDelayed(giveUp, wait)
+            else {
+                Log.i(TAG, "${name(device)} did not claim WiFi in time; leaving its speculative route")
+                giveUpEarly(address)
+            }
+        }
+    }
 
     private var earlyWifi: EarlyWifi? = null
     /** Addresses whose last link came to nothing: not joined early until they stream. */
@@ -182,19 +196,22 @@ class SlipstreamService : Service() {
         val address = device.address
         if (session != null || address in noEarlyWifi || blocker() != null) return
         val details = SavedWifi(this).of(address) ?: return
-        endEarlyWifi()
-        earlyWifi = EarlyWifi(address) {
-            val live = earlyWifi?.takeIf { it.address == address }
-            if (live != null) {
-                val wait = bluetooth.inboundWaitMs(device)
-                if (wait != null) handler.postDelayed(live.giveUp, wait)
-                else {
-                    Log.i(TAG, "${name(device)} started no session; leaving its WiFi")
-                    giveUpEarly(address)
-                }
+        earlyWifi?.let {
+            if (it.address == address) {
+                // A genuine down/up may restart a stale network, but duplicate link
+                // events cannot recreate the route and even a relink has the original budget.
+                val retry = it.window.relink(now(), bluetooth.inboundWaitMs(device))
+                it.check()
+                if (retry && earlyWifi === it) wifi.joinEarly(it.details)
+                return
             }
-        }.also { handler.postDelayed(it.giveUp, EARLY_WIFI_MS) }
-        wifi.joinEarly(details)
+            // A different device's speculation supersedes the old unclaimed route.
+            giveUpEarly(it.address)
+        }
+        val waiting = EarlyWifi(device, details, EarlyWifiWindow(now(), EARLY_WIFI_MS, InboundIapWindow.WAIT_MS))
+        earlyWifi = waiting
+        waiting.check()
+        if (earlyWifi === waiting) wifi.joinEarly(details)
     }
 
     /** Leaves the WiFi to the session, or to [AccessoryWifi.leaveUnclaimed]. */
@@ -205,9 +222,9 @@ class SlipstreamService : Service() {
 
     private fun giveUpEarly(address: String) {
         noEarlyWifi.add(address)
-        if (earlyWifi?.address != address) return
+        val waiting = earlyWifi?.takeIf { it.address == address } ?: return
         endEarlyWifi()
-        wifi.leaveUnclaimed()
+        wifi.leaveUnclaimed(waiting.details)
     }
 
     private fun disconnected(next: Disconnected?) {
@@ -244,13 +261,19 @@ class SlipstreamService : Service() {
         Native.init(File(filesDir, "homekit.bin").path, Reports.CORE)
         thread.start()
         handler = Handler(thread.looper)
-        wifi = AccessoryWifi(this, handler)
+        wifi = AccessoryWifi(this, handler, beforeClaim = {
+            // The join and timeout both run on this handler. Check elapsed time
+            // before claiming, even if the uptime timer has not yet caught up.
+            earlyWifi?.check()
+            endEarlyWifi()
+        })
         AccessoryWifi.reset()
         bluetooth = Bluetooth(
             this, handler,
             onOpened = { socket -> handler.post { opened(socket) } },
             onSpoken = { channel -> handler.post { accept(channel) } },
             inSession = { session != null },
+            sessionOwns = { device -> session != null && sessionDevice == device },
             onChanged = ::changed,
         )
         // Devices dial iAP only on a fresh link, if at all, and some drop one left unused.
@@ -281,8 +304,8 @@ class SlipstreamService : Service() {
         bluetooth.setOnDeviceUnlinked { device ->
             cancelDial()
             earlyWifi?.takeIf { it.address == device.address }?.let {
-                handler.removeCallbacks(it.giveUp)
-                handler.postDelayed(it.giveUp, EARLY_WIFI_UNLINKED_MS)
+                it.window.unlinked(now(), EARLY_WIFI_UNLINKED_MS)
+                it.check()
             }
             val address = device.address.uppercase()
             if (holdsOff(device)) disconnected(disconnected?.next(now(), false, GONE_MS))
@@ -384,6 +407,7 @@ class SlipstreamService : Service() {
         NearbyDevices.put(NearbyDevice(device.address, shown(device), NearbyDevice.State.DISCONNECTED))
         // Keep the slot until the old display, audio and WiFi have all been released.
         session?.stop() ?: bluetooth.closeChannels()
+        endEarlyWifi()
         wifi.leaveUnclaimed()
         waitingSince = now()
         status(WAITING)
@@ -673,6 +697,8 @@ class SlipstreamService : Service() {
     private val update: Runnable = Runnable {
         if (!running) return@Runnable
         handler.removeCallbacks(update)
+        // Handler timers count uptime; any activity after sleep must also honor elapsed time.
+        earlyWifi?.check()
         bluetooth.refreshRecord()
         AndroidAutoBlocker.refresh(this)
         // The phone remote hides the offer while paused.
@@ -834,9 +860,14 @@ class SlipstreamService : Service() {
         }
         if (refused(socket.remoteDevice)) return bluetooth.close(socket)
         cancelAttempts()
-        endEarlyWifi()
-        offerWait = OFFER_WAIT_MS
         val device = socket.remoteDevice
+        earlyWifi?.let {
+            if (it.address == device.address) {
+                it.window.promote(now(), bluetooth.inboundWaitMs(device))
+                it.check()
+            } else giveUpEarly(it.address)
+        }
+        offerWait = OFFER_WAIT_MS
         holdScanning()
         status("Connecting to ${shown(device)}")
         Profiles.connecting(this, device.address, name(device))
@@ -855,6 +886,7 @@ class SlipstreamService : Service() {
             }
             session = null
             sessionDevice = null
+            endEarlyWifi()
             wifi.leaveUnclaimed()
             val adapter = Reconnects.recoverScreen(name(device), ended.streamed, ended.error, ended.reconnectRequested)
             val recover = ended.streamed || ended.endReason == Projection.End.TRANSPORT ||
@@ -908,8 +940,9 @@ class SlipstreamService : Service() {
                 relinkAfterSession(device, if (switchingOff) SWITCH_OFF_MS else 0L)
             }
         }
-        session = started
+        // Publish the device before the volatile session for listener-thread spare checks.
         sessionDevice = device
+        session = started
         show()
         try {
             started.start(bluetooth.name(), address.real ?: bluetooth.placeholderAddress(), codec())
@@ -919,6 +952,7 @@ class SlipstreamService : Service() {
             bluetooth.closeChannels()
             session = null
             sessionDevice = null
+            endEarlyWifi()
             wifi.leaveUnclaimed()
             Profiles.disconnected(this)
             if (eligible(device) && !failed(device)) relinkAfterSession(device)

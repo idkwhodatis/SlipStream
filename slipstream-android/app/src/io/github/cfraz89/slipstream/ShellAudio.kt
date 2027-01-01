@@ -32,6 +32,7 @@ object ShellAudio {
     private const val VOLUME_CHUNKS = 50
 
     private var current: Capture? = null
+    private val pauseWorker = AudioPauseWorker()
 
     private class Capture(private val route: MediaRoute, val record: AudioRecord, val audio: AudioManager) {
         private val volume = MediaVolume(audio)
@@ -53,11 +54,22 @@ object ShellAudio {
     }
 
     /** Retain the shell command that works for this UID, but never wait for it on the PCM pump. */
-    private class PauseProcess(private val process: java.lang.Process) : AudioPauseCommand {
+    private class PauseProcess(private val process: java.lang.Process) : PreparedAudioPauseCommand {
         override fun exitCode(): Int? = try {
             process.exitValue()
         } catch (ignored: IllegalThreadStateException) {
             null
+        }
+
+        // The fresh pipe contains no pending writes. Admission sends a single tiny permit;
+        // process creation and all Binder work remain outside the ownership gate.
+        override fun dispatch() {
+            // A complete line is sufficient for the gate script. Do not close/flush
+            // again on failure: close may retry buffered input after retirement.
+            // The process reaper closes its streams when it exits.
+            val input = process.outputStream
+            input.write("pause\n".toByteArray())
+            input.flush()
         }
 
         override fun cancel() = safely("cancel audio pause command") {
@@ -188,7 +200,7 @@ object ShellAudio {
                 }
             }
         } catch (ignored: IOException) {
-            pauseAndDrain(capture, bytes)
+            pauseAndDrain(capture, bytes, SystemClock.elapsedRealtime())
         } catch (e: RuntimeException) {
             Log.w(TAG, "Audio output capture failed", e)
         } finally {
@@ -204,37 +216,52 @@ object ShellAudio {
         }
     }
 
-    private fun pauseAndDrain(capture: Capture, bytes: ByteArray) {
-        // The pipe reader disappeared. Keep the muted route until pause has had time to take
-        // effect, but continue consuming/discarding its PCM instead of sleeping with AudioRecord
-        // running. An old capture cannot launch a pause after release/replacement has retired it.
+    private fun pauseAndDrain(capture: Capture, bytes: ByteArray, startedAt: Long) {
+        // The pipe reader disappeared. Drain immediately, even if the playback query or process
+        // creation gets stuck. Keep the muted route until pause grace or its absolute deadline.
         try {
-            if (!capture.running || !MediaPlayback.playing(capture.audio)) return
-            val command = capture.lifetime.beginPause {
-                val process = ProcessBuilder("cmd", "media_session", "dispatch", "pause")
-                    .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
-                Log.i(TAG, "Pausing the phone's media")
-                PauseProcess(process)
-            } ?: return
+            val attempt = capture.lifetime.beginPause(startedAt) ?: return
+            if (!pauseWorker.start { preparePause(capture, attempt) }) {
+                Log.w(TAG, "Audio pause worker still busy; skipping stale pause")
+                attempt.skip()
+            }
             val result = drainAfterAudioPause(
-                command, { capture.running }, SystemClock::elapsedRealtime,
+                attempt, { capture.running }, SystemClock::elapsedRealtime,
                 { capture.record.read(bytes, 0, bytes.size, AudioRecord.READ_NON_BLOCKING) },
-                { Thread.sleep(PAUSE_POLL_MS) },
+                { Thread.sleep(PAUSE_POLL_MS) }, startedAt,
             )
             when (result) {
-                AudioPauseDrainResult.COMMAND_TIMEOUT -> Log.w(TAG, "Audio pause command timed out")
+                AudioPauseDrainResult.COMMAND_TIMEOUT -> Log.w(TAG, "Audio pause preparation or command timed out")
                 AudioPauseDrainResult.READ_FAILED -> if (capture.running) Log.w(TAG, "Audio pause drain failed")
-                AudioPauseDrainResult.COMPLETE -> command.exitCode()?.takeIf { it != 0 }?.let {
+                AudioPauseDrainResult.COMPLETE -> attempt.exitCode()?.takeIf { it != 0 }?.let {
                     Log.w(TAG, "Audio pause command failed: $it")
                 }
-                AudioPauseDrainResult.STOPPED -> Unit
+                AudioPauseDrainResult.STOPPED, AudioPauseDrainResult.SKIPPED -> Unit
             }
-        } catch (e: IOException) {
-            Log.w(TAG, "Couldn't pause the phone's media", e)
         } catch (ignored: InterruptedException) {
             Thread.currentThread().interrupt()
         } catch (e: RuntimeException) {
             Log.w(TAG, "Couldn't drain audio during pause", e)
+        }
+    }
+
+    private fun preparePause(capture: Capture, attempt: AudioPauseAttempt) {
+        try {
+            val dispatched = attempt.prepare(SystemClock::elapsedRealtime, { MediaPlayback.playing(capture.audio) }) {
+                // Start an inert subprocess. A late process creation is cancelled without
+                // dispatch; only a still-current capture sends the single line permit.
+                val script = "IFS= read -r permit && [ \"\$permit\" = pause ] && exec cmd media_session dispatch pause"
+                val process = ProcessBuilder("/system/bin/sh", "-c", script)
+                    .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+                PauseProcess(process)
+            }
+            if (dispatched) Log.i(TAG, "Pausing the phone's media")
+        } catch (e: IOException) {
+            Log.w(TAG, "Couldn't pause the phone's media", e)
+            attempt.skip()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Couldn't prepare audio pause", e)
+            attempt.skip()
         }
     }
 }

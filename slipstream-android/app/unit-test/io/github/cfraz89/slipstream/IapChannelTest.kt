@@ -85,6 +85,115 @@ class IapChannelTest {
     }
 
     @Test
+    fun admissionReclaimsElapsedReservationsBeforeCountingSlots() {
+        val first = InboundIapWindow(0)
+        val second = InboundIapWindow(100L)
+        assertTrue(second.listen(200L))
+        val unrelated = InboundIapWindow(0)
+        val channels = linkedMapOf("device/a" to first, "device/b" to second, "other/a" to unrelated)
+        val matches: (String) -> Boolean = { it.startsWith("device/") }
+
+        // The Handler has not delivered either timeout yet, e.g. after deep sleep.
+        val closing = reclaimInboundSlots(channels, 25_000L, false, matches) { it }
+        assertEquals(listOf("device/a", "device/b"), closing)
+        assertEquals(0, channels.keys.count(matches))
+        assertEquals(IapHandshake.Phase.EXPIRED, first.handshake.phase)
+        assertEquals(IapHandshake.Phase.EXPIRED, second.handshake.phase)
+        assertNull(second.spoke(25_001L))
+        assertFalse(first.listen(25_001L))
+        // A stale timer cannot act on a new reservation; other devices remain unaffected.
+        val fresh = InboundIapWindow(25_000L)
+        channels["device/c"] = fresh
+        assertFalse(first.expire(25_002L))
+        assertTrue(fresh.listen(25_002L))
+        assertNotNull(fresh.spoke(25_003L))
+        assertSame(unrelated, channels["other/a"])
+    }
+
+    @Test
+    fun activeSessionKeepsSpokenOwnerAndStartedSpareButNeverExpiredUnstartedSocket() {
+        val owner = InboundIapWindow(0)
+        assertTrue(owner.listen(500L))
+        assertNotNull(owner.spoke(501L))
+        val spare = InboundIapWindow(0)
+        assertTrue(spare.listen(200L))
+        val unstarted = InboundIapWindow(0)
+        val channels = linkedMapOf("owner" to owner, "spare" to spare, "unstarted" to unstarted)
+        assertEquals(listOf("unstarted"), reclaimInboundSlots(channels, 25_000L, true, { true }) { it })
+        assertEquals(setOf("owner", "spare"), channels.keys)
+        assertNull(spare.spoke(25_002L))
+        assertTrue(spare.expire(25_003L)) // its ordinary timeout parks it
+        assertTrue(reclaimInboundSlots(channels, 25_004L, true, { true }) { it }.isEmpty())
+        assertEquals(listOf("spare"), reclaimInboundSlots(channels, 25_005L, false, { true }) { it })
+        assertSame(owner, channels["owner"])
+    }
+
+    @Test
+    fun speculativeWifiHasOneDeadlineEvenWithRepeatedInboundWindows() {
+        val wifi = EarlyWifiWindow(0, 20_000L, InboundIapWindow.WAIT_MS)
+        assertEquals(20_000L, wifi.waitMs(0, null))
+        val first = InboundIapWindow(19_000L)
+        assertEquals(19_000L, wifi.waitMs(20_000L, first.waitMs(20_000L)))
+        val second = InboundIapWindow(38_000L)
+        assertEquals(1_000L, wifi.waitMs(39_000L, second.waitMs(39_000L)))
+        val third = InboundIapWindow(39_500L)
+        // No new grace for the next inbound, even though its own lease remains valid.
+        assertNull(wifi.waitMs(40_000L, third.waitMs(40_000L)))
+        assertNotNull(third.waitMs(40_000L))
+        assertNull(wifi.waitMs(100_000L, third.waitMs(100_000L)))
+    }
+
+    @Test
+    fun speculativeWifiExpiresOnLinkLossOrEarlyInboundEndWithoutResettingBudget() {
+        val wifi = EarlyWifiWindow(1_000L, 20_000L, InboundIapWindow.WAIT_MS)
+        wifi.unlinked(2_000L, 6_000L)
+        assertEquals(6_000L, wifi.waitMs(2_000L, null))
+        wifi.unlinked(7_000L, 6_000L)
+        assertEquals(1_000L, wifi.waitMs(7_000L, null))
+        assertEquals(500L, wifi.waitMs(8_000L, 500L))
+        assertNull(wifi.waitMs(8_200L, null))
+    }
+
+    @Test
+    fun promotionKeepsUnclaimedWifiBoundedEvenIfNativeNegotiationStalls() {
+        val wifi = EarlyWifiWindow(0, 20_000L, InboundIapWindow.WAIT_MS)
+        wifi.promote(38_000L, 1_000L)
+        // The iAP first byte arrived, but the session has not called AccessoryWifi.join.
+        assertEquals(2_000L, wifi.waitMs(38_000L, null))
+        wifi.unlinked(38_100L, 1L)
+        assertEquals(1_500L, wifi.waitMs(38_500L, null))
+        assertNull(wifi.waitMs(40_000L, null))
+        assertNull(wifi.waitMs(65_000L, null))
+        // A delayed first-byte callback cannot resurrect speculation.
+        val expired = EarlyWifiWindow(0, 20_000L, InboundIapWindow.WAIT_MS)
+        expired.promote(41_000L, 1_000L)
+        assertNull(expired.waitMs(41_000L, null))
+    }
+
+    @Test
+    fun genuineRelinkCanRetryButDuplicatesAndSuccessiveRelinksCannotResetBudget() {
+        val wifi = EarlyWifiWindow(0, 20_000L, InboundIapWindow.WAIT_MS)
+        assertFalse(wifi.relink(1_000L, null))
+        wifi.unlinked(2_000L, 6_000L)
+        assertTrue(wifi.relink(5_000L, null))
+        // Restoring the initial soft deadline does not renew the original lease.
+        assertEquals(15_000L, wifi.waitMs(5_000L, null))
+        assertFalse(wifi.relink(5_100L, null))
+        wifi.unlinked(9_000L, 6_000L)
+        assertFalse(wifi.relink(12_000L, null))
+        assertEquals(8_000L, wifi.waitMs(12_000L, null))
+        assertNull(wifi.waitMs(40_000L, 20_000L))
+    }
+
+    @Test
+    fun relinkAfterShortenedDeadlineCannotReviveSpeculativeWifi() {
+        val wifi = EarlyWifiWindow(0, 20_000L, InboundIapWindow.WAIT_MS)
+        wifi.unlinked(2_000L, 6_000L)
+        assertFalse(wifi.relink(8_001L, null))
+        assertNull(wifi.waitMs(8_001L, null))
+    }
+
+    @Test
     fun previousDeadlineCannotCloseANewerHandshakePhase() {
         val outbound = IapHandshake(IapHandshake.Phase.CONNECTING)
         assertTrue(outbound.connected())

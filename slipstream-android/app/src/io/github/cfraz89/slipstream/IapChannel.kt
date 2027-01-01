@@ -69,12 +69,78 @@ internal class InboundIapWindow(val acceptedAt: Long) {
 
     fun expire(now: Long) = now >= deadline && handshake.expire(handshake.phase)
 
+    /** Idle admission must not count an expired reservation just because its Handler has not
+     * executed the timeout yet. Never reclaim a spoken owner or a parked, started spare
+     * while the session remains active.
+     */
+    fun reclaimExpired(now: Long, sessionActive: Boolean): Boolean = when (handshake.phase) {
+        IapHandshake.Phase.EXPIRED -> !sessionActive
+        IapHandshake.Phase.AWAITING_SPEECH -> !sessionActive && expire(now)
+        else -> expire(now)
+    }
+
     // SPOKEN owns the queued dispatch; it is posted atomically with the phase transition.
     // Poll with a non-zero delay in case a competing timer was already queued first.
     fun waitMs(now: Long): Long? = when (handshake.phase) {
         IapHandshake.Phase.ACCEPTED, IapHandshake.Phase.AWAITING_SPEECH -> (deadline - now).takeIf { it > 0L }
         IapHandshake.Phase.SPOKEN -> 1_000L
         else -> null
+    }
+}
+
+/** Remove stale reservations and revoke their leases before the same admission counts slots.
+ * Caller holds the channel lock. Close returned sockets outside it.
+ */
+internal fun <S, C> reclaimInboundSlots(
+    channels: MutableMap<S, C>,
+    now: Long,
+    sessionActive: Boolean,
+    matches: (S) -> Boolean,
+    inbound: (C) -> InboundIapWindow?,
+): List<S> {
+    val closing = channels.entries.filter {
+        matches(it.key) && inbound(it.value)?.reclaimExpired(now, sessionActive) == true
+    }.map { it.key }
+    closing.forEach(channels::remove)
+    return closing
+}
+
+/** One immutable maximum lifetime for speculative WiFi, not a new grace for each socket. */
+internal class EarlyWifiWindow(startedAt: Long, waitMs: Long, graceMs: Long) {
+    private val softDeadline = startedAt + waitMs
+    private var due = softDeadline
+    private val hardDeadline = softDeadline + graceMs
+    private var disconnected = false
+    private var retried = false
+    private var promoting = false
+
+    fun unlinked(now: Long, waitMs: Long) {
+        if (promoting) return
+        disconnected = true
+        due = minOf(due, now + waitMs)
+    }
+
+    /** Only a genuine down/up transition can retry; never revive an elapsed lease. */
+    fun relink(now: Long, inboundWaitMs: Long?): Boolean {
+        if (promoting || !disconnected || waitMs(now, inboundWaitMs) == null) return false
+        disconnected = false
+        due = softDeadline
+        if (retried) return false
+        retried = true
+        return true
+    }
+
+    /** First iAP bytes do not yet own WiFi. Keep the hard watchdog through negotiation. */
+    fun promote(now: Long, inboundWaitMs: Long?) {
+        if (waitMs(now, inboundWaitMs) != null) promoting = true
+    }
+
+    /** The next check, or null if the speculative route must be released now. */
+    fun waitMs(now: Long, inboundWaitMs: Long?): Long? {
+        if (now >= hardDeadline) return null
+        if (promoting) return hardDeadline - now
+        if (now < due) return due - now
+        return inboundWaitMs?.coerceAtMost(hardDeadline - now)?.takeIf { it > 0L }
     }
 }
 

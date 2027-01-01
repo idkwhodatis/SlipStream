@@ -415,10 +415,12 @@ class ScreenStream(
         reshowBars?.invoke()
     }
 
-    fun newInputSurface(aaContent: Boolean = false): Surface? {
+    fun newInputSurface(): Surface? = newInput(false)?.surface
+
+    fun newInput(aaContent: Boolean): RelayInput? {
         val r = relay ?: return null
         val input = try {
-            r.newInputSurface(aaContent)
+            r.newInput(aaContent)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Relay input failed", e)
             null

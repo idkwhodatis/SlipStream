@@ -29,6 +29,7 @@ import io.github.cfraz89.slipstream.Mappings
 import io.github.cfraz89.slipstream.Session
 import io.github.cfraz89.slipstream.Profiles
 import io.github.cfraz89.slipstream.R
+import io.github.cfraz89.slipstream.RelayInput
 import io.github.cfraz89.slipstream.ScreenStream
 import io.github.cfraz89.slipstream.Shell
 import io.github.cfraz89.slipstream.shared
@@ -106,7 +107,7 @@ object AndroidAuto {
     @Synchronized
     fun open(
         context: Context, width: Int, height: Int, target: Surface,
-        newInput: (Boolean) -> Surface?, crop: (Float, Float) -> Unit,
+        newInput: (Boolean) -> RelayInput?, crop: (Float, Float) -> Unit,
     ): Runnable {
         val choice = DevicePrefs.aaResolution(context)
         val app = context.applicationContext
@@ -174,7 +175,7 @@ object AndroidAuto {
     /** Not the object's lock: close() holds that while a decoder stops. */
     private val surfaceLock = Any()
     private var target: Surface? = null
-    private var replaceInput: ((Boolean) -> Surface?)? = null
+    private var replaceInput: ((Boolean) -> RelayInput?)? = null
     private var decoderTarget = false
     /** Drawing claims [target], so a decoder then needs a fresh surface. */
     private var noticeShown = false
@@ -302,7 +303,7 @@ object AndroidAuto {
             // A notice must not be submitted on a decoder-tagged surface,
             // including after a failed decoder start with no picture.
             if (decoderTarget) {
-                target = replaceInput?.invoke(false) ?: return
+                target = replaceInput?.invoke(false)?.surface ?: return
                 decoderTarget = false
             }
             val t = target ?: return
@@ -314,10 +315,10 @@ object AndroidAuto {
     }
 
     /** Each decoder attempt gets an exclusive producer, never a notice or old decoder surface. */
-    private fun decoderSurface(owner: AaProjection): Surface? = synchronized(surfaceLock) {
+    private fun decoderSurface(owner: AaProjection): RelayInput? = synchronized(surfaceLock) {
         if (projection !== owner) return@synchronized null
         val fresh = replaceInput?.invoke(true) ?: return@synchronized null
-        target = fresh
+        target = fresh.surface
         decoderTarget = true
         noticeShown = false
         noticeHeading = null

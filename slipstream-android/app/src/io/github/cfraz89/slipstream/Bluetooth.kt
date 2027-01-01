@@ -41,6 +41,7 @@ class Bluetooth(
     private val onOpened: (BluetoothSocket) -> Boolean,
     private val onSpoken: (IapChannel) -> Boolean,
     private val inSession: () -> Boolean,
+    private val sessionOwns: (BluetoothDevice) -> Boolean,
     /** Links, bonds, services, the adapter or Android Auto changed. */
     private val onChanged: () -> Unit,
 ) {
@@ -723,15 +724,25 @@ class Bluetooth(
      * Authorization and starting its reader still happen on the handler.
      */
     private fun accepted(socket: BluetoothSocket, acceptedAt: Long) {
-        val owner = synchronized(channelLock) {
-            if (!running || channels.keys.count { it.remoteDevice == socket.remoteDevice } >= 2) null
-            else {
-                val inbound = InboundIapWindow(acceptedAt)
-                Channel(inbound.handshake, inbound).also { channels[socket] = it }
+        val (owner, closing) = synchronized(channelLock) {
+            if (!running) null to emptyList() else {
+                val closing = reclaimInboundSlots(channels, SystemClock.elapsedRealtime(), sessionOwns(socket.remoteDevice),
+                    { it.remoteDevice == socket.remoteDevice }, Channel::inbound)
+                val owner = if (channels.keys.count { it.remoteDevice == socket.remoteDevice } >= 2) null
+                else {
+                    val inbound = InboundIapWindow(acceptedAt)
+                    Channel(inbound.handshake, inbound).also { channels[socket] = it }
+                }
+                owner to closing
             }
+        }
+        closing.forEach {
+            closeQuietly(it)
+            Log.i(TAG, "Reclaimed elapsed iAP reservation for ${it.remoteDevice.address}")
         }
         if (owner == null) {
             closeQuietly(socket)
+            if (closing.isNotEmpty()) onChanged()
             return
         }
         Log.i(TAG, "iAP inbound accept address=${socket.remoteDevice.address} atMs=$acceptedAt")
@@ -769,7 +780,7 @@ class Bluetooth(
             val inbound = owner.inbound ?: return
             val started = inbound.handshake.phase == IapHandshake.Phase.AWAITING_SPEECH
             if (!inbound.expire(now)) return
-            val keep = started && inSession()
+            val keep = started && sessionOwns(socket.remoteDevice)
             if (!keep) channels.remove(socket)
             keep
         }
@@ -780,7 +791,7 @@ class Bluetooth(
 
     /** A spare may be parked while another channel owns the session, but cannot be promoted late. */
     private fun expireSpeech(socket: BluetoothSocket): Boolean {
-        val keepSpare = inSession()
+        val keepSpare = sessionOwns(socket.remoteDevice)
         synchronized(channelLock) {
             val handshake = channels[socket]?.handshake ?: return false
             if (!handshake.expire(IapHandshake.Phase.AWAITING_SPEECH)) return false

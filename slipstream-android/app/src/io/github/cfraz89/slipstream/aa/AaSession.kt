@@ -114,6 +114,9 @@ class AaSession(
     private fun finishSession() {
         if (!running) return
         running = false
+        // The CarPlay relay may stay alive and draw its held picture during this AA-only end.
+        // Close the decoder input before other teardown, without waiting on its GL thread.
+        decoder.closeInput()
         microphone.detach()
         stopNight?.run()
         stopNight = null

@@ -30,7 +30,11 @@ import java.util.concurrent.Executors
  *
  * Used on the handler.
  */
-class AccessoryWifi(context: Context, private val handler: Handler) {
+class AccessoryWifi(
+    context: Context,
+    private val handler: Handler,
+    private val beforeClaim: () -> Unit = {},
+) {
     interface Result {
         /** [mac] is the phone's; null where Android hides it. */
         fun joined(iface: String, mac: String?)
@@ -154,6 +158,7 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
 
     /** [result] is called once, on the handler. */
     fun join(details: WifiDetails, bssid: String?, result: Result) {
+        beforeClaim()
         val claim = Claim(bssid, result)
         val early = attempt?.takeIf { it.wifi == details }
         if (early == null) {
@@ -422,8 +427,9 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     }
 
     /** Leaves an early join no session has claimed. */
-    fun leaveUnclaimed() {
-        if (attempt?.claim == null) leave()
+    fun leaveUnclaimed(details: WifiDetails? = null) {
+        val current = attempt
+        if (current?.claim == null && (details == null || current?.wifi == details)) leave()
     }
 
     /** Releasing the request drops the connection. */

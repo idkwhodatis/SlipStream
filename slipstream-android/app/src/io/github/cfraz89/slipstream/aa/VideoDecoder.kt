@@ -5,13 +5,13 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.SystemClock
-import android.view.Surface
+import io.github.cfraz89.slipstream.RelayInput
 import io.github.cfraz89.slipstream.StageDurations
 import java.util.concurrent.atomic.AtomicLong
 
 /** Reassembles Android Auto's H.264 fragments and decodes onto [surface], asked for at the first frame. */
 class VideoDecoder(
-    private val surface: () -> Surface?,
+    private val surface: () -> RelayInput?,
     private val width: Int,
     private val height: Int,
     private val handler: android.os.Handler,
@@ -58,6 +58,7 @@ class VideoDecoder(
     private var exhausted = false
     @Volatile private var codec: MediaCodec? = null
     private var output: Thread? = null
+    private var producer: RelayInput? = null
     @Volatile private var running = false
     @Volatile private var lastInputMs = 0L
     private var startNs = 0L
@@ -158,10 +159,15 @@ class VideoDecoder(
     }
 
     private fun start(): MediaCodec? {
-        val surface = runCatching { surface()?.takeIf { it.isValid } }.getOrElse {
+        val producer = runCatching { surface() }.getOrElse {
             AaLog.e("Could not obtain decoder surface", it)
             null
         } ?: return null
+        this.producer = producer
+        if (!producer.surface.isValid) {
+            retireProducer()
+            return null
+        }
         val c = firstConfiguredAaCodec(
             choices.available(),
             { name ->
@@ -176,13 +182,16 @@ class VideoDecoder(
                 // The stream doesn't bound reordering, so decoders buffer a dozen frames without this.
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                candidate.configure(format, surface, null, 0)
+                candidate.configure(format, producer.surface, null, 0)
                 candidate.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                 candidate.start()
             },
             { it.release() },
             { name, e -> AaLog.e("Could not start decoder ${name ?: "default"}", e) },
-        ) ?: return null
+        ) ?: run {
+            retireProducer()
+            return null
+        }
         codecDescription = runCatching {
             "${c.name}(hw=${c.codecInfo.isHardwareAccelerated},sw=${c.codecInfo.isSoftwareOnly})"
         }.getOrDefault("unknown")
@@ -304,9 +313,16 @@ class VideoDecoder(
         onNeedKeyframe?.invoke()
     }
 
+    private fun retireProducer() {
+        producer?.retire()
+        producer = null
+    }
+
     private fun retireCodec() {
-        // Reject stale output before stopping the Android component.
+        // Revoke producer readiness before waiting for decoder drain/stop, even when
+        // the relay intentionally holds its previous image during an AA-only retry.
         running = false
+        retireProducer()
         val t = output
         output = null
         val c = codec
@@ -337,10 +353,17 @@ class VideoDecoder(
         }
     }
 
+    /** Close producer readiness before potentially slow microphone/codec teardown. */
     @Synchronized
-    fun stop() {
+    internal fun closeInput() {
         closed = true
         cancelDeadline()
+        retireProducer()
+    }
+
+    @Synchronized
+    fun stop() {
+        closeInput()
         retireCodec()
     }
 }

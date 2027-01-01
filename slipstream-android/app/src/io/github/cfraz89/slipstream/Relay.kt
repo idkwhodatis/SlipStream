@@ -42,7 +42,7 @@ class Relay(
     private val stats: StreamStats? = null,
     /** An owner capable of disconnecting the consumer can defer cleanup after a stalled GL request. */
     private val requestTimeoutMs: Long? = null,
-    /** New producer generation or its first AA picture submitted successfully; on the relay thread. */
+    /** Producer generation/readiness; may run on the decoder or relay thread, no GL or surface locks. */
     private val onContent: (Long, Boolean) -> Unit = { _, _ -> },
     /** For each frame the display draws. On the relay's thread. */
     private val onFrame: () -> Unit = {},
@@ -144,7 +144,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     private val crop = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
     private val drawn = FloatArray(16)
     private var haveFrame = false
-    private val content = RelayContent()
+    private val content = RelayContent(onContent)
     private var lastDrawMs = 0L
     private var pendingScreen: ((Bitmap) -> Unit)? = null
     private var barProgram = 0
@@ -222,7 +222,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
             EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) { "Cannot create relay EGL window" }
 
         program = link(VERTEX, FRAGMENT)
-        newInput()
+        replaceInput()
 
         quad = ByteBuffer.allocateDirect(QUAD.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer().put(QUAD)
@@ -261,13 +261,18 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     }
 
     /** A released producer, like a decoder, may still hold the old surface and block a new one. */
-    fun newInputSurface(aaContent: Boolean = false): Surface? {
+    fun newInputSurface(): Surface? = newInput(false)?.surface
+
+    /** The returned lease retires readiness even when the decoder leaves its last picture displayed. */
+    fun newInput(aaContent: Boolean): RelayInput? {
         val task = synchronized(this) {
             if (stopped) return null
             enqueue {
                 if (stopped) null else {
-                    newInput(aaContent)
-                    if (stopped) null else input
+                    val producer = replaceInput(aaContent)
+                    if (stopped) null else input?.let { surface ->
+                        RelayInput(surface) { content.retire(producer) }
+                    }
                 }
             }
         }
@@ -282,10 +287,10 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         }
     }
 
-    private fun newInput(aaContent: Boolean = false) {
+    private fun replaceInput(aaContent: Boolean = false): Long {
         // Separate each producer, even on a decoder retry. Never let a Canvas
         // notice or the previous decoder's pending buffers mark AA content ready.
-        onContent(content.replace(aaContent), false)
+        val producer = content.replace(aaContent)
         texture?.let { old ->
             old.release()
             texture = null
@@ -305,6 +310,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         surfaceTexture.setDefaultBufferSize(viewWidth, viewHeight)
         surfaceTexture.setOnFrameAvailableListener({ if (texture === it) draw() }, handler)
         input = Surface(surfaceTexture)
+        return producer
     }
 
     private fun attachQuad(program: Int) {
@@ -479,7 +485,7 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
         val swapped = EGL14.eglSwapBuffers(eglDisplay, eglSurface)
         stats?.stages?.swapped(ptsNs / 1_000L, System.nanoTime() - swapAt, swapped)
         lastDrawMs = SystemClock.uptimeMillis()
-        content.submitted(haveFrame, swapped && !stopped)?.let { onContent(it, true) }
+        content.submitted(haveFrame, swapped && !stopped)
     }
 
     /** No new swaps or input requests; the GL context still belongs to the relay thread. */
@@ -533,4 +539,9 @@ void main() { gl_FragColor = texture2D(cue, uv) * alpha; }
     fun stop() {
         awaitStopped(null)
     }
+}
+
+/** A producer's surface and its identity-scoped readiness retirement; Relay owns the Surface itself. */
+class RelayInput internal constructor(val surface: Surface, private val onRetire: () -> Unit) {
+    fun retire() = onRetire()
 }
