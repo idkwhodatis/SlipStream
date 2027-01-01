@@ -606,15 +606,19 @@ The process restart check does not exercise a phone reboot.
 - [x] Screen ownership assertions are single-flight with a three-second deadline;
   the accessory command loop continues to acknowledge events while waiting. A newer
   resource transaction invalidates a stale response, and screen ownership epochs
-  prevent an old refresh from surviving a rapid loss/return. A returned screen
-  requests a fresh reference. This is local state reconciliation, not proof of
-  the receiver's presentation. [airplay tests]
+  prevent an old refresh from surviving a rapid loss/return. Both local and
+  accessory ForceKeyFrame demands are latest-only and epoch-tagged. A returned
+  screen requests a fresh reference; a queued frame completing across an epoch
+  change cannot report the new screen ready. This is local state reconciliation,
+  not proof of the receiver's presentation. [airplay tests]
 - [x] AutoKit periodic configured IDR is opportunistic after 15 s of monotonic time
   since the last configured local admission, only with active screen ownership,
   a synced reference and a short queue. At most two attempts per admission window,
   at least three seconds apart; the shared refresh budget also applies. No periodic
   timeout alone causes a disconnect. Receiver-requested repair accounting excludes
-  overlapping periodic refreshes. [airplay tests]
+  overlapping periodic refreshes. A remote demand expires after three seconds
+  without a configured admission; expiry is not receiver rejection and cannot
+  indefinitely block periodic recovery. [airplay tests]
 - [x] Wi-Fi candidates use ordered callback snapshots and exact primary network
   handle proof, not synchronous property lookups inside callbacks. Successful
   binding must match the candidate handle. Stale callback generations cannot

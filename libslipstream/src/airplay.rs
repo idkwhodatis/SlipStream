@@ -480,23 +480,37 @@ impl PeriodicRefresh {
 #[derive(Default)]
 struct RemoteRefresh {
     pending: bool,
-    inflight: bool,
+    inflight_since: Option<Duration>,
     last_configured: u64,
 }
 
 impl RemoteRefresh {
     fn requested(&mut self) { self.pending = true; }
 
-    fn sent(&mut self) {
-        self.inflight |= self.pending;
+    // A request accepted by the encoder is not a guarantee of a configured IDR.
+    // Do not hold opportunistic refreshes off forever while healthy deltas arrive.
+    const RESPONSE_WINDOW: Duration = Duration::from_secs(3);
+
+    fn sent(&mut self, now: Duration) {
+        if self.pending {
+            self.inflight_since = Some(now);
+            self.pending = false;
+        }
+    }
+
+    fn awaiting(&mut self, now: Duration) -> bool {
+        if self.inflight_since.is_some_and(|since| now.saturating_sub(since) >= Self::RESPONSE_WINDOW) {
+            self.inflight_since = None;
+        }
+        self.inflight_since.is_some()
     }
 
     fn configured(&mut self, frame: u64, periodic: bool, synced: bool) {
-        if self.inflight && !periodic && synced {
+        if self.inflight_since.is_some() && !periodic && synced {
             self.last_configured = frame;
         }
         self.pending = false;
-        self.inflight = false;
+        self.inflight_since = None;
     }
 }
 
@@ -810,7 +824,7 @@ async fn project(
     let auto_kit = settings.borrow().auto_kit;
     let (refresh_tx, mut refresh_rx) = watch::channel(None);
     let (ownership_tx, ownership_rx) = watch::channel(ScreenOwnership::new(modes));
-    let (force_tx, mut force_rx) = mpsc::channel(1);
+    let (force_tx, mut force_rx) = watch::channel(None);
     let (modes_tx, mut modes_rx) = watch::channel(modes);
     let (restart_tx, mut restart_rx) = mpsc::channel(1);
     let mut reopen_state = reopen_screen.clone();
@@ -942,8 +956,13 @@ async fn project(
                     return Err(ScreenFault::Stalled.into());
                 }
                 let queued = screen_guard.queue_len();
-                let remote_requested = force_rx.try_recv().is_ok();
+                // Consume the latest signals before taking the ownership snapshot.
+                // If ownership changes concurrently, a future-epoch signal must
+                // not be consumed against an earlier snapshot.
+                let local_epoch = take_refresh_epoch(&mut refresh_rx);
+                let remote_epoch = take_refresh_epoch(&mut force_rx);
                 let ownership = *ownership_rx.borrow();
+                let remote_requested = remote_epoch == Some(ownership.epoch);
                 let returned = ownership != video_ownership && ownership.controller;
                 if ownership != video_ownership {
                     video_ownership = ownership;
@@ -961,9 +980,9 @@ async fn project(
                         refresh.pending = true;
                     }
                 }
-                let requested = take_refresh(&mut refresh_rx, ownership) || remote_requested;
+                let requested = (ownership.controller && local_epoch == Some(ownership.epoch)) || remote_requested;
                 if remote_requested {
-                    if relay_progress.is_some()
+                    if relay_progress.is_some() && ownership.controller
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
                     {
                         remote.requested();
@@ -983,7 +1002,8 @@ async fn project(
                 let send = !returned && can_send(queued, health.synced, configured);
                 refresh.pending |= requested || !send;
                 let elapsed = clock.elapsed();
-                let periodic_due = !refresh.pending && !remote.inflight && health.synced
+                let remote_awaiting = remote.awaiting(elapsed);
+                let periodic_due = !refresh.pending && !remote_awaiting && health.synced
                     && periodic.due(elapsed, auto_kit && ownership.controller
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()), queued);
                 if !(send && configured) && refresh.due(elapsed, queued, periodic_due) {
@@ -997,7 +1017,7 @@ async fn project(
                         if periodic_due {
                             tracing::info!(epoch = ownership.epoch, "Periodic configured IDR requested");
                         } else {
-                            remote.sent();
+                            remote.sent(elapsed);
                         }
                     } else if !periodic_due {
                         refresh.pending = true;
@@ -1050,13 +1070,17 @@ async fn project(
                     last_pts = Some(pts_instant);
                     min_lead = min_lead.min(pts_instant.saturating_duration_since(last_progress));
                     frames_sent += 1;
-                    if configured {
+                    // push_frame can yield during an ownership flip. This is a
+                    // local queue admission, not evidence about the next epoch.
+                    let same_epoch = *ownership_rx.borrow() == ownership;
+                    if configured && same_epoch {
+                        remote.awaiting(clock.elapsed());
                         remote.configured(frames_sent, periodic.outstanding(), health.synced);
                         periodic.configured(clock.elapsed());
                         refresh.pending = false;
                         tracing::info!(frames_sent, queued, "Configured keyframe queued");
                     }
-                    if configured && let Some((id, _)) = report_reopened
+                    if configured && same_epoch && let Some((id, _)) = report_reopened
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
                         && reopen_state.borrow().map(|r| r.id) == Some(id)
                     {
@@ -1065,7 +1089,7 @@ async fn project(
                         }
                         report_reopened = None;
                     }
-                    if let Some(stable) = health.accepted(clock.elapsed())
+                    if same_epoch && let Some(stable) = health.accepted(clock.elapsed())
                         && let Some(report) = &relay_progress
                     {
                         report(stable);
@@ -1162,7 +1186,7 @@ async fn project(
                 // Keep the guard if the resource was borrowed while SETUP was outstanding.
                 loop {
                     await_screen_resources(&mut modes_rx, &mut recovery_settings, &mut video_rx).await?;
-                    let _ = force_rx.try_recv();
+                    let _ = force_rx.borrow_and_update();
                     let _ = refresh_rx.borrow_and_update();
                     for _ in 0..4 {
                         if video_rx.try_recv().is_err() { break; }
@@ -1409,10 +1433,13 @@ impl ScreenOwnership {
     }
 }
 
-fn take_refresh(rx: &mut watch::Receiver<Option<u64>>, ownership: ScreenOwnership) -> bool {
-    rx.has_changed().unwrap_or(false)
-        && *rx.borrow_and_update() == Some(ownership.epoch)
-        && ownership.controller
+fn take_refresh_epoch(rx: &mut watch::Receiver<Option<u64>>) -> Option<u64> {
+    if rx.has_changed().unwrap_or(false) { *rx.borrow_and_update() } else { None }
+}
+
+fn request_remote_refresh(tx: &watch::Sender<Option<u64>>, ownership: ScreenOwnership) {
+    // Latest demand wins, even if the video consumer was paused during a takeover.
+    tx.send_replace(Some(ownership.epoch));
 }
 
 fn refresh_projection(
@@ -1671,7 +1698,7 @@ struct AccessoryInputs {
     settings: watch::Receiver<BridgeSettings>,
     resync: Arc<tokio::sync::Notify>,
     modes_tx: watch::Sender<ResourceController>,
-    force_tx: mpsc::Sender<()>,
+    force_tx: watch::Sender<Option<u64>>,
     ownership_tx: watch::Sender<ScreenOwnership>,
     reopen_screen: watch::Receiver<Option<ManualScreenRequest>>,
     restart_tx: mpsc::Sender<ScreenFault>,
@@ -1921,7 +1948,7 @@ async fn handle_accessory_commands(
                 }
             }
             Command::ForceKeyFrame(_) => {
-                let _ = force_tx.try_send(());
+                request_remote_refresh(&force_tx, *ownership_tx.borrow());
                 cmd.respond_ok();
             }
             Command::HidSendReport(r) => {
@@ -2249,11 +2276,11 @@ mod tests {
         let (owner, observed) = watch::channel(ScreenOwnership::new(modes));
         let initial = *observed.borrow();
         refresh_projection(&tx, initial, BridgeSettings::default(), "other device");
-        assert!(!take_refresh(&mut rx, initial));
+        assert_ne!(take_refresh_epoch(&mut rx), Some(initial.epoch));
         refresh_projection(&tx, initial, active, "day/night");
         refresh_projection(&tx, initial, active, "RequestUI");
-        assert!(take_refresh(&mut rx, initial));
-        assert!(!take_refresh(&mut rx, initial));
+        assert_eq!(take_refresh_epoch(&mut rx), Some(initial.epoch));
+        assert_ne!(take_refresh_epoch(&mut rx), Some(initial.epoch));
         refresh_projection(&tx, initial, active, "stale");
         modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
         ScreenOwnership::publish(&owner, modes);
@@ -2262,9 +2289,9 @@ mod tests {
         let returned = *observed.borrow();
         assert!(returned.controller);
         assert_eq!(returned.epoch, initial.epoch + 2);
-        assert!(!take_refresh(&mut rx, returned));
+        assert_ne!(take_refresh_epoch(&mut rx), Some(returned.epoch));
         refresh_projection(&tx, returned, active, "return");
-        assert!(take_refresh(&mut rx, returned));
+        assert_eq!(take_refresh_epoch(&mut rx), Some(returned.epoch));
     }
 
     #[tokio::test]
@@ -2552,23 +2579,86 @@ mod tests {
         let mut sync = ReceiverSync::default();
         for frame in 1..=10 {
             remote.requested();
-            remote.sent();
+            remote.sent(Duration::ZERO);
             remote.configured(frame, true, true);
             assert_eq!(remote.last_configured, 0);
             assert!(!sync.requested(Duration::from_millis(frame * 500), remote.last_configured));
         }
         remote.requested();
-        remote.sent();
+        remote.sent(Duration::ZERO);
         // The first fresh reference after a return may answer an old queued
         // request; don't infer a rejected remote response from it.
         remote.configured(11, false, false);
         assert_eq!(remote.last_configured, 0);
         for frame in 12..=19 {
             remote.requested();
-            remote.sent();
+            remote.sent(Duration::ZERO);
             remote.configured(frame, false, true);
             assert_eq!(sync.requested(Duration::from_millis(frame * 500), remote.last_configured), frame == 19);
         }
+    }
+
+    #[test]
+    fn remote_demand_coalesces_across_paused_ownership_handoff() {
+        let mut modes = ResourceController::default();
+        let (owner, observed) = watch::channel(ScreenOwnership::new(modes));
+        let (force, mut remote) = watch::channel(None);
+        let (refresh, mut local) = watch::channel(None);
+        let initial = *observed.borrow();
+        request_remote_refresh(&force, initial);
+        modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        ScreenOwnership::publish(&owner, modes);
+        take_screen(&mut modes);
+        ScreenOwnership::publish(&owner, modes);
+        let returned = *observed.borrow();
+        assert_eq!(returned.epoch, initial.epoch + 2);
+        // A stale request is not demand in the returned epoch.
+        assert_ne!(take_refresh_epoch(&mut remote), Some(returned.epoch));
+        assert_eq!(take_refresh_epoch(&mut remote), None);
+
+        // Pause the consumer again: the old request must not occupy the new
+        // epoch's single slot. The separate ownership-return signal survives.
+        request_remote_refresh(&force, returned);
+        modes.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        ScreenOwnership::publish(&owner, modes);
+        take_screen(&mut modes);
+        ScreenOwnership::publish(&owner, modes);
+        let current = *observed.borrow();
+        refresh.send_replace(Some(current.epoch));
+        request_remote_refresh(&force, current);
+        request_remote_refresh(&force, current);
+        let local_epoch = take_refresh_epoch(&mut local);
+        let remote_epoch = take_refresh_epoch(&mut remote);
+        let ownership = *observed.borrow();
+        assert_eq!(local_epoch, Some(ownership.epoch));
+        assert_eq!(remote_epoch, Some(ownership.epoch));
+        assert_eq!(take_refresh_epoch(&mut remote), None);
+    }
+
+    #[test]
+    fn expired_remote_demand_unblocks_periodic_without_late_attribution() {
+        let mut remote = RemoteRefresh::default();
+        let mut periodic = PeriodicRefresh::default();
+        let t = Duration::from_secs(14);
+        remote.requested();
+        remote.sent(t);
+        assert!(remote.awaiting(t + Duration::from_secs(1)));
+        // An unrelated local request cannot extend the remote lifetime.
+        remote.sent(t + Duration::from_secs(2));
+        let now = t + RemoteRefresh::RESPONSE_WINDOW;
+        assert!(!remote.awaiting(now));
+        assert!(periodic.due(now, true, 0));
+        remote.configured(7, false, true);
+        assert_eq!(remote.last_configured, 0);
+        periodic.attempted(now);
+        assert!(!periodic.due(now + Duration::from_secs(1), true, 0));
+        // A new explicit receiver request may still establish fresh demand.
+        remote.requested();
+        remote.sent(now);
+        assert!(remote.awaiting(now));
+        remote.configured(8, false, true);
+        assert_eq!(remote.last_configured, 8);
+        assert!(!remote.awaiting(now));
     }
 
     #[test]

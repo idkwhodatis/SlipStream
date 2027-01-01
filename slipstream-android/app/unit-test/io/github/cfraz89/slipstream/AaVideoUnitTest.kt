@@ -70,6 +70,23 @@ class AaVideoUnitTest {
     }
 
     @Test
+    fun ambiguousDataHeaderDoesNotInventSourceClock() {
+        val assembly = AaVideoAssembler(64)
+        // Both the normal and compatibility offsets have an Annex B prefix.
+        // Keep the existing decoder offset, but do not interpret the initial
+        // Annex B bytes as a timestamp for the cadence diagnostics.
+        val ambiguous = byteArrayOf(0, 0, 0, 0, 0, 1, 0x41, 4, 5, 6) + delta
+        val result = assembly.accept(AaVideoAssembler.ONLY, 0, ambiguous, ambiguous.size) as AaVideoAssembler.Result.Complete
+        assertEquals(10, result.unit.offset)
+        assertTrue(result.unit.hasPicture)
+        assertNull(result.unit.sourceTimestamp)
+        val untimed = byteArrayOf(0, 0) + idr
+        val alternate = assembly.accept(AaVideoAssembler.ONLY, 0, untimed, untimed.size) as AaVideoAssembler.Result.Complete
+        assertEquals(2, alternate.unit.offset)
+        assertNull(alternate.unit.sourceTimestamp)
+    }
+
+    @Test
     fun configurationWithPictureIsNotCodecConfig() {
         assertTrue(unit(sps + pps).configOnly)
         val combined = unit(sps + pps + idr)

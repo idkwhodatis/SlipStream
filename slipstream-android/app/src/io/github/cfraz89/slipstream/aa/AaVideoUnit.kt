@@ -127,8 +127,12 @@ internal class AaVideoAssembler(capacity: Int) {
         }
         if (size - start > assembly.capacity() - MAX_HEADER) return null
         val unit = AaVideoUnit.inspect(bytes, start, size - start) ?: return null
-        // Only the normal DATA header unambiguously carries the source clock.
-        val timestamp = if (type == 0 && start == MAX_HEADER) {
+        // Preserve the decoder's existing preference for the normal header.
+        // For diagnostics, though, two plausible prefixes make the source clock
+        // ambiguous: the peer may actually have sent untimed Annex B data.
+        val timestamp = if (type == 0 && start == MAX_HEADER &&
+            AaVideoUnit.prefixLength(bytes, AapMessage.TYPE_SIZE, size) == 0
+        ) {
             ByteBuffer.wrap(bytes, AapMessage.TYPE_SIZE, Long.SIZE_BYTES).long.toULong()
         } else null
         return unit.copy(sourceTimestamp = timestamp)
