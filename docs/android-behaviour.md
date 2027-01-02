@@ -1018,8 +1018,8 @@ The process restart check does not exercise a phone reboot.
 [AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
 [VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
 [Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
-[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/f17fa2fffd8772d5ad4bc3945215d9eabb094c00/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
-[Pairing identity tests]: https://github.com/idkwhodatis/CatPlay/blob/f17fa2fffd8772d5ad4bc3945215d9eabb094c00/carplay/catplay_carplay/src/pairing/pairing_helper_tx.rs
+[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/46363b9db5541880285f724e7e466fd431cefd7b/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[Pairing identity tests]: https://github.com/idkwhodatis/CatPlay/blob/46363b9db5541880285f724e7e466fd431cefd7b/carplay/catplay_carplay/src/pairing/pairing_helper_tx.rs
 [logcat tests]: ../slipstream-android/src/logcat.rs
 [WifiCandidateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/WifiCandidateTest.kt
 [HomeKit storage tests]: ../libslipstream/src/homekit_storage.rs
