@@ -42,7 +42,7 @@ class ServerProvider : ContentProvider() {
 /** The app's end of [ShellServer]. */
 object Server {
     private const val TAG = "slipstream"
-    internal const val PROTOCOL_VERSION = 87
+    internal const val PROTOCOL_VERSION = 88
     private const val KNOCK_MS = 500
     private const val WAIT_S = 3L
     private const val ASK_EVERY_MS = 5_000L

@@ -10,6 +10,7 @@ object LogFiles {
     private const val TAG = "slipstream"
     const val APP_LOG = "slipstream.log"
     private var logcat: Process? = null
+    private val systemControl = Any()
 
     private fun dir(context: Context) = context.getExternalFilesDir(null)
 
@@ -42,8 +43,35 @@ object LogFiles {
     }
 
     /** Blocks on the shell server. */
-    fun applySystem(context: Context) {
+    fun applySystem(context: Context) = withStableSystem {
         Shell.setSystemLog(Logging.on(context), Logging.systemFileKb(context))
+    }
+
+    /** A pending apply/clear must finish before releasing the old shell backend. */
+    fun pauseSystemForSwitch() = synchronized(systemControl) {
+        Shell.setSystemLog(false, 0)
+    }
+
+    private fun withStableSystem(action: () -> Unit) {
+        // Shell backend switching sets its flag before pausing the old capture.
+        // Check under the same lock used by that pause; never retain a stale
+        // binder across handover. A connected callback during the switch must
+        // be allowed to apply the settings to the newly selected backend.
+        repeat(60) {
+            synchronized(systemControl) {
+                if (!ShizukuAccess.switching) {
+                    action()
+                    return
+                }
+            }
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
+            }
+        }
+        Log.w(TAG, "Shell backend switch still pending; system log unchanged")
     }
 
     /** Logs, stream samples and report bundles. Blocks on the shell server. */
@@ -52,7 +80,7 @@ object LogFiles {
         stop()
         files(context).forEach { it.delete() }
         LogBundle.dir(context).listFiles()?.forEach { it.delete() }
-        Shell.clearSystemLog()
+        withStableSystem { Shell.clearSystemLog() }
         start(context)
     }
 

@@ -713,6 +713,7 @@ struct ScreenCounters {
     resource_suppressed: u64,
     send_rejected: u64,
     send_errors: u64,
+    push_cancelled: u64,
     budgeted_refresh_enqueued: u64,
 }
 
@@ -725,6 +726,7 @@ impl ScreenCounters {
             resource_suppressed: self.resource_suppressed - prior.resource_suppressed,
             send_rejected: self.send_rejected - prior.send_rejected,
             send_errors: self.send_errors - prior.send_errors,
+            push_cancelled: self.push_cancelled - prior.push_cancelled,
             budgeted_refresh_enqueued: self.budgeted_refresh_enqueued - prior.budgeted_refresh_enqueued,
         }
     }
@@ -742,6 +744,9 @@ struct ScreenHeartbeatSample {
 
 struct ScreenHeartbeat {
     generation: u64,
+    target_fps: u32,
+    auto_kit: bool,
+    push_inflight: bool,
     last_report: std::time::Instant,
     total: ScreenCounters,
     reported: ScreenCounters,
@@ -752,8 +757,8 @@ struct ScreenHeartbeat {
 impl ScreenHeartbeat {
     const INTERVAL: Duration = Duration::from_secs(5);
 
-    fn new(generation: u64, now: std::time::Instant) -> Self {
-        Self { generation, last_report: now, total: ScreenCounters::default(), reported: ScreenCounters::default(), last_admitted_bytes: None, min_pts_lead_ms: None }
+    fn new(generation: u64, now: std::time::Instant, target_fps: u32, auto_kit: bool) -> Self {
+        Self { generation, target_fps, auto_kit, push_inflight: false, last_report: now, total: ScreenCounters::default(), reported: ScreenCounters::default(), last_admitted_bytes: None, min_pts_lead_ms: None }
     }
 
     fn discarded(&mut self, reason: ScreenDiscard) {
@@ -797,7 +802,7 @@ impl ScreenHeartbeat {
         Some(result)
     }
 
-    fn log(&mut self, now: std::time::Instant, fps: u32, auto_kit: bool, partial: bool) {
+    fn log(&mut self, now: std::time::Instant, partial: bool) {
         if let Some(sample) = self.sample(now, partial) {
             let delta = sample.delta;
             let total = sample.total;
@@ -806,14 +811,15 @@ impl ScreenHeartbeat {
                 screen_generation = sample.generation,
                 interval_ms = sample.interval.as_millis() as u64,
                 partial,
-                target_fps = fps,
-                auto_kit,
+                target_fps = self.target_fps,
+                auto_kit = self.auto_kit,
                 admitted_frames_delta = delta.admitted,
                 queue_pressure_frames_delta = delta.queue_pressure,
                 awaiting_configured_idr_frames_delta = delta.awaiting_idr,
                 resource_suppressed_frames_delta = delta.resource_suppressed,
                 send_rejections_delta = delta.send_rejected,
                 send_errors_delta = delta.send_errors,
+                push_cancelled_delta = delta.push_cancelled,
                 budgeted_refresh_enqueued_delta = delta.budgeted_refresh_enqueued,
                 admitted_frames_total = total.admitted,
                 queue_pressure_frames_total = total.queue_pressure,
@@ -821,12 +827,33 @@ impl ScreenHeartbeat {
                 resource_suppressed_frames_total = total.resource_suppressed,
                 send_rejections_total = total.send_rejected,
                 send_errors_total = total.send_errors,
+                push_cancelled_total = total.push_cancelled,
                 budgeted_refresh_enqueued_total = total.budgeted_refresh_enqueued,
                 last_admitted_bytes = ?sample.last_admitted_bytes,
                 min_admission_pts_lead_ms = ?sample.min_pts_lead_ms,
                 "Streaming heartbeat: {admitted_fps:.1} queue-admitted fps"
             );
         }
+    }
+
+    // Cancellation may drop the project future before its normal loop-exit
+    // log. Flush only outstanding activity; don't add a duplicate report or
+    // attribute time spent negotiating the next screen to the old guard.
+    fn flush_pending(&mut self, now: std::time::Instant) {
+        if self.total != self.reported {
+            self.log(now, true);
+        }
+    }
+}
+
+impl Drop for ScreenHeartbeat {
+    fn drop(&mut self) {
+        // The project was cancelled while a push was still pending. This is
+        // neither an admission nor a rejection/error returned by the sink.
+        if self.push_inflight {
+            self.total.push_cancelled += 1;
+        }
+        self.flush_pending(std::time::Instant::now());
     }
 }
 
@@ -1119,7 +1146,7 @@ async fn project(
     let mut content_refresh = ContentRefresh::default();
     let mut last_pts = None;
     let fps = if max_fps == 0 { 30 } else { max_fps };
-    let mut heartbeat = ScreenHeartbeat::new(1, std::time::Instant::now());
+    let mut heartbeat = ScreenHeartbeat::new(1, std::time::Instant::now(), fps, auto_kit);
     loop {
         let result = async {
             let mut health = VideoHealth::default();
@@ -1151,7 +1178,7 @@ async fn project(
             loop {
                 // The 200ms tick reaches this even while no frames arrive or
                 // every frame is discarded before push_frame.
-                heartbeat.log(std::time::Instant::now(), fps, auto_kit, false);
+                heartbeat.log(std::time::Instant::now(), false);
                 if report_reopened.is_some_and(|(id, _)| reopen_state.borrow().map(|r| r.id) != Some(id)) {
                     report_reopened = None;
                     manual_idr = None;
@@ -1400,11 +1427,13 @@ async fn project(
                     chacha_tag_buf: BytesMut::new(),
                 };
 
-                let pushed = tokio::time::timeout_at(deadline, screen_guard.push_frame(frame))
-                    .await.map_err(|_| {
-                        heartbeat.total.send_errors += 1;
-                        ScreenFault::Stalled
-                    })?;
+                heartbeat.push_inflight = true;
+                let pushed = tokio::time::timeout_at(deadline, screen_guard.push_frame(frame)).await;
+                heartbeat.push_inflight = false;
+                let pushed = pushed.map_err(|_| {
+                    heartbeat.total.send_errors += 1;
+                    ScreenFault::Stalled
+                })?;
                 if let Err((err, _)) = pushed {
                     heartbeat.rejected(&err);
                     if matches!(err, ScreenTransmitError::Closed) {
@@ -1447,7 +1476,7 @@ async fn project(
         }.await;
         // Capture a short final/paused interval (including push errors) before
         // possibly dropping the guard. A pause keeps the same cumulative counts.
-        heartbeat.log(std::time::Instant::now(), fps, auto_kit, true);
+        heartbeat.flush_pending(std::time::Instant::now());
         let Err(error) = result else { break };
         let fault = error.downcast_ref::<ScreenFault>();
         let request_id = fault.and_then(ScreenFault::manual_id).or(report_reopened.map(|(id, _)| id));
@@ -1557,7 +1586,7 @@ async fn project(
             report_reopened = Some((id, tokio::time::Instant::now() + STALL));
         }
         screen_guard = guard;
-        heartbeat = ScreenHeartbeat::new(heartbeat.generation + 1, std::time::Instant::now());
+        heartbeat = ScreenHeartbeat::new(heartbeat.generation + 1, std::time::Instant::now(), fps, auto_kit);
         last_pts = None;
         first_frame = Some(frame);
         tracing::info!("Screen stream re-established with fresh codec configuration");
@@ -3198,7 +3227,7 @@ mod tests {
     fn heartbeat_reports_idle_and_drop_only_intervals_without_repeating_old_counts() {
         use std::time::Instant;
         let now = Instant::now();
-        let mut heartbeat = ScreenHeartbeat::new(1, now);
+        let mut heartbeat = ScreenHeartbeat::new(1, now, 30, true);
         assert!(heartbeat.sample(now + Duration::from_secs(4), false).is_none());
         let idle = heartbeat.sample(now + Duration::from_secs(5), false).unwrap();
         assert_eq!(idle.interval, Duration::from_secs(5));
@@ -3223,7 +3252,7 @@ mod tests {
     fn heartbeat_counts_push_results_lead_and_partial_intervals_per_generation() {
         use std::time::Instant;
         let now = Instant::now();
-        let mut heartbeat = ScreenHeartbeat::new(7, now);
+        let mut heartbeat = ScreenHeartbeat::new(7, now, 30, true);
         heartbeat.admitted(1000, now + Duration::from_millis(20), now);
         heartbeat.admitted(2000, now, now + Duration::from_millis(30));
         heartbeat.rejected(&ScreenTransmitError::QueueOverflow);
@@ -3248,11 +3277,92 @@ mod tests {
         assert_eq!(resumed.min_pts_lead_ms, Some(1000));
         assert_eq!(resumed.last_admitted_bytes, Some(500));
         // A replacement guard has its own independent baseline and optionals.
-        let mut reopened = ScreenHeartbeat::new(8, now + Duration::from_secs(8));
+        let mut reopened = ScreenHeartbeat::new(8, now + Duration::from_secs(8), 30, true);
         let sample = reopened.sample(now + Duration::from_secs(13), false).unwrap();
         assert_eq!(sample.generation, 8);
         assert_eq!(sample.total, ScreenCounters::default());
         assert_eq!(sample.min_pts_lead_ms, None);
+    }
+
+    #[test]
+    fn heartbeat_final_flush_is_dirty_only_and_idempotent() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut heartbeat = ScreenHeartbeat::new(8, now, 30, true);
+        heartbeat.flush_pending(now + Duration::from_secs(10));
+        assert_eq!(heartbeat.last_report, now); // no empty final/partial report
+        heartbeat.discarded(ScreenDiscard::AwaitingConfiguredIdr);
+        heartbeat.flush_pending(now);
+        assert_ne!(heartbeat.reported, heartbeat.total); // zero elapsed: defer, not divide by zero
+        heartbeat.flush_pending(now + Duration::from_secs(1));
+        assert_eq!(heartbeat.reported, heartbeat.total);
+        assert_eq!(heartbeat.last_report, now + Duration::from_secs(1));
+        heartbeat.flush_pending(now + Duration::from_secs(20));
+        assert_eq!(heartbeat.last_report, now + Duration::from_secs(1)); // no duplicate after normal exit
+        heartbeat.admitted(700, now + Duration::from_secs(22), now + Duration::from_secs(21));
+        heartbeat.flush_pending(now + Duration::from_secs(22));
+        assert_eq!(heartbeat.reported.admitted, 1);
+        assert_eq!(heartbeat.reported.awaiting_idr, 1); // same guard after a pause
+        assert_eq!(heartbeat.last_admitted_bytes, None);
+        assert_eq!(heartbeat.min_pts_lead_ms, None);
+    }
+
+    #[test]
+    fn heartbeat_dropped_future_emits_pending_partial_only_once() {
+        use std::{future::Future, sync::atomic::{AtomicUsize, Ordering}, task::{Context, Waker}, time::Instant};
+        use tracing::{Event, Metadata, Subscriber, span::{Attributes, Id, Record}};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        struct Cancelled<'a>(&'a AtomicUsize);
+        impl tracing::field::Visit for Cancelled<'_> {
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                if field.name() == "push_cancelled_delta" {
+                    self.0.fetch_add(value as usize, Ordering::Relaxed);
+                }
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                if event.metadata().fields().field("awaiting_configured_idr_frames_delta").is_some() {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    event.record(&mut Cancelled(&self.1));
+                }
+            }
+        }
+
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let mut future = Box::pin(async {
+                let mut heartbeat = ScreenHeartbeat::new(9, Instant::now() - Duration::from_secs(1), 30, true);
+                heartbeat.discarded(ScreenDiscard::AwaitingConfiguredIdr);
+                heartbeat.push_inflight = true;
+                std::future::pending::<()>().await;
+                heartbeat.push_inflight = false;
+                // A normal completion would flush here; cancellation skips it.
+                heartbeat.flush_pending(Instant::now());
+            });
+            assert!(future.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            assert_eq!(capture.0.load(Ordering::Relaxed), 0);
+            drop(future);
+            assert_eq!(capture.0.load(Ordering::Relaxed), 1);
+            assert_eq!(capture.1.load(Ordering::Relaxed), 1);
+            // Stopping a guard that already reported must not repeat the log.
+            let mut heartbeat = ScreenHeartbeat::new(10, Instant::now() - Duration::from_secs(1), 30, true);
+            heartbeat.discarded(ScreenDiscard::AwaitingConfiguredIdr);
+            heartbeat.flush_pending(Instant::now());
+            assert_eq!(capture.0.load(Ordering::Relaxed), 2);
+            drop(heartbeat);
+            assert_eq!(capture.0.load(Ordering::Relaxed), 2);
+            assert_eq!(capture.1.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[test]

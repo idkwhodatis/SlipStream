@@ -95,7 +95,7 @@ object AndroidAutoBlocker {
                 } else {
                     if (available) {
                         Shell.unbind()
-                        Shell.setSystemLog(false, 0)
+                        LogFiles.pauseSystemForSwitch()
                     }
                     held = false
                     allowed = null

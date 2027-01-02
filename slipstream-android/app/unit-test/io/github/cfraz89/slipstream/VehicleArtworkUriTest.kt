@@ -12,8 +12,14 @@ import android.net.Uri
 import android.os.CancellationSignal
 import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
+import android.system.OsConstants
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.channels.Pipe
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 import java.util.Base64
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -103,6 +109,62 @@ class VehicleArtworkUriTest {
     }
 
     @Test
+    fun declaredAssetLengthNeverReadsBeyondRangeOrWaitsForAnExtraEof() {
+        val signal = CancellationSignal()
+        val bytes = byteArrayOf(1, 2, 3, 4)
+        var polls = 0
+        val input = ByteArrayInputStream(bytes)
+        assertArrayEquals(byteArrayOf(1, 2), readArtworkBytes(input, signal, 4, declaredLength = 2,
+            poll = { polls++; OsConstants.POLLIN }))
+        assertEquals(1, polls)
+        assertEquals(3, input.read())
+        assertNull(readArtworkBytes(ByteArrayInputStream(bytes), signal, 8, declaredLength = 5))
+    }
+
+    @Test
+    fun readinessWaitCancelsStalledRealPipeAfterShortReadsWithoutEnteringBlockingRead() {
+        // Robolectric's ParcelFileDescriptor pipe is backed by an ordinary file. Use the
+        // JVM's actual OS-backed pipe/selector to exercise our readiness/read loop, not
+        // that file-backed shadow. The Android Os.poll bridge still needs an on-device test.
+        val pipe = Pipe.open()
+        pipe.source().use { source ->
+            pipe.sink().use { sink ->
+                Selector.open().use { selector ->
+                    source.configureBlocking(false)
+                    source.register(selector, SelectionKey.OP_READ)
+                    val signal = CancellationSignal()
+                    sink.write(ByteBuffer.wrap(byteArrayOf(1, 2)))
+                    var reads = 0
+                    val input = object : InputStream() {
+                        override fun read(): Int = error("Unexpected single byte read")
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            reads++
+                            val count = source.read(ByteBuffer.wrap(b, off, len))
+                            check(count > 0) { "Read attempted without data" }
+                            return count
+                        }
+                    }
+                    var timedOutPolls = 0
+                    val failure = runCatching {
+                        readArtworkBytes(input, signal, 8, poll = {
+                            if (selector.select(25) == 0) {
+                                if (++timedOutPolls == 2) signal.cancel()
+                                0
+                            } else {
+                                selector.selectedKeys().clear()
+                                OsConstants.POLLIN
+                            }
+                        })
+                    }.exceptionOrNull()
+                    assertTrue(failure is OperationCanceledException)
+                    assertEquals(1, reads)
+                    assertEquals(2, timedOutPolls)
+                }
+            }
+        }
+    }
+
+    @Test
     fun actualContentResolverPathLoadsCoverAndRejectsMissingDeniedAndOversized() {
         val app = RuntimeEnvironment.getApplication()
         val file = File(app.cacheDir, "uri-cover.png")
@@ -124,7 +186,10 @@ class VehicleArtworkUriTest {
         assertNull(readVehicleArtwork(app.contentResolver, uri("missing"), signal))
         assertNull(readVehicleArtwork(app.contentResolver, uri("huge"), signal))
         assertNull(readVehicleArtwork(app.contentResolver, Uri.parse("file:///tmp/cover"), signal))
-        assertEquals(listOf("cover", "deny", "missing", "huge"), provider.opened)
+        val offset = readVehicleArtwork(app.contentResolver, uri("offset"), signal)
+        assertNotNull(offset)
+        requireNotNull(offset).recycle()
+        assertEquals(listOf("cover", "deny", "missing", "huge", "offset"), provider.opened)
     }
 
     private class CoverProvider(private val file: File) : ContentProvider() {
@@ -142,6 +207,12 @@ class VehicleArtworkUriTest {
             opened += uri.lastPathSegment
             if (uri.lastPathSegment == "deny") throw SecurityException("No grant")
             if (uri.lastPathSegment == "missing") return null
+            if (uri.lastPathSegment == "offset") {
+                val container = File(file.parentFile, "padded-cover")
+                container.writeBytes(byteArrayOf(10, 20, 30) + file.readBytes() + byteArrayOf(40, 50))
+                return AssetFileDescriptor(ParcelFileDescriptor.open(container, ParcelFileDescriptor.MODE_READ_ONLY),
+                    3, file.length())
+            }
             val length = if (uri.lastPathSegment == "huge") ARTWORK_ENCODED_LIMIT.toLong() + 1 else file.length()
             return AssetFileDescriptor(ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY), 0, length)
         }

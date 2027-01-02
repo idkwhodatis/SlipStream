@@ -4,8 +4,12 @@ import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.TimeUnit
 
 /** Two independently rotated system rings, sharing the original four-file budget. */
@@ -73,7 +77,7 @@ internal object LogRetention {
             if (file.length() <= limit) continue
             // Preserve the most recent complete lines. Replace atomically instead
             // of mutating a file that an already-open report may be reading.
-            val temporary = Files.createTempFile(file.absoluteFile.parentFile!!.toPath(), ".slipstream-log-", ".tmp")
+            val temporary = Files.createTempFile(file.absoluteFile.parentFile!!.toPath(), trimPrefix(file), ".tmp")
             try {
                 RandomAccessFile(file, "r").use { input ->
                     val length = input.length()
@@ -106,6 +110,21 @@ internal object LogRetention {
         }
     }
 
+    private fun trimPrefix(file: File) = ".${file.name}-trim-"
+
+    /** A service killed between writing and rename leaves an uncounted temporary file. */
+    @Throws(IOException::class)
+    fun cleanTemporaryFiles(files: List<File>) {
+        val first = files.firstOrNull() ?: return
+        val prefixes = files.map(::trimPrefix)
+        val parent = first.absoluteFile.parentFile ?: return
+        parent.listFiles()?.forEach { file ->
+            if (file.name.endsWith(".tmp") && prefixes.any { file.name.startsWith(it) }) {
+                Files.deleteIfExists(file.toPath())
+            }
+        }
+    }
+
     private fun completeLineEnd(input: RandomAccessFile, start: Long, length: Long, buffer: ByteArray): Long {
         var end = length
         while (end > start) {
@@ -117,6 +136,55 @@ internal object LogRetention {
             end = from
         }
         return start
+    }
+}
+
+/**
+ * The built-in shell server and Shizuku can overlap during handover. Never
+ * signal or modify a shared ring while another live service owns its lease.
+ * Keep the file itself (even after release): deleting it races with an opener
+ * that already holds the old inode.
+ */
+internal class SystemLogLease(base: File) {
+    companion object {
+        // POSIX record locks belong to the process, so closing a second
+        // descriptor to this inode can release an existing lock. Avoid even
+        // opening another channel for the same path within this JVM.
+        private val localOwners = mutableMapOf<String, SystemLogLease>()
+    }
+
+    private val file = File(base.path + ".owner.lock").absoluteFile
+    private val path = file.path
+    private var channel: FileChannel? = null
+    private var lock: FileLock? = null
+
+    @Throws(IOException::class)
+    fun acquire(): Boolean = synchronized(localOwners) {
+        if (lock?.isValid == true) return@synchronized true
+        if (localOwners[path] != null) return@synchronized false
+        val next = FileChannel.open(file.toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+        try {
+            val acquired = try { next.tryLock() } catch (_: OverlappingFileLockException) { null }
+            if (acquired == null) return@synchronized false
+            channel = next
+            lock = acquired
+            localOwners[path] = this
+            true
+        } finally {
+            if (channel !== next) next.close()
+        }
+    }
+
+    fun release() = synchronized(localOwners) {
+        // Closing the channel releases its lock even if FileLock.release throws.
+        val previous = channel
+        lock = null
+        channel = null
+        try {
+            previous?.close()
+        } finally {
+            if (localOwners[path] === this) localOwners.remove(path)
+        }
     }
 }
 
@@ -133,24 +201,35 @@ internal class SystemLogCapture(
     private var fileKb = 0
     private var runningKb = 0
     val files = LogRetention.systemParts(base)
+    private val lease = SystemLogLease(base)
+    private var closed = false
 
     @Synchronized
     fun configure(on: Boolean, legacyFileKb: Int) {
-        fileKb = if (on) legacyFileKb.coerceAtLeast(0) else 0
-        if (fileKb > 0 && fileKb == runningKb &&
-            writers.size == LogRetention.rings(base, fileKb).size && writers.all { it.isAlive }
-        ) return
-        if (stopForRestart()) start()
+        if (closed || !acquireLease()) return
+        try {
+            fileKb = if (on) legacyFileKb.coerceAtLeast(0) else 0
+            if (fileKb > 0 && fileKb == runningKb &&
+                writers.size == LogRetention.rings(base, fileKb).size && writers.all { it.isAlive }
+            ) return
+            if (stopForRestart()) start()
+        } finally {
+            releaseIdleLease()
+        }
     }
 
     @Synchronized
     fun clear() {
-        if (!stopForRestart()) return
+        if (closed || !acquireLease()) return
         try {
+            if (!stopForRestart()) return
+            LogRetention.cleanTemporaryFiles(files)
             files.forEach { Files.deleteIfExists(it.toPath()) }
             start()
         } catch (e: IOException) {
             warning("Couldn't clear the system log", e)
+        } finally {
+            releaseIdleLease()
         }
     }
 
@@ -158,9 +237,35 @@ internal class SystemLogCapture(
      * processes, never globally signal this path after the new service starts. */
     @Synchronized
     fun shutdown() {
+        closed = true
         fileKb = 0
         retireOwned()
         if (writers.isNotEmpty()) warning("Owned system log writer did not retire", null)
+        releaseIdleLease()
+    }
+
+    private fun acquireLease(): Boolean {
+        try {
+            // Handover is normally released before selecting the next backend.
+            // Allow a short overlap without ever killing its live writer.
+            repeat(10) {
+                if (lease.acquire()) return true
+                Thread.sleep(50L)
+            }
+            warning("Another shell service owns the system log; not modifying it", null)
+        } catch (e: IOException) {
+            warning("Couldn't acquire the system log lease", e)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return false
+    }
+
+    private fun releaseIdleLease() {
+        if (writers.any { it.isAlive }) return
+        try { lease.release() } catch (e: IOException) {
+            warning("Couldn't release the system log lease", e)
+        }
     }
 
     private fun retireOwned() {
@@ -183,6 +288,7 @@ internal class SystemLogCapture(
         if (fileKb <= 0) return
         try {
             val rings = LogRetention.rings(base, fileKb)
+            LogRetention.cleanTemporaryFiles(files)
             // Older installations may have filled the whole system budget with
             // raw files. Trim before assigning part of it to critical history.
             // A one-KB legacy caller has no space for a critical ring. Remove only

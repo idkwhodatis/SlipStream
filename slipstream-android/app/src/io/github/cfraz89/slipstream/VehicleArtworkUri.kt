@@ -8,7 +8,13 @@ import android.net.Uri
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.OperationCanceledException
+import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.ByteArrayOutputStream
+import java.io.FileDescriptor
 import java.io.InputStream
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.ThreadPoolExecutor
@@ -23,6 +29,7 @@ private const val DECODE_SIDE = 512
 internal const val VEHICLE_ARTWORK_SIDE = 256
 private const val URI_TIMEOUT_MS = 3_000L
 private const val URI_REVALIDATE_MS = 120_000L
+private const val URI_POLL_MS = 100
 
 internal sealed interface VehicleArtworkSource {
     data class Embedded(val bitmap: Bitmap, val generation: Int) : VehicleArtworkSource
@@ -74,19 +81,51 @@ internal fun vehicleArtworkUri(value: String): Uri? {
 
 /** Bound even a provider with an unknown or dishonest declared length. */
 internal fun readArtworkBytes(input: InputStream, signal: CancellationSignal, limit: Int,
+    declaredLength: Long = -1L, poll: (() -> Int)? = null,
     cancelled: () -> Boolean = { false }): ByteArray? {
-    if (limit !in 1..ARTWORK_ENCODED_LIMIT) return null
+    if (limit !in 1..ARTWORK_ENCODED_LIMIT || declaredLength == 0L || declaredLength > limit) return null
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
-    while (true) {
+    while (declaredLength < 0L || output.size() < declaredLength) {
         checkArtworkCancellation(signal, cancelled)
-        val count = input.read(buffer, 0, minOf(buffer.size, limit - output.size() + 1))
-        if (count < 0) break
+        if (poll != null && !awaitArtworkReadable(signal, cancelled, poll)) return null
+        val remaining = if (declaredLength < 0L) limit - output.size() + 1
+            else declaredLength.toInt() - output.size()
+        val count = input.read(buffer, 0, minOf(buffer.size, remaining))
+        if (count < 0) {
+            if (declaredLength >= 0L) return null
+            break
+        }
         if (count == 0 || count > limit - output.size()) return null
         output.write(buffer, 0, count)
     }
     checkArtworkCancellation(signal, cancelled)
     return output.toByteArray().takeIf { it.isNotEmpty() }
+}
+
+/** Provider cancellation only covers opening the FD. Pipes may remain open without producing
+ * any data; poll the transferred, single-consumer read FD instead of blocking inside read().
+ * Do not change O_NONBLOCK on this FD: its file status flags may be shared with the provider. */
+internal fun awaitArtworkReadable(signal: CancellationSignal, cancelled: () -> Boolean, poll: () -> Int): Boolean {
+    while (true) {
+        checkArtworkCancellation(signal, cancelled)
+        val events = try { poll() } catch (e: ErrnoException) {
+            if (e.errno == OsConstants.EINTR) continue
+            return false
+        }
+        checkArtworkCancellation(signal, cancelled)
+        if (events and (OsConstants.POLLERR or OsConstants.POLLNVAL) != 0) return false
+        if (events and (OsConstants.POLLIN or OsConstants.POLLHUP) != 0) return true
+    }
+}
+
+private fun artworkStreamPoll(fd: FileDescriptor): () -> Int {
+    val entry = StructPollfd().apply { this.fd = fd; events = OsConstants.POLLIN.toShort() }
+    val entries = arrayOf(entry)
+    return {
+        entry.revents = 0
+        if (Os.poll(entries, URI_POLL_MS) > 0) entry.revents.toInt() else 0
+    }
 }
 
 internal fun artworkSampleSize(width: Int, height: Int): Int? {
@@ -129,8 +168,13 @@ internal fun readVehicleArtwork(resolver: ContentResolver, uri: Uri, signal: Can
         checkArtworkCancellation(signal, cancelled)
         val bytes = resolver.openAssetFileDescriptor(uri, "r", signal)?.use { descriptor ->
             if (descriptor.length > ARTWORK_ENCODED_LIMIT) return@use null
+            val streamed = descriptor.parcelFileDescriptor.statSize < 0L
+            // AutoCloseInputStream's constructor skips the asset offset. Never let it
+            // perform a potentially blocking skip on an unseekable provider stream.
+            if (streamed && descriptor.startOffset != 0L) return@use null
+            val poll = if (streamed) artworkStreamPoll(descriptor.fileDescriptor) else null
             descriptor.createInputStream().use { input ->
-                readArtworkBytes(input, signal, ARTWORK_ENCODED_LIMIT, cancelled)
+                readArtworkBytes(input, signal, ARTWORK_ENCODED_LIMIT, descriptor.declaredLength, poll, cancelled)
             }
         } ?: return@runCatching null
         checkArtworkCancellation(signal, cancelled)
@@ -184,24 +228,26 @@ internal class VehicleArtworkUriLoader(private val resolver: ContentResolver, pr
     ) {
         private val signal = CancellationSignal()
         private val cancelled = AtomicBoolean()
+        private val deadline = SystemClock.elapsedRealtime() + URI_TIMEOUT_MS
+        private fun expired() = cancelled.get() || SystemClock.elapsedRealtime() >= deadline
         private val timeout = Runnable { finish(null, abort = true) }
         private val task = Runnable {
             val result = runCatching {
                 uris.firstNotNullOfOrNull { uri ->
-                    checkArtworkCancellation(signal, cancelled::get)
+                    checkArtworkCancellation(signal, ::expired)
                     runCatching { encode(uri) }.getOrNull()
                 }
             }.getOrNull()
-            if (!cancelled.get()) handler.post { finish(result, abort = false) }
+            if (!cancelled.get()) handler.post { finish(result.takeUnless { expired() }, abort = false) }
         }
 
         private fun encode(uri: Uri): ByteArray? {
-            val image = readVehicleArtwork(resolver, uri, signal, cancelled::get) ?: return null
+            val image = readVehicleArtwork(resolver, uri, signal, ::expired) ?: return null
             return try {
-                checkArtworkCancellation(signal, cancelled::get)
+                checkArtworkCancellation(signal, ::expired)
                 val scaled = scaleVehicleArtwork(image)
                 try {
-                    checkArtworkCancellation(signal, cancelled::get)
+                    checkArtworkCancellation(signal, ::expired)
                     compressVehicleArtwork(scaled)
                 } finally {
                     if (scaled !== image) scaled.recycle()

@@ -184,4 +184,59 @@ class LogRetentionTest {
         assertEquals(checksBeforeShutdown, orphanChecks)
         assertTrue(started.none { it.isAlive })
     }
+    @Test fun staleServiceCannotRetireOrClearAnotherOwnersLiveRing() {
+        val base = base()
+        val startedOld = mutableListOf<Writer>()
+        val startedNew = mutableListOf<Writer>()
+        var oldOrphans = 0
+        var newOrphans = 0
+        val old = SystemLogCapture(base, { Writer().also(startedOld::add) },
+            { oldOrphans++; true }, { _, _ -> })
+        val next = SystemLogCapture(base, { Writer().also(startedNew::add) },
+            { newOrphans++; true }, { _, _ -> })
+
+        old.configure(true, 4)
+        base.writeText("old writer still owns\n")
+        next.configure(true, 4)
+        next.clear()
+        assertEquals(0, newOrphans)
+        assertTrue(startedNew.isEmpty())
+        assertEquals("old writer still owns\n", base.readText())
+
+        old.configure(false, 0)
+        assertTrue(startedOld.none { it.isAlive })
+        next.configure(true, 4)
+        assertEquals(2, startedNew.size)
+        base.writeText("new owner history\n")
+        val previous = oldOrphans
+        old.configure(false, 0)
+        old.clear()
+        old.configure(true, 4)
+        old.shutdown()
+        assertEquals(previous, oldOrphans)
+        assertEquals("new owner history\n", base.readText())
+        assertTrue(startedNew.all { it.isAlive })
+        // Delayed method calls to a terminated service must never restart it.
+        next.shutdown()
+        old.configure(true, 4)
+        assertEquals(2, startedOld.size)
+    }
+
+    @Test fun stoppedCaptureReclaimsOnlyItsAbandonedTrimFiles() {
+        val base = base()
+        val capture = SystemLogCapture(base, { Writer() }, { true }, { _, _ -> })
+        val rawTemp = File(folder.root, ".system.log-trim-crash.tmp").apply { writeText("raw") }
+        val criticalTemp = File(folder.root, ".system.log.critical.3-trim-crash.tmp").apply { writeText("critical") }
+        val other = File(folder.root, ".different.log-trim-crash.tmp").apply { writeText("another capture") }
+        capture.configure(true, 4)
+        assertFalse(rawTemp.exists())
+        assertFalse(criticalTemp.exists())
+        assertTrue(other.exists())
+        rawTemp.writeText("abandoned after previous clear")
+        capture.clear()
+        assertFalse(rawTemp.exists())
+        assertTrue(other.exists())
+        capture.shutdown()
+    }
+
 }
