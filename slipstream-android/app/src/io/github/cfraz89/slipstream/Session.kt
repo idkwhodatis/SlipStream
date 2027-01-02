@@ -128,7 +128,7 @@ class Session internal constructor(
         }
     }
 
-    private val isAutoKit get() = SlipstreamService.name(socket.remoteDevice).startsWith("AutoKit", ignoreCase = true)
+    internal val isAutoKit get() = AutoKitIdentity.matches(SlipstreamService.name(socket.remoteDevice), identity)
 
     fun refreshProjection() {
         val owner = handle
@@ -142,6 +142,7 @@ class Session internal constructor(
         Native.refreshProjection(owner)
     }
 
+    @Synchronized
     private fun sendBridgeSettings() {
         val step = DevicePrefs.sensitivity(context, socket.remoteDevice.address).threshold
         Native.bridgeSettings(handle, step, isAutoKit, manager.mode == AudioManager.MODE_NORMAL)
@@ -153,8 +154,9 @@ class Session internal constructor(
     /** The core's reason it ended; null if it finished cleanly. */
     @Volatile var error: String? = null
         private set
-    /** The device ended the stream, as when it's switched off, rather than its WiFi dropping. */
-    var closedByDevice = false
+    /** Screen EOF with the claimed network still present at session end.
+     * This is not proof the accessory intentionally closed it. */
+    var screenClosedWhileWifiPresent = false
         private set
     /** The device failed CarPlay authentication, which another try won't change. */
     @Volatile var unauthenticated = false
@@ -166,13 +168,13 @@ class Session internal constructor(
     /** RFCOMM is relayed through a socket pair: the core needs a plain fd. */
     fun start(name: String?, address: String?, codec: Int) {
         val pair = ParcelFileDescriptor.createSocketPair()
-        val ours = pair[0]
-        pump("slipstream-iap-rx", channel.input, FileOutputStream(ours.fileDescriptor), ours)
-        pump("slipstream-iap-tx", FileInputStream(ours.fileDescriptor), socket.outputStream, ours)
-        handle = Native.startSession(this, pair[1].detachFd(), name, address, codec)
-        if (handle == 0L) {
-            ours.close()
-            throw IOException("Could not open the native session")
+        handle = startIapRelay(pair[0], pair[1]) { ours, core ->
+            // Fetch the Bluetooth output before launching either pump: an RFCOMM
+            // disconnect during negotiation must not leave a half-started relay.
+            val output = socket.outputStream
+            pump("slipstream-iap-rx", channel.input, FileOutputStream(ours.fileDescriptor), ours)
+            pump("slipstream-iap-tx", FileInputStream(ours.fileDescriptor), output, ours)
+            Native.startSession(this, core.detachFd(), name, address, codec)
         }
         settings.registerOnSharedPreferenceChangeListener(settingsChanged)
         settingsRegistered = true
@@ -222,6 +224,7 @@ class Session internal constructor(
         }
         val device = DeviceIdentity(bluetoothName, name, model, manufacturer, vehicle, socket.remoteDevice.address)
         identity = device
+        sendBridgeSettings()
         Schemes.identified(context, device)
         val address = socket.remoteDevice.address
         Devices.identified(
@@ -522,7 +525,10 @@ class Session internal constructor(
 
     override fun ended(error: String?) {
         val elapsed = SystemClock.elapsedRealtime() - startedAt
-        Log.i(TAG, "AutoKit elapsedMs=$elapsed streamed=$streamed wifiConnected=${wifi.connected} shizuku=${ShizukuAccess.state}")
+        // Capture the same observation for diagnostics and recovery. The handler
+        // may process network loss or a different join before cleanup runs.
+        val wifiConnectedAtEnd = wifi.connected
+        Log.i(TAG, "AutoKit elapsedMs=$elapsed streamed=$streamed wifiConnected=$wifiConnectedAtEnd shizuku=${ShizukuAccess.state}")
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
         val cleanup = Runnable {
             if (!projection.finish()) return@Runnable
@@ -551,7 +557,7 @@ class Session internal constructor(
                 current = null
                 AaNight.vehicle(null)
             }
-            closedByDevice = error == SOCKET_CLOSED && wifi.connected
+            screenClosedWhileWifiPresent = error == SOCKET_CLOSED && wifiConnectedAtEnd
             joining?.let(wifi::leave)
             Bluetooth.closeQuietly(socket)
             listener(this)

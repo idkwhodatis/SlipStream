@@ -370,19 +370,23 @@ class AccessoryWifi(
     }
 
     private fun handOver(started: Attempt, claim: Claim, on: Stage.Joined) {
-        if (!bindVerified(on.network, connectivity::bindProcessToNetwork) { connectivity.boundNetworkForProcess }) {
+        if (connectivity.getNetworkCapabilities(on.network) == null ||
+            !bindVerified(on.network, connectivity::bindProcessToNetwork) { connectivity.boundNetworkForProcess }
+        ) {
             fail(started, "could not bind the accessory WiFi network")
             return
         }
         releaseLocks()
-        multicast = wifi.createMulticastLock("slipstream").also { it.acquire() }
+        multicast = acquireOptionalWifiLock("multicast", { wifi.createMulticastLock("slipstream") },
+            { it.setReferenceCounted(false); it.acquire() }, { if (it.isHeld) it.release() }, ::wifiLockError)
         // API 34+ maps high-performance to low-latency, which is not guaranteed
         // effective in the background or with the physical display off.
         @Suppress("DEPRECATION")
         val modes = if (Build.VERSION.SDK_INT >= 34) listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
         else listOf(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, WifiManager.WIFI_MODE_FULL_HIGH_PERF)
-        locks = modes.map { mode ->
-            wifi.createWifiLock(mode, "slipstream").apply { setReferenceCounted(false); acquire() }
+        locks = modes.mapNotNull { mode ->
+            acquireOptionalWifiLock("mode=$mode", { wifi.createWifiLock(mode, "slipstream") },
+                { it.setReferenceCounted(false); it.acquire() }, { if (it.isHeld) it.release() }, ::wifiLockError)
         }
         health = object : Runnable {
             override fun run() {
@@ -391,7 +395,7 @@ class AccessoryWifi(
                 Log.i(TAG, "WiFi health network=${on.network.networkHandle} bound=${connectivity.boundNetworkForProcess == on.network} " +
                     "rssi=${info?.rssi} frequency=${info?.frequency} linkMbps=${info?.linkSpeed} " +
                     "interactive=${power.isInteractive} api=${Build.VERSION.SDK_INT} elapsedRealtimeMs=${SystemClock.elapsedRealtime()} " +
-                    "wifiLocksHeld=${locks.count { it.isHeld }}/${locks.size} wifiLowLatencyEffective=unknown")
+                    "wifiLocksHeld=${locks.count { it.isHeld }}/${modes.size} wifiLowLatencyEffective=unknown")
                 handler.postDelayed(this, HEALTH_INTERVAL_MS)
             }
         }.also { handler.post(it) }
@@ -416,10 +420,16 @@ class AccessoryWifi(
     private fun releaseLocks() {
         health?.let(handler::removeCallbacks)
         health = null
-        multicast?.release()
+        val oldMulticast = multicast
         multicast = null
-        locks.forEach { it.release() }
+        val oldLocks = locks
         locks = emptyList()
+        oldMulticast?.let { releaseOptionalWifiLock("multicast", { if (it.isHeld) it.release() }, ::wifiLockError) }
+        oldLocks.forEach { lock -> releaseOptionalWifiLock("wifi", { if (lock.isHeld) lock.release() }, ::wifiLockError) }
+    }
+
+    private fun wifiLockError(step: String, e: RuntimeException) {
+        Log.w(TAG, "Optional WiFi lock $step failed", e)
     }
 
     /** Leaves unless another session has claimed the WiFi since [result]'s did. */

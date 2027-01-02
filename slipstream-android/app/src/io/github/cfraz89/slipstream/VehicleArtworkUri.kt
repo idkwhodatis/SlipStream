@@ -52,7 +52,13 @@ internal class VehicleArtworkUriRevalidation {
             identity = track
             uris = null
         }
-        if (candidate !is VehicleArtworkSource.Provider || track == null) return candidate
+        if (candidate !is VehicleArtworkSource.Provider || track == null) {
+            // A URI withdrawn and later advertised can acquire a fresh media-session grant
+            // or point at new content. Treat reappearance as a new advertisement, even
+            // for the same track and before the periodic revalidation deadline.
+            uris = null
+            return candidate
+        }
         if (uris != candidate.uris || (reconcile && now >= nextRevalidation)) {
             uris = candidate.uris
             generation++

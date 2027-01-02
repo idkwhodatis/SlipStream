@@ -296,6 +296,9 @@
     <string name="group_keyboard">Teclado</string>
     <string name="group_function_keys">Teclas de función</string>
     <string name="group_gamepad">Mando de juegos</string>
+    <string name="action_navigate_in">Entrar en el elemento enfocado</string>
+    <string name="action_navigate_out">Salir del elemento enfocado</string>
+    <string name="action_hierarchy_detail">Tecla de navegación física; depende de la app. Vuelve a conectar Android Auto al añadir o quitar esta asignación.</string>
     <string name="action_previous">Elemento anterior</string>
     <string name="action_previous_detail">Retrocede por todo lo que hay en pantalla</string>
     <string name="action_next">Elemento siguiente</string>

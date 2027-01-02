@@ -4,6 +4,7 @@ import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.ActionEdges
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.DeviceIdentity
 import io.github.cfraz89.slipstream.VehicleMicMode
@@ -14,6 +15,7 @@ import io.github.cfraz89.slipstream.PadSensitivity
 import io.github.cfraz89.slipstream.Scheme
 import io.github.cfraz89.slipstream.Schemes
 import io.github.cfraz89.slipstream.Profiles
+import io.github.cfraz89.slipstream.launcher.Gesture
 import io.github.cfraz89.slipstream.aa.proto.Input as Wire
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -160,6 +162,65 @@ class AaControlsTest {
         }
         assertNull(AaInputs.button(65536, true))
         assertNull(AaInputs.button(65541, true))
+    }
+
+    @Test
+    fun hierarchyKeysAreExplicitlyMappedAndNegotiatedWithoutChangingNormalRotary() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "AA:BB:CC:42:00:06"
+        Schemes.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
+        Schemes.use(app, address, null, Scheme.MERCEDES.id)
+        val baseline = AaInputs.source(AaControls.ROTARY, geometry)
+        assertTrue(AaInputs.hierarchyKeys(Schemes.aaScheme(app, address)).isEmpty())
+        assertTrue(AaInputs.hierarchyKeys.none { it in baseline.keycodesSupportedList })
+        val custom = Schemes.add(app, address, Scheme.MERCEDES)
+            .with(Input.BACK, Gesture.HOLD, Action.NAVIGATE_OUT)
+        Schemes.save(app, custom)
+        Schemes.use(app, address, null, custom.id)
+        val saved = Schemes.aaScheme(app, address)
+        assertEquals(Action.NAVIGATE_OUT, saved.action(Input.BACK, Gesture.HOLD))
+        val opted = AaInputs.hierarchyKeys(saved)
+        assertEquals(setOf(263), opted)
+        assertEquals(
+            baseline.keycodesSupportedList.toSet() + 263,
+            AaInputs.source(AaControls.ROTARY, geometry, opted).keycodesSupportedList.toSet(),
+        )
+        val completed = saved as Scheme.Custom
+        Schemes.save(app, completed.with(Input.SELECT, Gesture.TWICE, Action.NAVIGATE_IN))
+        val restored = Schemes.aaScheme(app, address)
+        assertEquals(Action.NAVIGATE_IN, restored.action(Input.SELECT, Gesture.TWICE))
+        assertEquals(setOf(262, 263), AaInputs.hierarchyKeys(restored))
+        // The old negotiated session still permits only 263, even after the mapping edits.
+        assertNull(AaInputs.report(AaControls.ROTARY, Action.NAVIGATE_IN, true, opted))
+        assertNull(AaInputs.report(AaControls.ROTARY, Action.NAVIGATE_IN, false, opted))
+        assertTrue(AaInputs.ROTARY in AaInputs.source(AaControls.ROTARY, geometry, opted).keycodesSupportedList)
+        // Switching back to an existing scheme restores the original service declaration.
+        Schemes.use(app, address, null, Scheme.MERCEDES.id)
+        assertEquals(baseline, AaInputs.source(AaControls.ROTARY, geometry, AaInputs.hierarchyKeys(Schemes.aaScheme(app, address))))
+    }
+
+    @Test
+    fun hierarchyReportsUseBalancedNativeKeyEdgesAndNeverEmitRelativeSteps() {
+        val hierarchy = setOf(262, 263)
+        val reports = mutableListOf<Wire.InputReport>()
+        val edges = ActionEdges(key = { AaInputs.keyCode(AaControls.ROTARY, it) ?: it }) { action, down ->
+            val report = requireNotNull(AaInputs.report(AaControls.ROTARY, action, down, hierarchy))
+                .setTimestamp(1L).build()
+            reports += AapMessage(Channel.INPUT, Wire.MsgType.EVENT_VALUE, report).parse(Wire.InputReport.newBuilder()).build()
+        }
+        assertNull(AaInputs.button(262, true))
+        assertNull(AaInputs.report(AaControls.ROTARY, Action.NAVIGATE_OUT, true))
+        edges.press("first", Action.NAVIGATE_OUT, true)
+        edges.press("second", Action.NAVIGATE_OUT, true)
+        edges.press("first", Action.NAVIGATE_OUT, false)
+        edges.press("second", Action.NAVIGATE_OUT, false)
+        edges.press("click", Action.NAVIGATE_IN, true)
+        edges.press("click", Action.NAVIGATE_IN, false)
+        assertTrue(reports.none { it.hasRelativeEvent() })
+        assertEquals(
+            listOf(263 to true, 263 to true, 263 to false, 262 to true, 262 to false),
+            reports.map { it.keyEvent.keysList.single().let { key -> key.keycode to key.down } },
+        )
     }
 
     @Test

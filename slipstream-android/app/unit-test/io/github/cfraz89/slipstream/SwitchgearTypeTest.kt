@@ -29,6 +29,16 @@ class SwitchgearTypeTest {
     }
 
     @Test
+    fun renamedAdapterOffersMercedesMappingWithoutSelectingIt() {
+        val identity = DeviceIdentity("Custom", "Custom", "Magic-Car-Link-1.00", "Magic Tec.")
+        val adapter = SwitchgearType.fitting(identity, dial).first()
+        assertEquals(Scheme.NAVIGATION, adapter.schemes.first())
+        assertTrue(Scheme.MERCEDES in adapter.schemes)
+        val other = SwitchgearType.fitting(identity.copy(manufacturer = "Other"), dial).first()
+        assertTrue(Scheme.MERCEDES !in other.schemes)
+    }
+
+    @Test
     fun fourArrowsCanOnlyBeADpad() {
         val known = SwitchgearType.of(device(), Input.entries.toSet(), null) as DeviceSwitchgear.Known
         assertEquals("ring", known.type.id)

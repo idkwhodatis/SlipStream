@@ -55,9 +55,8 @@ object AndroidAuto {
 
     @Volatile private var projection: AaProjection? = null
     private val session get() = projection?.session
-    private var dialler: Thread? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
+    private class Opened(val owner: AaProjection, val resources: AaOpenResources)
+    private var opened: Opened? = null
 
     val active get() = projection != null
 
@@ -115,7 +114,7 @@ object AndroidAuto {
     ): Runnable {
         val choice = DevicePrefs.aaResolution(context)
         val app = context.applicationContext
-        projection?.let { close(app, it) }
+        opened?.let { close(it.owner) }
         val vehicle = Session.current
         val detected = vehicle?.hasRotary == true
         val address = DevicePrefs.current(context)
@@ -129,51 +128,84 @@ object AndroidAuto {
         }
         val g = owner.geometry
         val picture = g.picture
-        wakeLock = app.getSystemService(PowerManager::class.java)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "slipstream:androidauto").also { it.acquire() }
-        @Suppress("DEPRECATION")
-        wifiLock = app.getSystemService(WifiManager::class.java)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
-        synchronized(surfaceLock) {
-            this.target = target
-            replaceInput = newInput
-            decoderTarget = false
-            noticeShown = false
-            noticeHeading = null
+        val resources = AaOpenResources()
+        val attachment = Opened(owner, resources)
+        opened = attachment
+        return try {
+            resources.opening {
+                val wake = app.getSystemService(PowerManager::class.java)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "slipstream:androidauto")
+                resources.acquire(wake, { it.acquire() }, { if (it.isHeld) it.release() })
+                resources.optional({
+                    @Suppress("DEPRECATION")
+                    val wifi = app.getSystemService(WifiManager::class.java)
+                        .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto")
+                    resources.acquire(wifi, { it.acquire() }, { if (it.isHeld) it.release() })
+                }, { AaLog.w("Optional Android Auto WiFi lock unavailable (${it.javaClass.simpleName}); continuing") })
+                resources.defer {
+                    try {
+                        app.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
+                    } catch (e: RuntimeException) {
+                        AaLog.e("Couldn't clear the Android Auto notification", e)
+                    } finally {
+                        stuck = false
+                        missing = false
+                    }
+                }
+                resources.defer {
+                    synchronized(surfaceLock) {
+                        this.target = null
+                        replaceInput = null
+                        decoderTarget = false
+                        noticeShown = false
+                        noticeHeading = null
+                    }
+                }
+                synchronized(surfaceLock) {
+                    this.target = target
+                    replaceInput = newInput
+                    decoderTarget = false
+                    noticeShown = false
+                    noticeHeading = null
+                }
+                resources.defer {
+                    // Dropped mid-handshake, the server jams until restarted.
+                    owner.session?.let {
+                        var interrupted = false
+                        try {
+                            it.awaitHandshake(HANDSHAKE_WAIT_MS)
+                        } catch (ignored: InterruptedException) {
+                            interrupted = true
+                        }
+                        try { it.stop() } finally { if (interrupted) Thread.currentThread().interrupt() }
+                    }
+                }
+                val dial = Thread({ dial(app, owner, crop) }, "slipstream-aa-dial")
+                resources.defer { dial.interrupt() }
+                resources.defer {
+                    try { owner.cancel() } finally { if (projection === owner) projection = null }
+                }
+                AaLog.i(
+                    "Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi" +
+                        " (${choice.label}, content ${picture.width}x${picture.height}, viewport ${width}x$height)",
+                )
+                val close = Runnable { close(owner) }
+                // Publish immediately before starting the dialler; no fallible setup follows start.
+                projection = owner
+                dial.start()
+                close
+            }
+        } finally {
+            // A failed rollback is still owned by this attachment, not silently replaced.
+            if (resources.retired && opened === attachment) opened = null
         }
-        projection = owner
-        dialler = Thread({ dial(app, owner, crop) }, "slipstream-aa-dial").apply { start() }
-        AaLog.i(
-            "Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi" +
-                " (${choice.label}, content ${picture.width}x${picture.height}, viewport ${width}x$height)",
-        )
-        return Runnable { close(app, owner) }
     }
 
     @Synchronized
-    private fun close(context: Context, owner: AaProjection) {
-        if (projection !== owner) return
-        owner.cancel()
-        projection = null
-        dialler?.interrupt()
-        dialler = null
-        // Dropped mid-handshake, the server jams until restarted.
-        owner.session?.let {
-            it.awaitHandshake(HANDSHAKE_WAIT_MS)
-            it.stop()
-        }
-        synchronized(surfaceLock) {
-            target = null
-            replaceInput = null
-            decoderTarget = false
-        }
-        context.getSystemService(NotificationManager::class.java).cancel(STUCK_ID)
-        stuck = false
-        missing = false
-        wakeLock?.release()
-        wakeLock = null
-        wifiLock?.release()
-        wifiLock = null
+    private fun close(owner: AaProjection) {
+        val attachment = opened?.takeIf { it.owner === owner } ?: return
+        attachment.resources.close()
+        if (opened === attachment) opened = null
     }
 
     /** Not the object's lock: close() holds that while a decoder stops. */
@@ -409,9 +441,13 @@ object AndroidAuto {
                 if (owner.session === started) wait = silent(context, owner, silentMs)
             }
             wait
-        }, vehicleType = owner.vehicleType, onPhoneKey = { code, down ->
-            if (session === started) onPhone(context, code, down)
-        }) { handshook ->
+        }, vehicleType = owner.vehicleType,
+            // Snapshot the selected mapping at each AAP connection. New keys require re-negotiation.
+            hierarchyKeys = AaInputs.hierarchyKeys(Schemes.aaScheme(context)),
+            onPhoneKey = { code, down ->
+                if (session === started) onPhone(context, code, down)
+            },
+        ) { handshook ->
             owner.whileOpen {
                 if (owner.session === started) {
                     if (handshook && decoder.stable) owner.startup.reset()

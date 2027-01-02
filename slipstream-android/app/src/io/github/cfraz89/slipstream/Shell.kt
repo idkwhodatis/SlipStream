@@ -59,6 +59,9 @@ object Shell {
             owner.service.watchSeenOwned(owner.epoch, listener)
         } catch (e: RemoteException) {
             Log.i(TAG, "No server to say what's on the display: ${e.message}")
+        } catch (e: RuntimeException) {
+            // Observing the display is optional; don't lose its cleanup handle if the service rejects it.
+            Log.w(TAG, "Couldn't watch the display", e)
         }
     }
 
@@ -148,10 +151,11 @@ object Shell {
                         seen = null
                     }
                 }
-                try {
-                    service.closeOwned(owner.epoch, preview)
-                } catch (ignored: RemoteException) {
-                }
+                confirmDisplayProducerClose(
+                    close = { service.closeOwned(owner.epoch, preview) },
+                    remoteAlive = { service.asBinder().isBinderAlive },
+                    gone = { Log.i(TAG, "Display server gone while closing: ${it.message}") },
+                )
             }
         } catch (e: RemoteException) {
             Log.w(TAG, "Display service failed", e)

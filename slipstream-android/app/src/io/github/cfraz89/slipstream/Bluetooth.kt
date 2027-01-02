@@ -190,7 +190,11 @@ class Bluetooth(
      * iAP channels open or being dialled. A spare one is left open, as the CFMOTO seems to drop its
      * channel when the other closes.
      */
-    private data class Channel(val handshake: IapHandshake, val inbound: InboundIapWindow? = null)
+    private data class Channel(
+        val handshake: IapHandshake,
+        val inbound: InboundIapWindow? = null,
+        val outbound: OutboundIapWindow? = null,
+    )
     private val channels = ConcurrentHashMap<BluetoothSocket, Channel>()
     /** Closed to stop their threads. */
     private val servers = ConcurrentHashMap.newKeySet<BluetoothServerSocket>()
@@ -752,8 +756,9 @@ class Bluetooth(
     /** Returns whether this call reserved the outbound slot. */
     fun tryDial(device: BluetoothDevice, onSilent: () -> Unit = {}): Boolean {
         val owner = Any()
-        synchronized(channelLock) {
+        val window = synchronized(channelLock) {
             if (!running || !manualAllows(device.address) || dialledIn(device) || !dialSlot.reserve(owner, device.address)) return false
+            OutboundIapWindow(SystemClock.elapsedRealtime(), CONNECT_MS, SPEAK_MS)
         }
         val connectTimeout = Runnable {
             val expired = synchronized(channelLock) {
@@ -772,6 +777,17 @@ class Bluetooth(
             synchronized(channelLock) { dialSlot.release(owner) }
             return false
         }
+        fun finishUnconnected(socket: BluetoothSocket?) {
+            // Classify the outcome on the dial thread, not after a delayed
+            // service-handler callback or a potentially blocking socket close.
+            // An immediate RFCOMM error is not a silent-channel timeout.
+            val expired = window.connectExpired(SystemClock.elapsedRealtime())
+            handler.removeCallbacks(connectTimeout)
+            socket?.let(::close)
+            if (!handler.post { if (finishDial(owner) && expired) onSilent() }) {
+                synchronized(channelLock) { dialSlot.release(owner) }
+            }
+        }
         val thread = Thread({
             Log.i(TAG, "Dialling ${device.address}'s iAP service")
             var socket: BluetoothSocket? = null
@@ -782,21 +798,19 @@ class Bluetooth(
                 val channel = synchronized(channelLock) {
                     // Socket creation may block after reserving the dial slot. A newly
                     // accepted inbound owns this device before we initiate a fresh OS dial.
-                    if (!running || !manualAllows(device.address) || dialledIn(device) || !dialSlot.attach(owner, created)) null else {
-                        track(created, IapHandshake.Phase.CONNECTING)
+                    if (!running || !manualAllows(device.address) || dialledIn(device) ||
+                        !window.beforeConnect(SystemClock.elapsedRealtime()) || !dialSlot.attach(owner, created)
+                    ) null else {
+                        Channel(window.handshake, outbound = window).also { channels[created] = it }
                     }
                 }
                 if (channel != null) {
                     val admitted = synchronized(channelLock) {
                         running && manualAllows(device.address) && dialSlot.owns(owner, created) && channels[created] === channel &&
-                            !dialledIn(device)
+                            !dialledIn(device) && window.beforeConnect(SystemClock.elapsedRealtime())
                     }
                     if (!admitted) {
-                        close(created)
-                        handler.post {
-                            handler.removeCallbacks(connectTimeout)
-                            finishDial(owner)
-                        }
+                        finishUnconnected(created)
                         return@Thread
                     }
                     // Do not hold channelLock across a blocking OS connect. An inbound
@@ -804,14 +818,10 @@ class Bluetooth(
                     created.connect()
                     val connected = synchronized(channelLock) {
                         running && dialSlot.owns(owner, created) && channels[created] === channel &&
-                            channel.handshake.connected()
+                            window.connected(SystemClock.elapsedRealtime())
                     }
                     if (!connected) {
-                        close(created)
-                        handler.post {
-                            handler.removeCallbacks(connectTimeout)
-                            finishDial(owner)
-                        }
+                        finishUnconnected(created)
                         return@Thread
                     }
                     handler.removeCallbacks(connectTimeout)
@@ -822,7 +832,11 @@ class Bluetooth(
                             onSilent()
                         }
                     }
-                    handler.postDelayed(silent, SPEAK_MS)
+                    if (!handler.postDelayed(silent, window.speechWaitMs(SystemClock.elapsedRealtime()))) {
+                        close(created)
+                        synchronized(channelLock) { dialSlot.release(owner) }
+                        return@Thread
+                    }
                     val dropped = hear(created)
                     handler.post {
                         handler.removeCallbacks(silent)
@@ -835,11 +849,7 @@ class Bluetooth(
             } catch (e: SecurityException) {
                 Log.w(TAG, "Dialling ${device.address} failed: ${e.message}")
             }
-            socket?.let(::close)
-            handler.post {
-                handler.removeCallbacks(connectTimeout)
-                finishDial(owner)
-            }
+            finishUnconnected(socket)
         }, "slipstream-dial")
         thread.isDaemon = true
         thread.start()
@@ -992,14 +1002,6 @@ class Bluetooth(
         return true
     }
 
-    private fun track(socket: BluetoothSocket, phase: IapHandshake.Phase): Channel? =
-        synchronized(channelLock) {
-            if (running) Channel(IapHandshake(phase)).also { channels[socket] = it } else {
-                closeQuietly(socket)
-                null
-            }
-        }
-
     /** Blocks until the device speaks or the channel closes; true if we weren't the one to close it. */
     private fun hear(socket: BluetoothSocket): Boolean {
         val input = try {
@@ -1008,12 +1010,13 @@ class Bluetooth(
             null
         }
         val now = SystemClock.elapsedRealtime()
+        var outboundLate = false
         synchronized(channelLock) {
             val owner = channels[socket]
             if (input != null && owner != null && manualAllows(socket.remoteDevice.address)) {
                 val inbound = owner.inbound
                 val timing = inbound?.spoke(now)
-                val spoken = if (inbound == null) owner.handshake.spoke() else timing != null
+                val spoken = if (inbound == null) owner.outbound?.spoke(now) == true else timing != null
                 if (spoken) {
                     val channel = IapChannel(socket, input).also { it.inboundTiming = timing }
                     if (timing != null) {
@@ -1030,9 +1033,15 @@ class Bluetooth(
                     // Late bytes cannot promote. The handler deadline owns disposing/parking
                     // a late inbound, even if it hasn't run yet; an expired spare stays parked.
                     return false
+                } else if (owner.outbound?.speechExpired(now) == true) {
+                    outboundLate = true
                 }
             }
         }
+        // Preserve a started spare when another channel owns this session.
+        // The timeout may already have retired it, in which case the owner
+        // callback has been delivered or the slot was revoked.
+        if (outboundLate) return expireSpeech(socket)
         closeQuietly(socket)
         val removed = synchronized(channelLock) { channels.remove(socket) }
         if (removed?.inbound != null) onChanged()

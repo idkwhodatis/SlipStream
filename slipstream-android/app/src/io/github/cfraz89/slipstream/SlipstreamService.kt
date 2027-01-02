@@ -1098,6 +1098,11 @@ class SlipstreamService : Service() {
         }
         if (refused(socket.remoteDevice)) return bluetooth.close(socket)
         cancelAttempts()
+        // An eligible peer can initiate a new iAP session after our outbound
+        // budget expired without a fresh ACL broadcast. Retire the old give-up
+        // latch when the peer actually speaks, not merely when it opens a socket.
+        // Recovery's per-device budget and authentication denial remain intact.
+        gaveUpOn = null
         val device = socket.remoteDevice
         earlyWifi?.let {
             if (it.address == device.address) {
@@ -1127,7 +1132,7 @@ class SlipstreamService : Service() {
             sessionDevice = null
             endEarlyWifi()
             wifi.leaveUnclaimed()
-            val adapter = Reconnects.recoverScreen(name(device), ended.streamed, ended.error, ended.reconnectRequested)
+            val adapter = Reconnects.recoverScreen(ended.isAutoKit, ended.streamed, ended.error, ended.reconnectRequested)
             val recover = ended.streamed || ended.endReason == Projection.End.TRANSPORT ||
                 ended.endReason == Projection.End.ENCODER || recovery.recovering(device.address)
             // An early WiFi join can strand the adapter without an iAP invitation.
@@ -1164,7 +1169,9 @@ class SlipstreamService : Service() {
                 return@Session
             }
             // A device that stays linked after a session only dials iAP on a fresh link.
-            val switchingOff = ended.closedByDevice && !bluetooth.hasLink(device.address)
+            // Screen EOF with a present network plus absent ACL suggests power-off,
+            // but neither alone establishes its cause; use only to pace this retry.
+            val switchingOff = ended.screenClosedWhileWifiPresent && !bluetooth.hasLink(device.address)
             if (recover) {
                 val delay = recovery.retryAfter(device.address, ended.stable || ended.reconnectRequested,
                     kotlin.random.Random.nextLong(501))

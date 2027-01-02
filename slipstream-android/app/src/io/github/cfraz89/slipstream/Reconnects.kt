@@ -8,8 +8,8 @@ object Reconnects {
 
     fun screenDelay(attempt: Int) = screenDelays.getOrNull(attempt)
 
-    fun recoverScreen(name: String, streamed: Boolean, error: String?, requested: Boolean = false) =
-        streamed && name.startsWith("AutoKit", ignoreCase = true) &&
+    fun recoverScreen(autoKit: Boolean, streamed: Boolean, error: String?, requested: Boolean = false) =
+        streamed && autoKit &&
             (requested || error == "Screen socket closed by accessory" || error == "Screen transmit stalled" || error == "Receiver repeatedly requests keyframes")
 
     enum class RetryAction { WAIT, RESET, DIAL, EXHAUSTED }

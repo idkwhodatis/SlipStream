@@ -23,6 +23,7 @@ import java.nio.channels.Selector
 import java.util.Base64
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -83,6 +84,34 @@ class VehicleArtworkUriTest {
         assertEquals(refresh, state.select(track, provider, true, 151_000))
         val next = state.select(track.copy(mediaId = "next"), provider, false, 151_001)
         assertTrue(refresh != next)
+    }
+
+    @Test
+    fun withdrawnAndReadvertisedProviderReopensEvenAfterFailedGrant() {
+        val revalidation = VehicleArtworkUriRevalidation()
+        val selection = VehicleArtworkSelection<VehicleArtworkSource>()
+        val track = VehicleArtworkIdentity("session", "player", "media", "title", "artist", "album")
+        val provider = VehicleArtworkSource.Provider(listOf(uri("cover")))
+        fun candidate(now: Long) = revalidation.select(track, provider, false, now)
+        val first = requireNotNull(selection.select(track, candidate(1)))
+        assertFalse(selection.complete(first, null))
+        val retry = requireNotNull(selection.select(track, candidate(2)))
+        assertFalse(selection.complete(retry, null))
+        assertNull(selection.select(track, candidate(3)))
+        // Simulate media metadata withdrawing then restoring its URI permission.
+        assertNull(selection.select(track, revalidation.select(track, null, false, 4)))
+        val restored = requireNotNull(selection.select(track, candidate(5)))
+        assertFalse(selection.complete(retry, byteArrayOf(9)))
+        assertTrue(selection.complete(restored, byteArrayOf(1, 2)))
+        assertArrayEquals(byteArrayOf(1, 2), selection.bytes)
+
+        // Keep the last published art during a transient gap, but re-open the
+        // restored source to refresh its content without waiting 120 seconds.
+        assertNull(selection.select(track, revalidation.select(track, null, false, 6)))
+        assertArrayEquals(byteArrayOf(1, 2), selection.bytes)
+        val refreshed = requireNotNull(selection.select(track, candidate(7)))
+        assertTrue(selection.complete(refreshed, byteArrayOf(3, 4)))
+        assertArrayEquals(byteArrayOf(3, 4), selection.bytes)
     }
 
     @Test

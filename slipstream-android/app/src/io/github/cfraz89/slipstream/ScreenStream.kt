@@ -203,50 +203,60 @@ class ScreenStream(
          */
         internal fun configured(
             format: MediaFormat, mime: String, width: Int, height: Int, hevc: Boolean,
-            callback: MediaCodec.Callback, handler: Handler,
+            callback: MediaCodec.Callback, handler: Handler, own: (MediaCodec?) -> Unit = {},
         ): MediaCodec {
             val names = encoders(mime, width, height).ifEmpty { listOf(null) }
-            var failure: RuntimeException? = null
             val refused = mutableListOf<String>()
-            fun chose(c: MediaCodec): MediaCodec {
+            val candidates = object : EncoderCandidates<MediaCodec, MediaFormat> {
+                private var refuser: String? = null
+                override fun format() = MediaFormat(format)
+                override fun create(name: String?): MediaCodec {
+                    refuser = name ?: refuser
+                    return if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(mime)
+                }
+                override fun own(codec: MediaCodec?) = own.invoke(codec)
+                override fun prepare(codec: MediaCodec, format: MediaFormat) =
+                    applyProfile(format, codec.codecInfo.getCapabilitiesForType(mime), hevc)
+                override fun configure(codec: MediaCodec, format: MediaFormat) {
+                    codec.setCallback(callback, handler)
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+                override fun release(codec: MediaCodec) = codec.release()
+                override fun refused(
+                    name: String?, codec: MediaCodec?, format: MediaFormat, failure: Exception, first: Boolean,
+                ) {
+                    if (!first) return
+                    val error = (failure as? MediaCodec.CodecException)
+                        ?.let { "${it.diagnosticInfo} (${it.errorCode})" } ?: failure.message
+                    try {
+                        val info = codec?.codecInfo
+                        val label = codec?.name ?: name ?: mime
+                        refuser = label
+                        if (info?.isHardwareAccelerated == true) refused += label
+                        val detail = info?.let { describe(it, mime, width, height) } ?: "creation failed"
+                        Log.w(TAG, "$label refused $format: $error; $detail")
+                    } catch (e: RuntimeException) {
+                        Log.w(TAG, "${name ?: mime} refused $format: $error; capabilities unavailable", e)
+                    }
+                }
+                override fun drop(format: MediaFormat, key: String) = format.removeKey(key)
+                override fun retry(name: String?, key: String) {
+                    Log.w(TAG, "${refuser ?: name ?: mime} refused the format; trying without $key")
+                }
+            }
+            val c = candidates.select(names, OPTIONAL_KEYS)
+            // A diagnostic query must not leak a successfully configured native resource.
+            try {
                 val hardware = c.codecInfo.isHardwareAccelerated
                 softwareFallback = !hardware && refused.isNotEmpty()
                 Reports.context(
                     "encoder",
                     mapOf("name" to c.name, "hardware" to hardware, "refused" to refused.joinToString().ifEmpty { null }),
                 )
-                return c
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Encoder configured; capabilities unavailable", e)
             }
-            for (name in names) {
-                val tried = MediaFormat(format)
-                var dropped = 0
-                while (true) {
-                    val c = if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createEncoderByType(mime)
-                    if (dropped == 0) applyProfile(tried, c.codecInfo.getCapabilitiesForType(mime), hevc)
-                    try {
-                        c.setCallback(callback, handler)
-                        c.configure(tried, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                        if (dropped > 0) Log.w(TAG, "${c.name} configured without ${OPTIONAL_KEYS.take(dropped)}")
-                        return chose(c)
-                    } catch (e: IllegalStateException) {
-                        failure = e
-                    } catch (e: IllegalArgumentException) {
-                        failure = e
-                    }
-                    val refuser = c.name
-                    if (dropped == 0) {
-                        val error = (failure as? MediaCodec.CodecException)
-                            ?.let { "${it.diagnosticInfo} (${it.errorCode})" } ?: failure?.message
-                        Log.w(TAG, "$refuser refused $tried: $error; ${describe(c.codecInfo, mime, width, height)}")
-                        if (c.codecInfo.isHardwareAccelerated) refused += refuser
-                    }
-                    c.release()
-                    val key = OPTIONAL_KEYS.getOrNull(dropped++) ?: break
-                    Log.w(TAG, "$refuser refused the format; trying without $key")
-                    tried.removeKey(key)
-                }
-            }
-            throw failure!!
+            return c
         }
 
         /** What [info] claims to support, for diagnosing a refusal. */
@@ -276,6 +286,7 @@ class ScreenStream(
     private val thread = HandlerThread("slipstream-encoder").apply { isDaemon = true }
     private val stopping = AtomicBoolean()
     @Volatile private var codec: MediaCodec? = null
+    private var configuringCodec: MediaCodec? = null
     private var closeDisplay: Runnable? = null
     @Volatile private var touches: Touch? = null
     @Volatile private var touchOwner: Any? = null
@@ -318,8 +329,9 @@ class ScreenStream(
 
         Native.startEncoder(session, generation)
         thread.start()
-        val c = configured(format, mime, width, height, hevc, callback, Handler(thread.looper))
+        val c = configured(format, mime, width, height, hevc, callback, Handler(thread.looper)) { configuringCodec = it }
         codec = c
+        configuringCodec = null
         Log.i(
             TAG,
             "Encoding ${width}x$height@$fps with ${c.name} hardware=${c.codecInfo.isHardwareAccelerated} " +
@@ -574,7 +586,7 @@ class ScreenStream(
         reopen = null
         val r = relay
         relay = null
-        val c = codec
+        val c = codec ?: configuringCodec
         val input = encoderInput
         encoderInput = null
         val started = encoderStarted
@@ -602,6 +614,7 @@ class ScreenStream(
                             false
                         }
                         codec = null
+                        configuringCodec = null
                         thread.quitSafely()
                         released
                     },

@@ -22,6 +22,7 @@ object LogBundle {
     fun dir(context: Context) = File(context.cacheDir, "logs")
 
     /** Sends through [Reports] and returns null, else returns a share intent. Blocks. */
+    @Synchronized
     fun send(context: Context, title: String, description: String, email: Boolean, video: Boolean): Intent? {
         val out = build(context, video)
         if (!email && Reports.on() && out.length() <= Reports.MAX_ATTACHMENT) {
@@ -38,33 +39,56 @@ object LogBundle {
         return Intent.createChooser(send, if (isUpstreamBuild()) "Send report" else "Share diagnostic logs")
     }
 
+    @Synchronized
+    fun clear(context: Context) {
+        dir(context).listFiles()?.forEach { it.delete() }
+    }
+
     private fun build(context: Context, video: Boolean): File {
         val dir = dir(context)
         dir.mkdirs()
-        // Bundles are tens of MB; keep one.
-        dir.listFiles()?.forEach { it.delete() }
         val external = context.getExternalFilesDir(null)
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
-        val out = File(dir, "slipstream-logs-$stamp.zip")
-        ZipOutputStream(FileOutputStream(out)).use { zip ->
-            add(zip, "info.txt", info(context).toByteArray())
-            external?.listFiles { _, name -> name.startsWith(LogFiles.APP_LOG) }?.forEach { file ->
-                file.inputStream().use { addLog(zip, file.name, it) }
-            }
-            if (video) {
-                external?.listFiles { _, name -> name.startsWith(ScreenStream.SAMPLE_PREFIX) }?.forEach { file ->
-                    add(zip, "streams/${file.name}", file.readBytes())
+        val out = File.createTempFile("slipstream-logs-$stamp-", ".zip", dir)
+        var complete = false
+        try {
+            ZipOutputStream(FileOutputStream(out)).use { zip ->
+                add(zip, "info.txt", info(context).toByteArray())
+                external?.let { directory ->
+                    // Open the oldest rotation first, before any ZIP compression. A live
+                    // logcat rename cannot invalidate an already-open descriptor.
+                    val rotations = LogRetention.rotations(File(directory, LogFiles.APP_LOG), Logging.APP_FILES)
+                    withReportInputs(rotations.asReversed()) { inputs ->
+                        for ((name, input) in inputs) addLog(zip, name, input)
+                    }
+                    if (video) {
+                        val samples = directory.listFiles { _, name ->
+                            name.startsWith(ScreenStream.SAMPLE_PREFIX)
+                        }.orEmpty()
+                        withReportInputs(samples.toList()) { inputs ->
+                            for ((name, input) in inputs) {
+                                zip.putNextEntry(ZipEntry("streams/$name"))
+                                input.copyTo(zip)
+                                zip.closeEntry()
+                            }
+                        }
+                    }
                 }
-            }
-            // Streamed from the shell server: a shell copy makes MediaProvider abort.
-            LogRetention.zipNames.forEachIndexed { part, name ->
-                Shell.systemLog(part)?.let { log ->
-                    ParcelFileDescriptor.AutoCloseInputStream(log).use {
-                        addLog(zip, name, it)
+                // Streamed from the shell server: a shell copy makes MediaProvider abort.
+                LogRetention.zipNames.forEachIndexed { part, name ->
+                    Shell.systemLog(part)?.let { log ->
+                        ParcelFileDescriptor.AutoCloseInputStream(log).use {
+                            addLog(zip, name, it)
+                        }
                     }
                 }
             }
+            complete = true
+        } finally {
+            if (!complete) out.delete()
         }
+        // Keep the previous good report until the replacement ZIP is complete.
+        dir.listFiles()?.filter { it != out }?.forEach { it.delete() }
         Log.i(TAG, "Log bundle of ${out.length()} bytes")
         return out
     }

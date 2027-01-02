@@ -8,6 +8,19 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
 
+/** Reuses both the PCM block and the byte view for an entire capture. */
+internal class PcmBlockDecoder(sampleCount: Int) {
+    val samples = ShortArray(sampleCount)
+    val bytes = ByteArray(sampleCount * 2)
+    private val shorts = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asShortBuffer()
+
+    fun decode(): ShortArray {
+        shorts.rewind()
+        shorts.get(samples)
+        return samples
+    }
+}
+
 /** Forwards the PCM16 of [ShellAudio]'s pipe to the native CarPlay session. */
 internal class ShellAudioCapture(
     private val handle: Long,
@@ -48,13 +61,12 @@ internal class ShellAudioCapture(
     }
 
     private fun forward(input: DataInputStream) {
-        val samples = ShortArray(sampleRate * channels / 100)
-        val bytes = ByteArray(samples.size * 2)
+        val block = PcmBlockDecoder(sampleRate * channels / 100)
         val stats = Pcm16WindowStats(sampleRate.toLong() * channels * 5L)
         try {
             while (true) {
-                input.readFully(bytes)
-                ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asShortBuffer().get(samples)
+                input.readFully(block.bytes)
+                val samples = block.decode()
                 // Under the lock, so nothing is pushed once stop() returns.
                 synchronized(lock) {
                     if (!running) return
@@ -66,6 +78,10 @@ internal class ShellAudioCapture(
             if (running) Log.w("slipstream", "Audio capture pipe closed", e)
             running = false
         } finally {
+            try {
+                input.close()
+            } catch (ignored: IOException) {
+            }
             stats.take()?.let { logStats(it) }
         }
     }

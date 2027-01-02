@@ -239,4 +239,52 @@ class LogRetentionTest {
         capture.shutdown()
     }
 
+    @Test fun appResizeAndClearRequireOldWriterToRetire() {
+        val started = mutableListOf<Writer>()
+        val commands = mutableListOf<List<String>>()
+        val capture = AppLogCapture(base(), 10, launch = { command ->
+            commands += command
+            Writer(false).also(started::add)
+        }, warning = { _, _ -> })
+        capture.configure(4)
+        capture.files.forEach { it.writeText("x".repeat(2048) + "\nnew history\n") }
+        capture.configure(1)
+        assertEquals(1, started.size)
+        assertTrue(started.single().isAlive)
+        assertTrue(capture.files.all { it.length() > 1024L })
+        assertFalse(capture.clear())
+        assertTrue(capture.files.all { it.exists() })
+        started.single().canRetire = true
+        capture.configure(1)
+        assertEquals(2, started.size)
+        assertFalse(started.first().isAlive)
+        assertTrue(capture.files.all { it.readText() == "new history\n" })
+        assertEquals("9", commands.last()[commands.last().indexOf("-n") + 1])
+        capture.configure(1)
+        assertEquals(2, started.size)
+        started.last().canRetire = true
+        assertTrue(capture.clear())
+        assertTrue(capture.files.none { it.exists() })
+    }
+
+    @Test fun reportOpensBeforeRotationAndSkipsAlreadyMissingEntries() {
+        val old = File(folder.root, "app.log.1").apply { writeText("old rotation") }
+        val current = File(folder.root, "app.log").apply { writeText("current rotation") }
+        val absent = File(folder.root, "app.log.2")
+        var snapshot: List<Pair<String, java.io.InputStream>> = emptyList()
+        withReportInputs(listOf(absent, old, current)) { inputs ->
+            snapshot = inputs
+            // Simulate logcat moving the existing file after the report opens it.
+            assertTrue(old.delete())
+            assertTrue(current.renameTo(old))
+            current.writeText("new current")
+            assertEquals(listOf("app.log.1", "app.log"), inputs.map { it.first })
+            assertEquals(listOf("old rotation", "current rotation"),
+                inputs.map { (_, input) -> input.bufferedReader().readText() })
+        }
+        for ((_, input) in snapshot) {
+            assertTrue(runCatching { input.read() }.exceptionOrNull() is IOException)
+        }
+    }
+
 }

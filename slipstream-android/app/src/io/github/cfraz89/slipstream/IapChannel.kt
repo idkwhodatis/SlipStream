@@ -105,6 +105,28 @@ internal fun <S, C> reclaimInboundSlots(
     return closing
 }
 
+/** Both outbound phases have elapsed-time limits, independent of Handler uptime. */
+internal class OutboundIapWindow(startedAt: Long, connectMs: Long, private val speakMs: Long) {
+    private val connectDeadline = startedAt + connectMs
+    private var speakDeadline: Long? = null
+    val handshake = IapHandshake(IapHandshake.Phase.CONNECTING)
+
+    fun beforeConnect(now: Long) = now < connectDeadline && handshake.phase == IapHandshake.Phase.CONNECTING
+
+    fun connected(now: Long): Boolean {
+        if (!beforeConnect(now) || !handshake.connected()) return false
+        speakDeadline = now + speakMs
+        return true
+    }
+
+    fun spoke(now: Long): Boolean =
+        speakDeadline?.let { now < it && handshake.spoke() } == true
+
+    fun connectExpired(now: Long) = now >= connectDeadline
+    fun speechExpired(now: Long) = speakDeadline?.let { now >= it } == true
+    fun speechWaitMs(now: Long) = (speakDeadline?.minus(now) ?: 0L).coerceAtLeast(0L)
+}
+
 /** One immutable maximum lifetime for speculative WiFi, not a new grace for each socket. */
 internal class EarlyWifiWindow(startedAt: Long, waitMs: Long, graceMs: Long) {
     private val softDeadline = startedAt + waitMs

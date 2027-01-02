@@ -323,6 +323,9 @@
     <string name="group_keyboard">Keyboard</string>
     <string name="group_function_keys">Function keys</string>
     <string name="group_gamepad">Game controller</string>
+    <string name="action_navigate_in">Navigate into focus</string>
+    <string name="action_navigate_out">Navigate out of focus</string>
+    <string name="action_hierarchy_detail">Hardware navigation key; support depends on the app. Reconnect Android Auto after adding or removing this mapping.</string>
     <string name="action_previous">Previous item</string>
     <string name="action_previous_detail">Steps back through everything on screen</string>
     <string name="action_next">Next item</string>

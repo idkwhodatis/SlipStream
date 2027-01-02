@@ -3,6 +3,7 @@ package io.github.cfraz89.slipstream.aa
 import android.view.KeyEvent
 import io.github.cfraz89.slipstream.Action
 import io.github.cfraz89.slipstream.ActionGroup
+import io.github.cfraz89.slipstream.Scheme
 import io.github.cfraz89.slipstream.aa.proto.Control
 import io.github.cfraz89.slipstream.aa.proto.Input
 
@@ -35,8 +36,19 @@ internal object AaInputs {
     val keys = listOf(3, 4, 19, 20, 21, 22, 23, 84, 85, 87, 88, 126, 127) +
         Action.entries.filter { it.group == ActionGroup.APP }.mapNotNull { it.key }
 
-    fun source(mode: AaControls, geometry: AaGeometry): Control.Service.InputSourceService {
+    // Optional native hierarchy navigation (Android KeyEvent 262/263). Advertise only the
+    // mappings actually selected for this connection, rather than changing normal rotary SDP.
+    val hierarchyKeys = setOf(KeyEvent.KEYCODE_NAVIGATE_IN, KeyEvent.KEYCODE_NAVIGATE_OUT)
+
+    fun hierarchyKeys(mapping: Scheme): Set<Int> =
+        (mapping.actions.values + mapping.doublePress.values + mapping.longPress.values)
+            .mapNotNull { it.key }.filter { it in hierarchyKeys }.toSet()
+
+    fun supports(code: Int, hierarchy: Set<Int>) = code in keys || (code in hierarchyKeys && code in hierarchy)
+
+    fun source(mode: AaControls, geometry: AaGeometry, hierarchy: Set<Int> = emptySet()): Control.Service.InputSourceService {
         val service = Control.Service.InputSourceService.newBuilder().addAllKeycodesSupported(keys)
+            .addAllKeycodesSupported(hierarchyKeys.filter { it in hierarchy })
         if (mode.rotary) service.addKeycodesSupported(ROTARY)
         if (mode.touch) {
             service.setTouchscreen(
@@ -56,15 +68,15 @@ internal object AaInputs {
         return service.build()
     }
 
-    fun button(code: Int, down: Boolean): Input.InputReport.Builder? {
-        if (code !in keys) return null
+    fun button(code: Int, down: Boolean, hierarchy: Set<Int> = emptySet()): Input.InputReport.Builder? {
+        if (!supports(code, hierarchy)) return null
         val event = Input.KeyEvent.newBuilder()
             .addKeys(Input.Key.newBuilder().setKeycode(code).setDown(down).setMetastate(0).setLongpress(false))
         return Input.InputReport.newBuilder().setKeyEvent(event)
     }
 
     /** A wheel detent is a single delta. Tilts and Back have distinct press and release edges. */
-    fun report(mode: AaControls, action: Action, down: Boolean): Input.InputReport.Builder? {
+    fun report(mode: AaControls, action: Action, down: Boolean, hierarchy: Set<Int> = emptySet()): Input.InputReport.Builder? {
         if (mode.rotary && (action == Action.NEXT || action == Action.PREVIOUS)) {
             if (!down) return null
             val delta = if (action == Action.NEXT) 1 else -1
@@ -72,7 +84,7 @@ internal object AaInputs {
                 .addData(Input.RelativeEvent_Rel.newBuilder().setKeycode(ROTARY).setDelta(delta))
             return Input.InputReport.newBuilder().setRelativeEvent(event)
         }
-        return button(keyCode(mode, action) ?: return null, down)
+        return button(keyCode(mode, action) ?: return null, down, hierarchy)
     }
 
     /** Wire aliases share a held key, but a native relative detent is not a button. */

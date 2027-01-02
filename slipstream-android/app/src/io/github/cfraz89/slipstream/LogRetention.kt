@@ -2,6 +2,8 @@ package io.github.cfraz89.slipstream
 
 import android.util.Log
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.InputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
@@ -307,6 +309,59 @@ internal class SystemLogCapture(
     }
 }
 
+/** A single unprivileged app logcat, with the same retire-before-trim rule as the shell rings. */
+internal class AppLogCapture(
+    private val base: File,
+    count: Int,
+    private val launch: (List<String>) -> Process = { command ->
+        ProcessBuilder(command).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+    },
+    private val warning: (String, Exception?) -> Unit = { message, error -> Log.w("slipstream", message, error) },
+) {
+    val files = LogRetention.rotations(base, count)
+    private var writer: Process? = null
+    private var runningKb = 0
+
+    fun configure(fileKb: Int) {
+        if (fileKb > 0 && fileKb == runningKb && writer?.isAlive == true) return
+        if (!stop() || fileKb <= 0) return
+        try {
+            LogRetention.cleanTemporaryFiles(files)
+            LogRetention.trim(files, fileKb)
+            writer = launch(listOf(
+                "logcat", "-v", "time", "-T", "1", "-f", base.path,
+                "-r", fileKb.toString(), "-n", (files.size - 1).toString(), "*:I", "slipstream:D",
+            ))
+            runningKb = fileKb
+        } catch (e: IOException) {
+            warning("No app log file", e)
+        }
+    }
+
+    fun stop(): Boolean {
+        val previous = writer ?: return true
+        if (!LogcatProcesses.retire(previous)) {
+            warning("Previous app log writer did not retire; not modifying its files", null)
+            return false
+        }
+        writer = null
+        runningKb = 0
+        return true
+    }
+
+    fun clear(): Boolean {
+        if (!stop()) return false
+        try {
+            LogRetention.cleanTemporaryFiles(files)
+            files.forEach { Files.deleteIfExists(it.toPath()) }
+            return true
+        } catch (e: IOException) {
+            warning("Couldn't clear the app log", e)
+            return false
+        }
+    }
+}
+
 internal object LogcatProcesses {
     private const val RETIRE_MS = 500L
     private const val ORPHAN_ROUNDS = 5
@@ -356,5 +411,24 @@ internal object LogcatProcesses {
             Thread.currentThread().interrupt()
             false
         }
+    }
+}
+
+/** Missing entries are expected when logcat rotates or a capture is removed mid-export.
+ * Do not turn an ordinary rename into a failed report, or reopen a moved path while
+ * writing the ZIP. All opened streams are closed even when writing fails. */
+internal fun withReportInputs(files: List<File>, consume: (List<Pair<String, InputStream>>) -> Unit) {
+    val inputs = mutableListOf<Pair<String, InputStream>>()
+    try {
+        for (file in files) {
+            try {
+                inputs += file.name to file.inputStream()
+            } catch (_: FileNotFoundException) {
+                // Removed/rotated after enumeration. Preserve the other entries.
+            }
+        }
+        consume(inputs)
+    } finally {
+        for ((_, input) in inputs) runCatching { input.close() }
     }
 }

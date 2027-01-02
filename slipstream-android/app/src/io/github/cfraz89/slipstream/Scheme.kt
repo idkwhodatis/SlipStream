@@ -59,6 +59,8 @@ enum class Action(val title: Wording, val group: ActionGroup?, val key: Int? = n
     NEXT(R.string.action_next, ActionGroup.NAVIGATION, detail = R.string.action_next_detail),
     SELECT(R.string.basic_select, ActionGroup.NAVIGATION, KeyEvent.KEYCODE_DPAD_CENTER),
     BACK(R.string.back, ActionGroup.NAVIGATION, KeyEvent.KEYCODE_BACK),
+    NAVIGATE_IN(R.string.action_navigate_in, ActionGroup.NAVIGATION, KeyEvent.KEYCODE_NAVIGATE_IN, R.string.action_hierarchy_detail),
+    NAVIGATE_OUT(R.string.action_navigate_out, ActionGroup.NAVIGATION, KeyEvent.KEYCODE_NAVIGATE_OUT, R.string.action_hierarchy_detail),
 
     UP(R.string.up, ActionGroup.ARROWS, KeyEvent.KEYCODE_DPAD_UP),
     DOWN(R.string.down, ActionGroup.ARROWS, KeyEvent.KEYCODE_DPAD_DOWN),

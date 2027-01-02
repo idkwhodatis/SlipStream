@@ -307,10 +307,18 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         val d = display ?: return
         retireKeys()
         retireAttachment()
-        left = frontProcess(d.display.displayId)
-        d.surface = null
-        awake?.stop()
-        awake = null
+        left = detachRemembering(
+            remember = { frontProcess(d.display.displayId) },
+            warning = { Log.w(TAG, "Could not record the previous display app", it) },
+            detach = { d.surface = null },
+        )
+        try {
+            awake?.stop()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not release the display wake lock", e)
+        } finally {
+            awake = null
+        }
         Log.i(TAG, "Display ${d.display.displayId} detached, kept for the next session")
     }
 

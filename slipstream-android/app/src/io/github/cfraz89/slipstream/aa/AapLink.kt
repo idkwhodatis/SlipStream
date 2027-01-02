@@ -34,6 +34,7 @@ internal fun completeAapWrap(result: SSLEngineResult, plaintextSize: Int): Boole
 class AapLink(private val socket: Socket, context: Context) {
     private companion object {
         const val READ_TIMEOUT_MS = 15_000
+        private const val WRITE_TIMEOUT_MS = 5_000L
         /** Between asks of handshake's waiting. */
         const val VERSION_TIMEOUT_MS = 3_000
         const val HANDSHAKE_TIMEOUT_MS = 15_000L
@@ -47,6 +48,10 @@ class AapLink(private val socket: Socket, context: Context) {
     private val pushback = PushbackInputStream(socket.getInputStream())
     private val input = DataInputStream(pushback)
     private val output = socket.getOutputStream()
+    private val writeDeadline = AapWriteDeadline(WRITE_TIMEOUT_MS) {
+        close()
+        AaLog.w("Android Auto write timed out; closing this socket")
+    }
     private val engine: SSLEngine = sslContext(context).createSSLEngine("android-auto", 5277).apply {
         useClientMode = true
     }
@@ -154,9 +159,10 @@ class AapLink(private val socket: Socket, context: Context) {
 
     @Synchronized
     private fun send(buf: ByteArray, length: Int): Boolean = try {
-        output.write(buf, 0, length)
-        output.flush()
-        true
+        writeDeadline.write {
+            output.write(buf, 0, length)
+            output.flush()
+        }
     } catch (e: IOException) {
         AaLog.e("Send failed", e)
         false

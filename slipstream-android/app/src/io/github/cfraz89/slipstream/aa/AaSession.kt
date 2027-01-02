@@ -44,6 +44,7 @@ class AaSession(
     private val onSilent: (silentMs: Long) -> Boolean,
     private val vehicleType: AaVehicleType = AaVehicleType.MOTORCYCLE,
     private val onPhoneKey: (Int, Boolean) -> Unit = { _, _ -> },
+    private val hierarchyKeys: Set<Int> = emptySet(),
     /** Whether the handshake completed. */
     private val onEnded: (handshook: Boolean) -> Unit,
 ) {
@@ -53,7 +54,7 @@ class AaSession(
     val presses = Presses(keyHandler, edges)
     internal val remotePresses = Presses(keyHandler, edges)
     private data class RawOwner(val code: Int, val remote: Boolean)
-    private val raw = KeyEdges<Int> { code, down -> AaInputs.button(code, down)?.let { sendControl(it) } }
+    private val raw = KeyEdges<Int> { code, down -> AaInputs.button(code, down, hierarchyKeys)?.let { sendControl(it) } }
 
     private val sessionIds = SparseIntArray()
     private var stopNight: Runnable? = null
@@ -62,6 +63,8 @@ class AaSession(
         private set
 
     internal val microphone = AaMicrophone(keyHandler, openVehicleMic) { running && handshook && link.sendEncrypted(it) }
+
+    private val retirement = AaSessionRetirement()
 
     /** Open until the handshake completes or the session ends. */
     private val handshake = CountDownLatch(1)
@@ -97,14 +100,18 @@ class AaSession(
             } catch (e: Exception) {
                 AaLog.e("Session failed", e)
             } finally {
-                end()
+                try {
+                    end()
+                } catch (e: Exception) {
+                    // Keep the owner intact: close() can report the same unconfirmed retirement.
+                    AaLog.e("Android Auto retirement failed; refusing replacement", e)
+                }
             }
         }, "slipstream-aa").start()
     }
 
     fun stop() {
-        if (!running) return
-        if (handshook) {
+        if (running && handshook) {
             // A stalled PCM writer can own the link monitor. Keep the goodbye grace period bounded.
             Thread({ link.sendEncrypted(byebye()) }, "slipstream-aa-goodbye").start()
             SystemClock.sleep(150)
@@ -119,17 +126,17 @@ class AaSession(
     }
 
     @Synchronized
-    private fun finishSession() {
-        if (!running) return
+    private fun finishSession() = retirement.retire {
         running = false
         // The CarPlay relay may stay alive and draw its held picture during this AA-only end.
         // Close the decoder input before other teardown, without waiting on its GL thread.
-        decoder.closeInput()
-        microphone.detach()
-        stopNight?.run()
-        stopNight = null
-        handshake.countDown()
-        decoder.stop()
+        retireAaResources(
+            { decoder.closeInput() },
+            { microphone.detach() },
+            { try { stopNight?.run() } finally { stopNight = null } },
+            { handshake.countDown() },
+            { decoder.stop() },
+        )
         AaLog.i("Session ended")
         onEnded(handshook)
     }
@@ -192,7 +199,11 @@ class AaSession(
             Channel.INPUT -> if (type == Input.MsgType.BINDINGREQUEST_VALUE) {
                 val requested = runCatching { message.parse(Input.KeyBindingRequest.newBuilder()).build().keycodesList }.getOrNull()
                 if (requested != null) {
-                    AaLog.i("Input binding rotary=${AaInputs.ROTARY in requested} back=${4 in requested} voice=${84 in requested} arrows=${(19..23).all { it in requested }}")
+                    AaLog.i(
+                        "Input binding rotary=${AaInputs.ROTARY in requested} back=${4 in requested} " +
+                            "voice=${84 in requested} arrows=${(19..23).all { it in requested }} " +
+                            "hierarchy=${hierarchyKeys.filter { it in requested }}",
+                    )
                 }
                 send(
                     AapMessage(
@@ -327,8 +338,11 @@ class AaSession(
     private fun discovery(): AapMessage {
         val pcm16k = Media.AudioConfiguration.newBuilder()
             .setSampleRate(16000).setNumberOfBits(16).setNumberOfChannels(1).build()
-        val inputSource = AaInputs.source(controls, geometry)
-        AaLog.i("Input capability mode=$controls touchscreen=${inputSource.hasTouchscreen()} touchpad=${inputSource.hasTouchpad()} vehicleType=$vehicleType")
+        val inputSource = AaInputs.source(controls, geometry, hierarchyKeys)
+        AaLog.i(
+            "Input capability mode=$controls touchscreen=${inputSource.hasTouchscreen()} " +
+                "touchpad=${inputSource.hasTouchpad()} vehicleType=$vehicleType hierarchy=$hierarchyKeys",
+        )
         val services = listOf(
             Control.Service.newBuilder().setId(Channel.SENSOR).setSensorSourceService(
                 Control.Service.SensorSourceService.newBuilder()
@@ -390,7 +404,7 @@ class AaSession(
     }
 
     fun key(code: Int, down: Boolean, remote: Boolean = false) {
-        if (!running || !handshook || code !in AaInputs.keys) return
+        if (!running || !handshook || !AaInputs.supports(code, hierarchyKeys)) return
         // Raw keys may be aliases of an existing mapped action (e.g. SEARCH and VOICE).
         val alias = Action.entries.firstOrNull { AaInputs.keyCode(controls, it) == code }
         val owner = RawOwner(code, remote)
@@ -400,9 +414,9 @@ class AaSession(
 
     private fun perform(action: Action, down: Boolean) {
         if (!running || !handshook) return
-        val report = AaInputs.report(controls, action, down)
+        val report = AaInputs.report(controls, action, down, hierarchyKeys)
         if (report != null) sendControl(report)
-        else action.key?.takeIf { it !in AaInputs.keys }?.let { onPhoneKey(it, down) }
+        else action.key?.takeIf { it !in AaInputs.keys && it !in AaInputs.hierarchyKeys }?.let { onPhoneKey(it, down) }
     }
 
     private var navDiagnostics = 100
@@ -412,7 +426,8 @@ class AaSession(
         if (key?.keycode == KeyEvent.KEYCODE_SEARCH && key.down) microphone.voiceKey()
         val sent = running && handshook && link.sendEncrypted(input(report))
         val code = key?.keycode ?: -1
-        val navigation = report.hasRelativeEvent() || code in 19..23 || code in 85..88 || code in 126..127
+        val navigation = report.hasRelativeEvent() || code in 19..23 || code in 85..88 ||
+            code in 126..127 || code in AaInputs.hierarchyKeys
         if (navDiagnostics > 0 && navigation) {
             navDiagnostics--
             val relative = report.relativeEvent.dataList.firstOrNull()

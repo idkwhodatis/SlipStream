@@ -3,13 +3,12 @@ package io.github.cfraz89.slipstream
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.io.IOException
 
 /** The logs [Logging] sets: the app's, in Android/data/.../files, and the shell server's system log. */
 object LogFiles {
     private const val TAG = "slipstream"
     const val APP_LOG = "slipstream.log"
-    private var logcat: Process? = null
+    private var appCapture: AppLogCapture? = null
     private val systemControl = Any()
 
     private fun dir(context: Context) = context.getExternalFilesDir(null)
@@ -17,23 +16,22 @@ object LogFiles {
     /** Restarts the app log with the current settings, if they keep one. */
     @Synchronized
     fun start(context: Context) {
-        stop()
-        if (!Logging.on(context)) return
-        val dir = dir(context) ?: return
-        try {
-            logcat = ProcessBuilder(
-                "logcat", "-v", "time", "-T", "1", "-f", File(dir, APP_LOG).path,
-                "-r", Logging.appFileKb(context).toString(), "-n", (Logging.APP_FILES - 1).toString(), "*:I", "slipstream:D",
-            ).start()
-        } catch (e: IOException) {
-            Log.w(TAG, "No log file", e)
+        if (!Logging.on(context)) {
+            stop()
+            return
         }
+        capture(context)?.configure(Logging.appFileKb(context))
+    }
+
+    private fun capture(context: Context): AppLogCapture? {
+        appCapture?.let { return it }
+        val dir = dir(context) ?: return null
+        return AppLogCapture(File(dir, APP_LOG), Logging.APP_FILES).also { appCapture = it }
     }
 
     @Synchronized
     fun stop() {
-        logcat?.destroy()
-        logcat = null
+        appCapture?.stop()
     }
 
     /** Both logs, after a settings change. Blocks on the shell server. */
@@ -77,9 +75,10 @@ object LogFiles {
     /** Logs, stream samples and report bundles. Blocks on the shell server. */
     @Synchronized
     fun clear(context: Context) {
-        stop()
-        files(context).forEach { it.delete() }
-        LogBundle.dir(context).listFiles()?.forEach { it.delete() }
+        capture(context)?.clear()
+        dir(context)?.listFiles { _, name -> name.startsWith(ScreenStream.SAMPLE_PREFIX) }
+            ?.forEach { it.delete() }
+        LogBundle.clear(context)
         withStableSystem { Shell.clearSystemLog() }
         start(context)
     }

@@ -143,7 +143,7 @@ sealed class SwitchgearType(
             // Voice arrives as a command, so it's never declared.
             val heard = inputs + Input.VOICE
             val dial = Input.UP in inputs && Input.DOWN in inputs && Input.LEFT !in inputs && Input.RIGHT !in inputs
-            val autoKit = device?.let { listOf(it.bluetoothName, it.name, it.model).any { name -> name?.startsWith("AutoKit", true) == true } } == true
+            val autoKit = AutoKitIdentity.matches(device?.bluetoothName, device)
             val generic = if (dial) listOf(Dial(heard, autoKit), DPad(heard, autoKit)) else listOf(DPad(heard, autoKit))
             return when {
                 exact || pad == signature.declares && device.isFrom(signature.maker) -> listOf(CfmotoPad) + generic

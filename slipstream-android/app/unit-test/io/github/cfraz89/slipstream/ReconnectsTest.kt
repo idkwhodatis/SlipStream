@@ -11,15 +11,15 @@ class ReconnectsTest {
     @Test
     fun retriesOnlyUnexpectedAdapterScreenLossAndStopsAfterThreeWindows() {
         val closed = "Screen socket closed by accessory"
-        assertTrue(Reconnects.recoverScreen("AutoKit_123", true, closed))
-        assertTrue(Reconnects.recoverScreen("AUTOKIT", true, "Screen transmit stalled"))
-        assertFalse(Reconnects.recoverScreen("AutoKit", false, closed))
-        assertFalse(Reconnects.recoverScreen("Other", true, closed))
-        assertFalse(Reconnects.recoverScreen("AutoKit", true, "Stopped"))
-        assertTrue(Reconnects.recoverScreen("AutoKit", true, "Stopped", requested = true))
-        assertFalse(Reconnects.recoverScreen("AutoKit", false, "Stopped", requested = true))
-        assertFalse(Reconnects.recoverScreen("Other", true, "Stopped", requested = true))
-        assertFalse(Reconnects.recoverScreen("AutoKit", true, null))
+        assertTrue(Reconnects.recoverScreen(true, true, closed))
+        assertTrue(Reconnects.recoverScreen(true, true, "Screen transmit stalled"))
+        assertFalse(Reconnects.recoverScreen(true, false, closed))
+        assertFalse(Reconnects.recoverScreen(false, true, closed))
+        assertFalse(Reconnects.recoverScreen(true, true, "Stopped"))
+        assertTrue(Reconnects.recoverScreen(true, true, "Stopped", requested = true))
+        assertFalse(Reconnects.recoverScreen(true, false, "Stopped", requested = true))
+        assertFalse(Reconnects.recoverScreen(false, true, "Stopped", requested = true))
+        assertFalse(Reconnects.recoverScreen(true, true, null))
         assertTrue((0..3).map(Reconnects::screenDelay) == listOf(5000L, 12000L, 24000L, null))
     }
 
