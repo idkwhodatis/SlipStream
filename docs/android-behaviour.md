@@ -581,7 +581,7 @@ The process restart check does not exercise a phone reboot.
 - [x] Persistent HomeKit identity is initialized once per process and path. A
   failed load is retried from the same path rather than silently generating an
   ephemeral identity. A same-process service restart keeps the active identity;
-  an unfamiliar advertised UUID still constrains a later pairing exchange.
+  an unfamiliar advertised UUID still constrains a later pairing exchange. [HomeKit storage tests], [Pairing identity tests]
 - [ ] **Device that can't sign** A device that answers the authentication challenge with an empty
   signature still connects if it sends its Wi-Fi details. After 10 s without them, or if it drops
   the link, the failed authentication error shows and it isn't reconnected until Retry.
@@ -849,7 +849,7 @@ The process restart check does not exercise a phone reboot.
 - [x] A connection advances from iAP to Wi-Fi, AirPlay, encoding and relay in order.
   Disconnect wins at each stage. A late result cannot advance a closed session.
   Only the matching notification generation and device can request Reconnect.
-  [ProjectionTest], [NoticeTest], [DisconnectedTest]
+  [ProjectionTest], [NoticeTest], [ProjectionActionTest]
 - [x] Repeated receiver restarts exhaust a per-device budget. A fresh socket alone does
   not clear it. Authentication refusal waits for explicit Retry. [ProjectionTest]
 - [x] Repeatedly accepted, short-lived Android Auto sockets back off independently.
@@ -1013,14 +1013,16 @@ The process restart check does not exercise a phone reboot.
   progress replenishes the session budget. No extra retries should follow failed auth.
 
 [ProjectionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionTest.kt
-[DisconnectedTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/DisconnectedTest.kt
+[RelayTimestampsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/RelayTimestampsTest.kt
 [ProjectionActionTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/ProjectionActionTest.kt
 [AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
 [VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
 [Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
 [FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/f17fa2fffd8772d5ad4bc3945215d9eabb094c00/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[Pairing identity tests]: https://github.com/idkwhodatis/CatPlay/blob/f17fa2fffd8772d5ad4bc3945215d9eabb094c00/carplay/catplay_carplay/src/pairing/pairing_helper_tx.rs
 [logcat tests]: ../slipstream-android/src/logcat.rs
 [WifiCandidateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/WifiCandidateTest.kt
+[HomeKit storage tests]: ../libslipstream/src/homekit_storage.rs
 [airplay tests]: ../libslipstream/src/airplay.rs
 [HID tests]: ../libslipstream/src/hid.rs
 
