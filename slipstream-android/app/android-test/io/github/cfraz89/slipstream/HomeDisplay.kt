@@ -238,8 +238,15 @@ class HomeDisplay(private val withBars: Boolean = true) : ExternalResource() {
         val bluetooth = context.getSystemService(BluetoothManager::class.java).adapter
         val socket = bluetooth.getRemoteDevice(address).createInsecureRfcommSocketToServiceRecord(UUID.randomUUID())
         val main = Handler(Looper.getMainLooper())
+        // This is a display-only integration fixture: it does not establish iAP or join a car's Wi-Fi.
+        // Supply the exact phase reached by the real transport before startVideo. Do not bypass guards in Session.
+        val projection = Projection().apply {
+            check(advance(Projection.Phase.JOINING))
+            check(advance(Projection.Phase.AIRPLAY))
+        }
         val session = Session(
-            context, main, IapChannel(socket, ByteArrayInputStream(ByteArray(0))), AccessoryWifi(context, main), {}, { ended.countDown() },
+            context, main, IapChannel(socket, ByteArrayInputStream(ByteArray(0))), AccessoryWifi(context, main),
+            status = {}, streaming = {}, projection = projection, listener = { ended.countDown() },
         )
         try {
             session.identified("Bike", null, null, null, null, null)

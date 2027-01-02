@@ -496,12 +496,16 @@ class SlipstreamService : Service() {
             }
             return
         }
-        cancelAttempts()
         PhoneRemoteActivity.clearConnectionFailure()
+        if (holdsOff(device)) {
+            allow(device)
+            resumeDevice(device)
+            return
+        }
+        cancelAttempts()
         recovery.reset(device.address)
         heldUntil = 0
         handler.removeCallbacks(endHold)
-        if (holdsOff(device)) disconnected(null)
         allow(device)
         gaveUpOn = null
         cyclesLeft = MAX_CYCLES

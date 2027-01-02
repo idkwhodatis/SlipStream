@@ -15,17 +15,17 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
 /** One CarPlay session: implements the core's callbacks. */
-class Session(
+class Session internal constructor(
     private val context: Context,
     private val handler: Handler,
     private val channel: IapChannel,
     private val wifi: AccessoryWifi,
     private val status: (Wording) -> Unit,
     private val streaming: (Boolean) -> Unit,
+    private val projection: Projection = Projection(),
     private val listener: (Session) -> Unit,
 ) : Native.Callbacks {
     companion object {
@@ -68,12 +68,13 @@ class Session(
     private val settings = Profiles.global(context)
     private val manager = context.getSystemService(AudioManager::class.java)
     private val modeListener = AudioManager.OnModeChangedListener { sendBridgeSettings() }
+    private var settingsRegistered = false
+    private var modeRegistered = false
     private val settingsChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         sendSoundOutput()
         sendBridgeSettings()
     }
 
-    private val projection = Projection()
     internal val endReason get() = projection.reason
     private var generation = 0L
     var stable = false
@@ -175,7 +176,9 @@ class Session(
             throw IOException("Could not open the native session")
         }
         settings.registerOnSharedPreferenceChangeListener(settingsChanged)
+        settingsRegistered = true
         manager.addOnModeChangedListener(context.mainExecutor, modeListener)
+        modeRegistered = true
         sendBridgeSettings()
         sendSoundOutput()
     }
@@ -545,8 +548,14 @@ class Session(
             if (streamed) videoState = VideoState.ENDED
             streaming(false)
             status(wording(R.string.status_ended))
-            settings.unregisterOnSharedPreferenceChangeListener(settingsChanged)
-            manager.removeOnModeChangedListener(modeListener)
+            if (settingsRegistered) {
+                settingsRegistered = false
+                settings.unregisterOnSharedPreferenceChangeListener(settingsChanged)
+            }
+            if (modeRegistered) {
+                modeRegistered = false
+                manager.removeOnModeChangedListener(modeListener)
+            }
             nowPlaying.stop()
             playback.stop()
             audioCapture?.stop()
@@ -564,7 +573,6 @@ class Session(
             closedByDevice = error == SOCKET_CLOSED && wifi.connected
             joining?.let(wifi::leave)
             Bluetooth.closeQuietly(socket)
-            thread(name = "slipstream-theme") { PhoneTheme.giveBack(context) }
             listener(this)
         }
         // The service's thread may already have quit.

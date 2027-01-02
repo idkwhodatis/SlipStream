@@ -125,8 +125,11 @@ class PhoneDashTest {
 
     @Test
     fun itStaysDarkInTheLightTheme() {
+        val profile = Profiles.currentId(context)
+        val before = PhoneTheme.chosen(context, profile)
         try {
-            PhoneTheme.show(context, Theme.LIGHT)
+            PhoneTheme.choose(context, profile, Theme.LIGHT)
+            home.waitFor("the light theme") { home.sh("cmd uimode night").substringAfter("Night mode: ").trim() == "no" }
             onRemote {
                 openDash()
                 val layouts = mutableListOf<TextLayoutResult>()
@@ -135,7 +138,7 @@ class PhoneDashTest {
                 assertTrue(layouts.single().layoutInput.style.color.luminance() > 0.5f)
             }
         } finally {
-            PhoneTheme.giveBack(context)
+            PhoneTheme.choose(context, profile, before)
         }
     }
 

@@ -399,6 +399,33 @@ class AaControlsTest {
     }
 
     @Test
+    fun migratedDirectChoiceStaysOnAControllerWithDifferentDefaults() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "AA:BB:CC:42:00:04"
+        Profiles.global(app).edit()
+            .putString("switchgear_choices", """{"$address":"direct"}""")
+            .remove("switchgear_modes_carried").remove("switchgear_fork_choices_carried").apply()
+        Schemes.identified(app, DeviceIdentity(null, "Bike", "FA85", "CFMoto", address = address))
+        assertEquals(Scheme.DPAD.id, Schemes.aaScheme(app, address).id)
+    }
+
+    @Test
+    fun customAaPresetSurvivesNewHidDeclaration() {
+        val app = RuntimeEnvironment.getApplication()
+        val address = "AA:BB:CC:42:00:05"
+        Schemes.identified(app, DeviceIdentity("AutoKit_test", "AutoKit", null, null, address = address))
+        Schemes.use(app, address, null, Scheme.MERCEDES.id)
+        Schemes.setAaPreset(app, address, AaControls.ROTARY, AaVehicleType.CAR)
+        val saved = Schemes.aaScheme(app, address)
+        Schemes.declared(app, address, intArrayOf(19, 20, 23))
+        val restored = Schemes.aaScheme(app, address)
+        assertEquals(saved.id, restored.id)
+        assertEquals(AaControls.ROTARY, restored.preferredAaControls)
+        assertEquals(AaVehicleType.CAR, restored.aaVehicleType)
+        assertEquals(Action.DOWN, restored.action(Input.SWIPE_DOWN))
+    }
+
+    @Test
     fun overridesArePerDeviceAndSwipeRemappingDoesNotChangeTiltOrBack() {
         val app = RuntimeEnvironment.getApplication()
         val address = "aa:bb:cc:10:00:01"

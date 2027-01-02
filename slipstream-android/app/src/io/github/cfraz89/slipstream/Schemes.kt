@@ -167,7 +167,8 @@ object Schemes {
         val order = readMap(context, PREF_ORDER).optJSONArray(address.uppercase())
             ?.let { ids -> (0 until ids.length()).map(ids::optString) }.orEmpty()
         // New ones go last.
-        val available = if (Scheme.MERCEDES.id in order && all.none { it.id == Scheme.MERCEDES.id }) all + Scheme.MERCEDES else all
+        val legacy = listOf(Scheme.DPAD, Scheme.MERCEDES).filter { saved -> saved.id in order && all.none { it.id == saved.id } }
+        val available = all + legacy
         val sorted = available.sortedBy { scheme -> order.indexOf(scheme.id).takeIf { it >= 0 } ?: order.size }
         val profile = Profiles.profileOf(context, address) ?: Profiles.default(context)
         val aa = !SlipstreamMode.isOn(ProfileContext(context, profile.id))
@@ -215,7 +216,7 @@ object Schemes {
             val from = controls.schemes.firstOrNull { it.id == used.id && it is Scheme.Custom } ?: used
             copy(from, own?.id ?: newId(), "", controls.type, preserveHome = controls.aa).copy(place = Scheme.Place(address.uppercase(), app), type = controls.type.id.takeUnless { controls.aa })
         }
-        save(context, changed.with(press.input, press.gesture, action))
+        save(context, changed.with(press.input, press.gesture, action).let { if (controls.aa) it.copy(type = null) else it })
         use(context, address, app, changed.id)
     }
 
@@ -228,7 +229,7 @@ object Schemes {
         val changed = if (used.id == own?.id) own else copy(
             used, own?.id ?: newId(), "", controls.type, preserveHome = true,
         ).copy(place = Scheme.Place(address.uppercase(), null), type = null)
-        save(context, changed.copy(preferredAaControls = preferred, aaVehicleType = vehicle))
+        save(context, changed.copy(type = null, preferredAaControls = preferred, aaVehicleType = vehicle))
         use(context, address, null, changed.id)
     }
 

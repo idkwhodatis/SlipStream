@@ -449,9 +449,12 @@ class DashTest {
     @Test
     fun theDashAndBarsAreDrawnInTheTheme() {
         val status = Rect(0, 0, WIDTH, HomeBars.current!!.dashTop)
+        val profile = Profiles.currentId(home.context)
+        val before = PhoneTheme.chosen(home.context, profile)
         try {
             for (theme in listOf(Theme.LIGHT, Theme.DARK, Theme.LIGHT)) {
-                PhoneTheme.show(home.context, theme)
+                PhoneTheme.choose(home.context, profile, theme)
+                home.waitFor("the phone's $theme theme") { night() == if (theme == Theme.LIGHT) "no" else "yes" }
                 for ((what, window) in mapOf("dash" to whole, "status bar" to status)) {
                     home.waitFor("the $what in $theme", 5_000) {
                         home.drawnAt(window)?.let { Color.luminance(it) > 0.5f } == (theme == Theme.LIGHT)
@@ -459,7 +462,7 @@ class DashTest {
                 }
             }
         } finally {
-            PhoneTheme.giveBack(home.context)
+            PhoneTheme.choose(home.context, profile, before)
         }
     }
 

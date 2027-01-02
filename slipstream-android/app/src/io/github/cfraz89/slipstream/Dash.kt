@@ -89,10 +89,7 @@ object Dash {
         val live = LauncherPreview.profile == null
         val settings = QuickSettings.read(app, Profiles.currentId(context))
         HomeDash.settings = settings
-        if (live) {
-            QuickSettings.connect(app)
-            PhoneTheme.show(app, settings.theme)
-        }
+        if (live) QuickSettings.connect(app)
         readControls(context)
         val display = snapshotFlow { Shell.seen }.filterNotNull()
         val now = runBlocking { withTimeoutOrNull(SEEN_WAIT_MS) { display.first() } } ?: Seen()
@@ -105,6 +102,7 @@ object Dash {
             HomeDash.state = if (carriesOn) DashState.Closed(SystemClock.uptimeMillis()) else worked ?: DashState.Open()
         }
         val scope = CoroutineScope(Dispatchers.Default.limitedParallelism(1))
+        val themeOwner = if (live) PhoneTheme.acquire() else null
         scope.launch { QuickSettings.follow(context).collect { HomeDash.settings = it } }
         scope.launch {
             // Not its items, which may be private.
@@ -112,8 +110,9 @@ object Dash {
                 .collect { Log.i(TAG, "Dash: $it") }
         }
         // Apart, as it blocks.
-        if (live) scope.launch(Dispatchers.IO) {
-            QuickSettings.follow(context).map { it.theme }.distinctUntilChanged().collect { PhoneTheme.show(app, it) }
+        if (themeOwner != null) scope.launch(Dispatchers.IO) {
+            PhoneTheme.show(app, themeOwner, settings.theme)
+            QuickSettings.follow(context).map { it.theme }.distinctUntilChanged().collect { PhoneTheme.show(app, themeOwner, it) }
         }
         if (live) scope.launch(Dispatchers.IO) {
             AppLooks.retain(app, (history(app) + ShortcutStore.all(app).map { it.packageName }).toSet())
@@ -153,6 +152,7 @@ object Dash {
         }
         return Runnable {
             scope.cancel()
+            themeOwner?.let { PhoneTheme.release(app, it) }
             // Taken before the display goes.
             if (live) front?.let { left -> Shell.snapshot(left)?.let { thread(name = "slipstream-look") { AppLooks.save(app, left, it) } } }
             // The next display's starts afresh.
