@@ -170,7 +170,7 @@ class SlipstreamService : Service() {
     private var pendingRelink: Runnable? = null
     private var screenRetry: Runnable? = null
     private val recovery = Recovery()
-    private var epoch = SystemClock.elapsedRealtimeNanos()
+    @Volatile private var epoch = SystemClock.elapsedRealtimeNanos()
     private var recoveringDevice: BluetoothDevice? = null
     private var resumeAfterClose: BluetoothDevice? = null
 
@@ -190,6 +190,7 @@ class SlipstreamService : Service() {
 
     private fun cancelAttempts() {
         epoch++
+        bluetooth.cancelRenewals()
         cancelScreenRetry()
         cancelDial()
         cancelRelink()
@@ -283,12 +284,32 @@ class SlipstreamService : Service() {
         AndroidAutoBlocker.refresh(this)
     }
 
+    /** End only the selection owned by this handler attempt. A same-address
+     * selection made later has a different identity (and a different epoch).
+     */
+    private fun endManualFailure(
+        device: BluetoothDevice,
+        owner: Long = epoch,
+        selection: ManualIapTarget? = bluetooth.manualSelection(),
+        preserveInbound: Boolean = Devices.enabled(this, device.address),
+    ): Boolean {
+        if (owner != epoch || selection == null || !selection.address.equals(device.address, ignoreCase = true)) return false
+        if (!bluetooth.clearManualTarget(cancel = true, expected = selection)) return false
+        cancelAttempts()
+        bluetooth.closeTarget(device, preserveInbound)
+        return true
+    }
+
     /** Whether [device] was only allowed for now, which is over. */
     private fun endOnce(device: BluetoothDevice): Boolean {
         if (!Devices.isOnce(device.address)) return false
         // The user knows it's there.
         if (bluetooth.hasLink(device.address)) offered.add(device.address.uppercase())
         once(null)
+        val endedManual = endManualFailure(device)
+        // Priority may have expired already, but a revoked one-shot must also
+        // release its dial slot. Keep unrelated devices' inbound reservations.
+        if (!endedManual && !Devices.enabled(this, device.address)) bluetooth.closeTarget(device)
         return true
     }
 
@@ -494,7 +515,7 @@ class SlipstreamService : Service() {
             if (!bluetooth.manualAllows(address)) return
             bluetooth.clearManualTarget(cancel = true)
             cancelAttempts()
-            bluetooth.closeForgotten(remote(address))
+            bluetooth.closeTarget(remote(address))
             gaveUpOn = null
             status(WAITING)
         } else if (gaveUpOn?.address.equals(address, ignoreCase = true)) {
@@ -529,15 +550,25 @@ class SlipstreamService : Service() {
         offerWait = OFFER_WAIT_MS
         // A device that was refused won't dial again on this link.
         waitingSince = now() - offerWait
-        if (!eligible(device)) return status(WAITING)
+        if (!eligible(device)) {
+            // ACTION_USE_SLIPSTREAM can still be waiting for Android Auto to relinquish
+            // its turn. This is transient, not the end of the user's one-shot allowance.
+            if (Bluetooth.turn.paused == null) {
+                endManualFailure(device)
+                endOnce(device)
+            }
+            return status(WAITING)
+        }
         if (bluetooth.dialledIn(device)) return status(wording(R.string.status_connecting, shown(device)), device = device)
         if (bluetooth.isLinked(device)) return renewLink(device)
         cancelRelink()
         status(wording(R.string.status_connecting, shown(device)), device = device)
         val owner = epoch
+        val selection = bluetooth.manualSelection()
         bluetooth.dial(device) { if (owner == epoch) unused(device) }
         awaitLink(device) {
             PhoneRemoteActivity.connectionFailed(device.address, wording(R.string.no_answer))
+            endManualFailure(device, owner, selection)
             endOnce(device)
             status(WAITING)
         }
@@ -673,6 +704,8 @@ class SlipstreamService : Service() {
         Log.i(TAG, "${failures.size} failed sessions in ${FAILURE_WINDOW_MS / 1000} s; holding off")
         failures.clear()
         heldUntil = now() + HOLD_MS
+        endManualFailure(device)
+        endOnce(device)
         handler.removeCallbacks(endHold)
         handler.postDelayed(endHold, HOLD_MS)
         status(wording(R.string.status_holding, shown(device), HOLD_MS / 60_000), Fault.LASTING)
@@ -718,6 +751,8 @@ class SlipstreamService : Service() {
                 .build(),
         )
         gaveUpOn = device
+        endManualFailure(device)
+        endOnce(device)
         return true
     }
 
@@ -762,8 +797,10 @@ class SlipstreamService : Service() {
                 Reconnects.RetryAction.EXHAUSTED -> {
                     // A hard budget expiry ends our automatic retries, not a live
                     // incoming handshake the peer has already begun.
-                    bluetooth.closeIdle(device)
+                    val inbound = !bluetooth.closeIdle(device)
                     gaveUpOn = device
+                    endManualFailure(device, preserveInbound = inbound || Devices.enabled(this, device.address))
+                    if (!inbound) endOnce(device)
                     status(Wording.Plain("Couldn't reconnect to ${shown(device)}"), Fault.ONE_OFF, device)
                 }
                 Reconnects.RetryAction.WAIT -> retryScreen(device, budget, 1_000L)
@@ -837,6 +874,10 @@ class SlipstreamService : Service() {
         cyclesLeft = MAX_CYCLES
         gaveUpOn = null
         if (device == null || !eligible(device)) {
+            if (Bluetooth.turn.paused == null) device?.let {
+                endManualFailure(it)
+                endOnce(it)
+            }
             status(WAITING)
             return
         }
@@ -850,14 +891,20 @@ class SlipstreamService : Service() {
 
     private fun relink(device: BluetoothDevice) {
         reset(device) {}
-        awaitLink(device) { status(WAITING) }
+        awaitLink(device) {
+            // Screen recovery has its own bounded retry budget. A plain manual
+            // relink with no remaining attempt must relinquish its priority.
+            if (recoveringDevice != device && endManualFailure(device)) endOnce(device)
+            status(WAITING)
+        }
     }
 
     /** Runs [missing] if [device] hasn't come back, as it may be off or out of range. */
     private fun awaitLink(device: BluetoothDevice, wait: Long = RELINK_SETTLE_MS, missing: () -> Unit) {
         linkWait?.let(handler::removeCallbacks)
+        val owner = epoch
         linkWait = Runnable {
-            if (session == null && gaveUpOn == null && pendingRelink == null && eligible(device) &&
+            if (owner == epoch && session == null && gaveUpOn != device && pendingRelink == null && eligible(device) &&
                 !bluetooth.renewing && !bluetooth.isLinked(device) && !bluetooth.dialledIn(device)
             ) {
                 missing()
@@ -890,7 +937,10 @@ class SlipstreamService : Service() {
     /** What's due while there's no session; returns how long until more is. */
     private fun awaitDevice(): List<Long?> {
         disconnected?.let { disconnected(it.next(now(), bluetooth.hasLink(it.address), GONE_MS)) }
-        Devices.once?.let { once(it.next(now(), bluetooth.hasLink(it.address), GONE_MS)) }
+        Devices.once?.let {
+            val next = it.next(now(), bluetooth.hasLink(it.address), GONE_MS)
+            if (next == null) endOnce(remote(it.address)) else once(next)
+        }
         // Linked before the service started, or before its Autoconnect went off.
         bluetooth.linked()?.takeIf { it.bondState == BluetoothDevice.BOND_BONDED }?.let(::offer)
         val linked = bluetooth.candidate()?.takeIf(bluetooth::isLinked)
@@ -899,13 +949,13 @@ class SlipstreamService : Service() {
 
     /** One given up on waits for a relink or Retry. */
     private fun renewWhenDue(device: BluetoothDevice): Long? {
-        if (!eligible(device) || recoveringDevice == device || pendingRelink != null || gaveUpOn != null) return null
+        if (!eligible(device) || recoveringDevice == device || pendingRelink != null || gaveUpOn == device) return null
         val remaining = waitingSince + offerWait - now()
         if (remaining > 0) return remaining
         // The offer deadline is not permission to break a live inbound socket.
         bluetooth.inboundWaitMs(device)?.let { return it }
         renewLink(device)
-        return if (gaveUpOn == null && !holdsOff(device)) waitingSince + offerWait - now() else null
+        return if (gaveUpOn != device && !holdsOff(device)) waitingSince + offerWait - now() else null
     }
 
     private fun scanWhenDue(linked: Boolean): Long? {
@@ -956,7 +1006,10 @@ class SlipstreamService : Service() {
             // Android reports a reconnect as started, not whether it linked. Dialling links it too.
             awaitLink(device, if (bluetooth.reconnects(device)) RELINK_SETTLE_MS else 0) {
                 if (owner == epoch && session == null && eligible(device) && !bluetooth.dialledIn(device)) bluetooth.dial(device) { if (owner == epoch) unused(device) }
-                awaitLink(device) { status(WAITING) }
+                awaitLink(device) {
+                    if (recoveringDevice != device && endManualFailure(device)) endOnce(device)
+                    status(WAITING)
+                }
             }
         }
     }
@@ -970,7 +1023,11 @@ class SlipstreamService : Service() {
         }
         resetting = device.address
         val owner = epoch
-        bluetooth.renew(device, { owner == epoch && session == null && eligible(device) && !bluetooth.dialledIn(device) }) { renewed ->
+        bluetooth.renew(
+            device,
+            ownerValid = { running && owner == epoch && session == null },
+            wanted = { owner == epoch && session == null && eligible(device) && !bluetooth.dialledIn(device) },
+        ) { renewed ->
             if (owner != epoch || session != null || !eligible(device)) return@renew
             if (!renewed) resetting = null
             if (!bluetooth.dialledIn(device)) done(renewed)

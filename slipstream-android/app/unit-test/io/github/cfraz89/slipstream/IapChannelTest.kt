@@ -299,4 +299,84 @@ class IapChannelTest {
         assertFalse(slot.busy)
     }
 
+
+    @Test
+    fun repeatedManualSelectionCannotBeReleasedByOldTimeout() {
+        val slot = ManualIapSelection()
+        val first = slot.select("AA", 60_000L)
+        val second = slot.select("AA", 60_000L)
+        // Same address and even the same rounded deadline, but a different attempt.
+        assertFalse(slot.clear(first))
+        assertSame(second, slot.current)
+        assertFalse(slot.current!!.permits("BB", 1L))
+        assertTrue(slot.clear(second))
+        assertNull(slot.current)
+    }
+
+    @Test
+    fun terminalManualFailureReleasesOtherDeviceBeforeDeadline() {
+        val slot = ManualIapSelection()
+        val first = slot.select("AA", 60_000L)
+        assertFalse(slot.current!!.permits("BB", 15_000L))
+        assertTrue(slot.clear(first))
+        assertTrue(slot.current?.permits("BB", 15_000L) != false)
+        val next = slot.select("BB", 75_000L)
+        assertFalse(slot.clear(first))
+        assertSame(next, slot.current)
+    }
+
+    @Test
+    fun supersededAclRenewalCannotDispatchAfterShellBinding() {
+        val first = IapRenewalPermit()
+        val next = IapRenewalPermit()
+        // Old thread is waiting for the shell service to become available.
+        first.revoke()
+        assertFalse(first.admitDrop(allowed = true))
+        first.linkDropped()
+        assertFalse(first.admitRestore(allowed = true))
+        assertFalse(first.dropAdmitted)
+        assertTrue(next.admitDrop(allowed = true))
+        assertTrue(next.dropAdmitted)
+        next.linkDropped()
+        assertTrue(next.admitRestore(allowed = true))
+        assertFalse(next.admitRestore(allowed = true))
+    }
+
+    @Test
+    fun acceptedOrDialledChannelPreventsAclCycleAtDispatch() {
+        val slot = IapDialSlot<Any>()
+        val permit = IapRenewalPermit()
+        val outbound = Any()
+        assertTrue(slot.reserve(outbound, "AA"))
+        assertTrue(slot.busyFor("aa"))
+        assertFalse(slot.busyFor("BB"))
+        // The outbound acquired its reservation while the reset was waiting;
+        // the shell guard checks this at admission, even before socket creation.
+        assertFalse(permit.admitDrop(allowed = !slot.busyFor("AA")))
+        assertTrue(slot.release(outbound))
+        // A session or inbound arrived after that; still no ACL operation.
+        assertFalse(permit.admitDrop(allowed = false))
+        permit.linkDropped()
+        assertFalse(permit.admitRestore(allowed = false))
+        assertFalse(permit.dropAdmitted)
+    }
+
+    @Test
+    fun revokedIssuedDropRemainsKnownForShutdownButCannotRestoreAsNewOwner() {
+        val permit = IapRenewalPermit()
+        assertTrue(permit.admitDrop(allowed = true))
+        permit.revoke()
+        permit.linkDropped()
+        assertTrue(permit.dropAdmitted)
+        assertFalse(permit.admitRestore(allowed = true))
+    }
+
+    @Test
+    fun spontaneousUnlinkBeforeDropDispatchOnlyAllowsRestore() {
+        val permit = IapRenewalPermit()
+        permit.linkDropped()
+        assertFalse(permit.admitDrop(allowed = true))
+        assertTrue(permit.admitRestore(allowed = true))
+    }
+
 }

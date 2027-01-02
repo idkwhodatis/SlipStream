@@ -151,6 +151,7 @@ internal class IapDialSlot<T : Any> {
 
     @Volatile private var active: Attempt<T>? = null
     val busy get() = active != null
+    fun busyFor(address: String) = active?.address.equals(address, ignoreCase = true)
 
     @Synchronized
     fun reserve(owner: Any, address: String? = null): Boolean {
@@ -214,4 +215,52 @@ internal class IapDialSlot<T : Any> {
 internal data class ManualIapTarget(val address: String, val deadline: Long) {
     fun active(now: Long) = now < deadline
     fun permits(other: String, now: Long) = !active(now) || address.equals(other, ignoreCase = true)
+}
+
+/** A selection is an identity, not an address or a timestamp; repeated taps can
+ * select the same peer before a queued timeout from the previous selection runs.
+ * Bluetooth serializes this together with channel and renewal admission.
+ */
+internal class ManualIapSelection {
+    var current: ManualIapTarget? = null
+        private set
+
+    fun select(address: String, deadline: Long): ManualIapTarget =
+        ManualIapTarget(address, deadline).also { current = it }
+
+    fun clear(expected: ManualIapTarget): Boolean {
+        if (current !== expected) return false
+        current = null
+        return true
+    }
+}
+
+/** One ACL cycle, even for repeated attempts at the same address. The caller
+ * checks competing channels and the service's owner at the last dispatch boundary.
+ * All changes run under Bluetooth.channelLock; an already admitted Binder call
+ * cannot be recalled, but one waiting for a shell binding must re-check.
+ */
+internal class IapRenewalPermit {
+    @Volatile var active = true
+        private set
+    var dropAdmitted = false
+        private set
+    private var restoreAdmitted = false
+    private var down = false
+
+    fun linkDropped() { down = true }
+
+    fun revoke() { active = false }
+
+    fun admitDrop(allowed: Boolean): Boolean {
+        if (!active || !allowed || down || dropAdmitted || restoreAdmitted) return false
+        dropAdmitted = true
+        return true
+    }
+
+    fun admitRestore(allowed: Boolean): Boolean {
+        if (!active || !allowed || !down || restoreAdmitted) return false
+        restoreAdmitted = true
+        return true
+    }
 }

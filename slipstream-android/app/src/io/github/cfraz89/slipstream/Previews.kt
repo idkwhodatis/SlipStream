@@ -88,48 +88,109 @@ import java.util.concurrent.Executors
 
 /** The display preview's virtual display; one at a time. */
 object PreviewDisplay {
-    /** Opens and closes in order, so one preview's close can't take the next one's display. */
+    /** Opens and closes in order, including a live stream's retirement request. */
     val worker = Executors.newSingleThreadExecutor()
 
-    /** The newest open, which owns the display. On [worker]. */
-    @Volatile private var latest: Any? = null
+    class Open(val close: Runnable, val touch: Touch, val valid: () -> Boolean)
 
-    class Open(val close: Runnable, val touch: Touch)
+    private class Active(val token: DisplayLease.Preview, val close: Runnable, val onRevoked: () -> Unit)
+    /** Only on [worker]. */
+    private var latest: Active? = null
+
+    /** The live claim already revoked this preview's input, and waits for this worker's actual cleanup. */
+    internal fun retireForLive(token: DisplayLease.Preview) {
+        // A still capture may be waiting for a frame on the same worker.
+        DisplayStills.cancel()
+        worker.execute {
+            latest?.takeIf { it.token === token }?.let {
+                it.close.run()
+                it.onRevoked()
+            }
+        }
+    }
 
     /**
      * [context]'s profile into [out], at the scale of its device this size, or [scale]; null
-     * without the service. On [worker].
+     * without the service, or while a live stream owns (or is acquiring) the display. On [worker].
      */
-    fun open(context: Context, out: Surface, width: Int, height: Int, scale: Int? = null): Open? {
-        // A session's display can still be detaching after its connection ended.
-        if (ScreenStream.displayOwned) return null
-        val address = previewScreens(context, Profiles.currentId(context)).firstOrNull { it.size == width to height }?.address
-        val layout = Navbar.layout(context, Rect(0, 0, width, height), address, scale)
-        val d = layout.display
-        val relay = Relay(out, width, height, d, emptyList(), 60)
-        val density = ScreenStream.density(context, address, scale)
-        if (ScreenStream.displayOwned) return null
-        LauncherPreview.profile = Profiles.currentId(context)
-        val close = DeviceDisplay.openPreview(context, d.width(), d.height(), density, relay)
-        if (close == null) {
-            relay.stop()
-            LauncherPreview.profile = null
-            return null
+    fun open(
+        context: Context, out: Surface, width: Int, height: Int, scale: Int? = null,
+        replace: Boolean = true, onRevoked: () -> Unit = {},
+    ): Open? {
+        if (!replace && latest != null) return null
+        latest?.let {
+            it.close.run()
+            it.onRevoked()
         }
-        // Some apps restart themselves when a display's density differs from their last.
-        val bars = if (SlipstreamMode.isOn(context)) DeviceDisplay.showHome(context, layout) else null
-        val token = Any()
-        latest = token
-        val touch = DeviceDisplay.touch(d.left, d.top, d.width(), d.height()) { latest === token }
-        return Open(Runnable {
-            relay.stop()
-            bars?.run()
-            if (latest === token) {
-                latest = null
-                close.run()
-                LauncherPreview.profile = null
+        val token = DeviceDisplay.lease.beginPreview() ?: return null
+        fun valid() = DeviceDisplay.lease.owns(token)
+        var relay: Relay? = null
+        var closeDisplay: Runnable? = null
+        var bars: Runnable? = null
+        var closed = false
+        val close = Runnable {
+            if (!closed) {
+                DeviceDisplay.lease.revokePreview(token)
+                // Producers close before their surfaces: AA may still be submitting decoder frames.
+                try {
+                    try { bars?.run() } catch (e: RuntimeException) {
+                        Log.w("slipstream", "Couldn't close preview bars", e)
+                    } finally { bars = null }
+                    closeDisplay?.run()
+                    closeDisplay = null
+                } catch (e: RuntimeException) {
+                    Log.w("slipstream", "Preview producer retirement failed; keeping its lease", e)
+                } finally {
+                    try {
+                        if (relay?.awaitStopped(null) != false) relay = null
+                    } catch (e: RuntimeException) {
+                        Log.w("slipstream", "Preview relay retirement failed; keeping its lease", e)
+                    } finally {
+                        // Even a failed/retrying cleanup should no longer use the preview profile.
+                        LauncherPreview.profile = null
+                        if (closeDisplay == null && relay == null) {
+                            closed = true
+                            if (latest?.token === token) latest = null
+                            DeviceDisplay.lease.retirePreview(token)
+                        }
+                    }
+                }
             }
-        }, touch)
+        }
+        // Keep the cleanup handle even if an in-progress open fails before returning an Open.
+        latest = Active(token, close, onRevoked)
+        var opened = false
+        try {
+            val address = previewScreens(context, Profiles.currentId(context)).firstOrNull { it.size == width to height }?.address
+            val layout = Navbar.layout(context, Rect(0, 0, width, height), address, scale)
+            val d = layout.display
+            val density = ScreenStream.density(context, address, scale)
+            if (!valid()) return null
+            val r = Relay(out, width, height, d, emptyList(), 60)
+            relay = r
+            LauncherPreview.profile = Profiles.currentId(context)
+            closeDisplay = DeviceDisplay.openPreview(context, d.width(), d.height(), density, r) ?: return null
+            if (!valid()) return null
+            // Some apps restart themselves when a display's density differs from their last.
+            if (SlipstreamMode.isOn(context)) {
+                val owner = Shell.displayOwner ?: return null
+                bars = DeviceDisplay.showHome(context, layout, owner)
+            }
+            if (!valid()) return null
+            val touch = DeviceDisplay.touch(d.left, d.top, d.width(), d.height(), ::valid)
+            val result = Open(close, touch, ::valid)
+            opened = true
+            return result
+        } catch (e: RuntimeException) {
+            Log.w("slipstream", "Couldn't open preview", e)
+            return null
+        } finally {
+            if (!opened) {
+                val revoked = !valid()
+                close.run()
+                if (revoked) onRevoked()
+            }
+        }
     }
 }
 
@@ -555,41 +616,43 @@ object DisplayStills {
         val onDrawn: (String) -> Unit = { if (it == id) drawn.countDown() }
         LauncherPreview.drawn += onDrawn
         Log.i(TAG, "Opening $id")
-        val opened = PreviewDisplay.open(context, reader.surface, width, height, scale)
-        if (opened == null) {
+        var opened: PreviewDisplay.Open? = null
+        try {
+            val preview = PreviewDisplay.open(context, reader.surface, width, height, scale, replace = false) ?: return null
+            opened = preview
+            Log.i(TAG, "Opened $id")
+            val wasDrawn = !cancelled && preview.valid() && drawn.await(DRAWN_TIMEOUT_MS, TimeUnit.MILLISECONDS) && !cancelled && preview.valid()
+            Log.i(TAG, "Drawn $id: $wasDrawn")
+            if (wasDrawn) Thread.sleep(RELAY_MS) else Log.w(TAG, "No still of $id: not drawn")
+            val still = if (!wasDrawn || cancelled || !preview.valid()) null else try {
+                newest.getAndSet(null)?.use { image ->
+                    val plane = image.planes[0]
+                    val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, height, Bitmap.Config.ARGB_8888)
+                    full.copyPixelsFromBuffer(plane.buffer)
+                    // The relay leaves alpha unset.
+                    full.setHasAlpha(false)
+                    Bitmap.createScaledBitmap(Bitmap.createBitmap(full, 0, 0, width, height), width / SCALE, height / SCALE, true)
+                        .also { full.recycle() }
+                }
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "No still of $id", e)
+                null
+            }
+            Log.i(TAG, "Captured $id: ${still != null}")
+            return still
+        } finally {
             LauncherPreview.drawn -= onDrawn
             waiting = null
-            reader.close()
-            return null
-        }
-        Log.i(TAG, "Opened $id")
-        val wasDrawn = drawn.await(DRAWN_TIMEOUT_MS, TimeUnit.MILLISECONDS) && !cancelled
-        Log.i(TAG, "Drawn $id: $wasDrawn")
-        LauncherPreview.drawn -= onDrawn
-        waiting = null
-        if (wasDrawn) Thread.sleep(RELAY_MS) else Log.w(TAG, "No still of $id: not drawn")
-        val still = if (!wasDrawn || cancelled) null else try {
-            newest.getAndSet(null)?.use { image ->
-                val plane = image.planes[0]
-                val full = Bitmap.createBitmap(plane.rowStride / plane.pixelStride, height, Bitmap.Config.ARGB_8888)
-                full.copyPixelsFromBuffer(plane.buffer)
-                // The relay leaves alpha unset.
-                full.setHasAlpha(false)
-                Bitmap.createScaledBitmap(Bitmap.createBitmap(full, 0, 0, width, height), width / SCALE, height / SCALE, true)
-                    .also { full.recycle() }
+            try {
+                opened?.close?.run()
+            } finally {
+                reader.setOnImageAvailableListener(null, null)
+                frames.post {
+                    newest.getAndSet(null)?.close()
+                    reader.close()
+                }
             }
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "No still of $id", e)
-            null
         }
-        opened.close.run()
-        reader.setOnImageAvailableListener(null, null)
-        frames.post {
-            newest.getAndSet(null)?.close()
-            reader.close()
-        }
-        Log.i(TAG, "Closed $id: ${still != null}")
-        return still
     }
 }
 

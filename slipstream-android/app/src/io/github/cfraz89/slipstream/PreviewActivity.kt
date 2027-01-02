@@ -81,8 +81,10 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
     private var viewSize = 0 to 0
 
     private val main = Handler(Looper.getMainLooper())
-    private var output: Surface? = null
-    @Volatile private var opened: PreviewDisplay.Open? = null
+    @Volatile private var output: Surface? = null
+    private class Opened(val surface: Surface, val handle: PreviewDisplay.Open)
+    @Volatile private var opened: Opened? = null
+    private val exit: () -> Unit = { runOnUiThread(::finish) }
     private var appWatch: Job? = null
     private val snackbars = SnackbarHostState()
     private lateinit var zoom: PreviewZoom
@@ -104,7 +106,7 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
             return
         }
         window.setDecorFitsSystemWindows(false)
-        LauncherPreview.onExit = { runOnUiThread(::finish) }
+        LauncherPreview.onExit = exit
         setContent {
             SlipstreamTheme {
                 zoom.Animate()
@@ -152,9 +154,17 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
             val out = Surface(texture)
             output = out
             PreviewDisplay.worker.execute {
-                val open = PreviewDisplay.open(this@PreviewActivity, out, width, height)
+                if (output !== out) return@execute
+                val open = PreviewDisplay.open(this@PreviewActivity, out, width, height) {
+                    main.post { if (output === out) finish() }
+                }
                 if (open == null) {
                     lifecycleScope.launch {
+                        if (output !== out) return@launch
+                        if (DeviceDisplay.lease.liveOccupied) {
+                            finish()
+                            return@launch
+                        }
                         settled = true
                         snackbars.showSnackbar(
                             getString(R.string.service_not_running), duration = SnackbarDuration.Indefinite, withDismissAction = true,
@@ -162,8 +172,13 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
                     }
                     return@execute
                 }
-                opened = open
-                main.post { if (output === out) watchApp() }
+                if (output !== out || !open.valid()) {
+                    open.close.run()
+                    main.post { if (output === out) finish() }
+                    return@execute
+                }
+                opened = Opened(out, open)
+                main.post { if (output === out && open.valid()) watchApp() }
             }
         }
 
@@ -193,7 +208,7 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
 
     /** Scaled from the view to the panel. */
     private fun touched(event: MotionEvent): Boolean {
-        val t = opened?.touch ?: return true
+        val t = opened?.takeIf { it.surface === output && it.handle.valid() }?.handle?.touch ?: return true
         val (vw, vh) = viewSize
         val sx = panel?.let { it.first / vw.toFloat() } ?: 1f
         val sy = panel?.let { it.second / vh.toFloat() } ?: 1f
@@ -213,7 +228,9 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
     /** Android Auto's only stills come from what it streams. */
     private fun keepStill() {
         val id = editingProfile ?: return
-        if (opened == null || SlipstreamMode.isOn(this) || !AndroidAuto.streaming) return
+        if (opened?.takeIf { it.surface === output && it.handle.valid() } == null ||
+            SlipstreamMode.isOn(this) || !AndroidAuto.streaming
+        ) return
         val (width, height) = panel ?: return
         val frame = texture?.takeIf { it.isAvailable }?.getBitmap(width, height) ?: return
         DisplayStills.fromPreview(applicationContext, DisplayStills.key(this, id, width to height), frame)
@@ -221,15 +238,17 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
 
     /** Not waited on: the relay may be blocked on a frame only this thread delivers. */
     private fun closeDisplay() {
+        val closing = output ?: return
         keepStill()
-        appWatch?.cancel()
-        // Queued after the open, so a display still opening gets closed too.
-        PreviewDisplay.worker.execute {
-            opened?.close?.run()
-            opened = null
-        }
-        output?.release()
         output = null
+        appWatch?.cancel()
+        // Queued after the open, but owns exactly this surface, not a later one.
+        PreviewDisplay.worker.execute {
+            opened?.takeIf { it.surface === closing }?.let {
+                try { it.handle.close.run() } finally { if (opened === it) opened = null }
+            }
+        }
+        closing.release()
     }
 
     /** Ahead of the page behind starting, which opens its own preview. */
@@ -239,7 +258,8 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
     }
 
     override fun onDestroy() {
-        LauncherPreview.onExit = null
+        closeDisplay()
+        if (LauncherPreview.onExit === exit) LauncherPreview.onExit = null
         super.onDestroy()
     }
 }

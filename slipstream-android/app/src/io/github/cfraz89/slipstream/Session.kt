@@ -61,7 +61,7 @@ class Session internal constructor(
     /** [video] as the stream was opened, after [VideoInsets]. */
     private var opened: Video? = null
     private var layout: Navbar.Layout? = null
-    private var stream: ScreenStream? = null
+    @Volatile private var stream: ScreenStream? = null
     private var audioCapture: ShellAudioCapture? = null
     private val nowPlaying = VehicleNowPlaying(context, handler) { it.publish(handle) }
     private val playback = MediaPlayback(context, handler) { Native.mediaPlaying(handle, it) }
@@ -146,7 +146,6 @@ class Session internal constructor(
         val step = DevicePrefs.sensitivity(context, socket.remoteDevice.address).threshold
         Native.bridgeSettings(handle, step, isAutoKit, manager.mode == AudioManager.MODE_NORMAL)
     }
-    @Volatile private var touch: Touch? = null
     @Volatile private var identity: DeviceIdentity? = null
     @Volatile var videoState = VideoState.NOT_STARTED
         private set
@@ -404,7 +403,6 @@ class Session internal constructor(
         handler.postDelayed(still, FIRST_STILL_MS)
         val l = barLayout(v)
         layout = l
-        touch = touchFor(l)
         val owner = ++generation
         val s = ScreenStream(context, handle, owner) {
             handler.post {
@@ -425,21 +423,6 @@ class Session internal constructor(
 
     private fun barLayout(v: Video) =
         Navbar.layout(context, Rect(v.viewX, v.viewY, v.viewX + v.viewWidth, v.viewY + v.viewHeight))
-
-    private fun touchFor(layout: Navbar.Layout): Touch {
-        val d = layout.display
-        val display = DeviceDisplay.touch(d.left, d.top, d.width(), d.height()) { current === this && projection.active }
-        if (DeviceDisplay.barsInDisplay || layout.bars.isEmpty()) return display
-        val strips = layout.bars.associate { it.kind to Navbar.strip(context, it) }
-        // A pointer stays with whichever it went down on, null for the display.
-        val on = arrayOfNulls<Navbar.Kind>(16)
-        return Touch { action, pointer, x, y ->
-            val slot = Math.floorMod(pointer, on.size)
-            if (action == Touch.DOWN) on[slot] = strips.entries.firstOrNull { it.value.contains(x.toInt(), y.toInt()) }?.key
-            val bar = on[slot]
-            if (bar != null) stream?.touchBar(bar, action, pointer, x, y) == true else display.touch(action, pointer, x, y)
-        }
-    }
 
     internal fun openVehicleMic(id: Int): Long {
         if (!projection.active || current !== this || manager.mode != AudioManager.MODE_NORMAL) return 0L
@@ -479,7 +462,6 @@ class Session internal constructor(
             val v = overridden(raw)
             val l = barLayout(v)
             if (v == opened && l == layout) {
-                touch = touchFor(l)
                 stream?.redrawBars()
                 stream?.reopen()
                 return@post
@@ -497,7 +479,6 @@ class Session internal constructor(
             val v = overridden(raw)
             val l = barLayout(v)
             if (v == opened && l == layout) {
-                touch = touchFor(l)
                 stream?.redrawBars()
                 return@post
             }
@@ -524,8 +505,9 @@ class Session internal constructor(
     override fun touch(action: Int, pointer: Int, x: Float, y: Float) {
         if (current !== this || !projection.active) return
         val from = SystemClock.uptimeMillis()
-        val delivered = touch?.touch(action, pointer, x, y) == true
-        stream?.stats?.touch(action, delivered, from, SystemClock.uptimeMillis())
+        val owner = stream ?: return
+        val delivered = owner.touch(action, pointer, x, y)
+        owner.stats.touch(action, delivered, from, SystemClock.uptimeMillis())
     }
 
     override fun key(code: Int, down: Boolean) {
@@ -569,7 +551,6 @@ class Session internal constructor(
                 current = null
                 AaNight.vehicle(null)
             }
-            touch = null
             closedByDevice = error == SOCKET_CLOSED && wifi.connected
             joining?.let(wifi::leave)
             Bluetooth.closeQuietly(socket)

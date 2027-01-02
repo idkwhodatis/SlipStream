@@ -72,7 +72,13 @@ internal object AaInputs {
                 .addData(Input.RelativeEvent_Rel.newBuilder().setKeycode(ROTARY).setDelta(delta))
             return Input.InputReport.newBuilder().setRelativeEvent(event)
         }
-        val code = when (action) {
+        return button(keyCode(mode, action) ?: return null, down)
+    }
+
+    /** Wire aliases share a held key, but a native relative detent is not a button. */
+    fun keyCode(mode: AaControls, action: Action): Int? {
+        if (mode.rotary && (action == Action.NEXT || action == Action.PREVIOUS)) return null
+        return when (action) {
             Action.NEXT, Action.DOWN -> KeyEvent.KEYCODE_DPAD_DOWN
             Action.PREVIOUS, Action.UP -> KeyEvent.KEYCODE_DPAD_UP
             Action.LEFT -> KeyEvent.KEYCODE_DPAD_LEFT
@@ -81,8 +87,7 @@ internal object AaInputs {
             Action.BACK -> KeyEvent.KEYCODE_BACK
             Action.DASH -> KeyEvent.KEYCODE_HOME
             Action.VOICE -> KeyEvent.KEYCODE_SEARCH
-            else -> action.key ?: return null
+            else -> action.key
         }
-        return button(code, down)
     }
 }

@@ -26,7 +26,12 @@ data class ImmersiveApps(val apps: Set<String>, val bounds: Rect, val home: Stri
  * Gives apps shapes of their own on the display, [displayId] while there is one. One that moves
  * to the phone, between sessions too, goes back to the phone's. In the shell server, on [worker].
  */
-class AppTasks(private val worker: Executor, private val displayId: () -> Int?) {
+class AppTasks(
+    private val worker: Executor,
+    private val monitor: Any,
+    private val epoch: () -> Long,
+    private val displayId: () -> Int?,
+) {
     private val room = if (Build.VERSION.SDK_INT > Build.VERSION_CODES.BAKLAVA) TaskRoom() else null
 
     /** [display]'s apps' tasks, top first, whether or not in the [room]. */
@@ -37,64 +42,76 @@ class AppTasks(private val worker: Executor, private val displayId: () -> Int?) 
     /** [token] is a WindowContainerToken, kept to reach the task once it's off the display. */
     private class Given(val token: Any, val shape: TaskShape)
 
-    private var densities = emptyMap<String, Int>()
-    private var immersive: ImmersiveApps? = null
+    private val layout = AttachmentLayout()
     /** By task. */
     private val given = HashMap<Int, Given>()
     private var watch: TaskWatch? = null
 
-    /** In place of the last, by package. */
-    fun setDensities(densities: Map<String, Int>, current: () -> Boolean = { true }) = worker.execute {
-        if (!current()) return@execute
-        this.densities = densities
-        look()
+    /** In place of the last, by package. An old queued request cannot set the new display's shape. */
+    fun setDensities(densities: Map<String, Int>, owner: Long) = worker.execute {
+        synchronized(monitor) {
+            if (layout.densities(epoch(), owner, densities)) look()
+        }
     }
 
-    /** In place of the last. On [worker]. */
-    fun setImmersive(immersive: ImmersiveApps?) {
-        if (immersive == this.immersive) return
-        this.immersive = immersive
-        look()
+    /** Retire all settings from the old attachment, including immersive bounds. */
+    fun attachmentChanged() = worker.execute {
+        synchronized(monitor) {
+            layout.adopt(epoch())
+            // Also restore a kept Android 17 task room, even if it had no density overrides.
+            apply()
+        }
+    }
+
+    /** In place of the last. On [worker], with the display monitor held by the caller. */
+    fun setImmersive(immersive: ImmersiveApps?, owner: Long) {
+        if (layout.immersive(epoch(), owner, immersive)) look()
     }
 
     private fun look() {
         val watching = watch
         when {
             watching != null -> watching.look()
-            densities.isNotEmpty() || immersive != null -> watch = TaskWatch(worker, ::apply).also { it.start() }
+            !layout.empty || given.isNotEmpty() -> watch = TaskWatch(worker, ::apply).also { it.start() }
         }
     }
 
     private fun apply() {
-        try {
-            fun roots() = displayId()?.let(::roots).orEmpty().filter { it.topActivityType == ACTIVITY_TYPE_STANDARD }
-            val roots = roots()
-            val tasks = room?.opened(roots) ?: roots
-            val wanted = shapes(tasks.map { it.taskId to it.baseActivity?.packageName }, densities, immersive)
-            val front = tasks.firstOrNull()
-            val beside = front?.let { wanted[it.taskId]?.bounds }
-            if (front != null) room?.place(front, beside)
-            val shapes = if (room == null) wanted else wanted.mapValues { it.value.copy(bounds = null) }
-            val changes = changes(shapes, given.mapValues { it.value.shape })
-            val tokens = changes.keys.associateWith { id -> tasks.find { it.taskId == id }?.token ?: given.getValue(id).token }
-            val wct = WindowContainerTransaction.new()
-            for ((task, shape) in changes) wct.reshape(tokens.getValue(task), given[task]?.shape ?: TaskShape(), shape)
-            // Again, as the front task may have gone into the room.
-            val placed = if (beside == null) emptyList() else roots()
-            val behindHome = behindHome(placed.map { it.baseActivity?.flattenToString() }, immersive?.home)
-            for (i in behindHome) wct.reorder(placed[i].token, false)
-            if (changes.isNotEmpty() || behindHome.isNotEmpty()) {
-                ActivityTaskManager.getService().getWindowOrganizerController().applyTransaction(wct)
+        // Never derive a new display's task transaction from the old attachment's configuration.
+        // Keep the actual OS mutations serialized with attachment changes.
+        synchronized(monitor) {
+            val owner = epoch()
+            layout.adopt(owner)
+            try {
+                fun roots() = displayId()?.let(::roots).orEmpty().filter { it.topActivityType == ACTIVITY_TYPE_STANDARD }
+                val roots = roots()
+                val tasks = room?.opened(roots) ?: roots
+                val wanted = shapes(tasks.map { it.taskId to it.baseActivity?.packageName }, layout.densities, layout.immersive)
+                val front = tasks.firstOrNull()
+                val beside = front?.let { wanted[it.taskId]?.bounds }
+                if (front != null) room?.place(front, beside)
+                val shapes = if (room == null) wanted else wanted.mapValues { it.value.copy(bounds = null) }
+                val changes = changes(shapes, given.mapValues { it.value.shape })
+                val tokens = changes.keys.associateWith { id -> tasks.find { it.taskId == id }?.token ?: given.getValue(id).token }
+                val wct = WindowContainerTransaction.new()
+                for ((task, shape) in changes) wct.reshape(tokens.getValue(task), given[task]?.shape ?: TaskShape(), shape)
+                // Again, as the front task may have gone into the room.
+                val placed = if (beside == null) emptyList() else roots()
+                val behindHome = behindHome(placed.map { it.baseActivity?.flattenToString() }, layout.immersive?.home)
+                for (i in behindHome) wct.reorder(placed[i].token, false)
+                if (changes.isNotEmpty() || behindHome.isNotEmpty()) {
+                    ActivityTaskManager.getService().getWindowOrganizerController().applyTransaction(wct)
+                }
+                for ((task, shape) in changes) {
+                    if (shape == TaskShape()) given -= task else given[task] = Given(tokens.getValue(task), shape)
+                }
+                if (layout.empty && given.isEmpty()) {
+                    watch?.stop()
+                    watch = null
+                }
+            } catch (e: RuntimeException) {
+                Log.w("slipstream", "Couldn't shape the display's apps", e)
             }
-            for ((task, shape) in changes) {
-                if (shape == TaskShape()) given -= task else given[task] = Given(tokens.getValue(task), shape)
-            }
-            if (densities.isEmpty() && immersive == null && given.isEmpty()) {
-                watch?.stop()
-                watch = null
-            }
-        } catch (e: RuntimeException) {
-            Log.w("slipstream", "Couldn't shape the display's apps", e)
         }
     }
 
@@ -125,5 +142,39 @@ class AppTasks(private val worker: Executor, private val displayId: () -> Int?) 
         /** Each task's shape to set, from the ones [wanted] and [given]. */
         fun changes(wanted: Map<Int, TaskShape>, given: Map<Int, TaskShape>): Map<Int, TaskShape> =
             (wanted.keys + given.keys).associateWith { wanted[it] ?: TaskShape() }.filter { (task, shape) -> shape != (given[task] ?: TaskShape()) }
+    }
+}
+
+
+/** Worker-owned layout settings; the current epoch always wins, even before a reset is dequeued. */
+internal class AttachmentLayout {
+    private var owner = 0L
+    var densities: Map<String, Int> = emptyMap()
+        private set
+    var immersive: ImmersiveApps? = null
+        private set
+    val empty get() = densities.isEmpty() && immersive == null
+
+    fun adopt(current: Long) {
+        if (owner == current) return
+        owner = current
+        densities = emptyMap()
+        immersive = null
+    }
+
+    fun densities(current: Long, request: Long, value: Map<String, Int>): Boolean {
+        adopt(current)
+        if (request == 0L || request != current) return false
+        if (densities == value) return false
+        densities = value
+        return true
+    }
+
+    fun immersive(current: Long, request: Long, value: ImmersiveApps?): Boolean {
+        adopt(current)
+        if (request == 0L || request != current) return false
+        if (immersive == value) return false
+        immersive = value
+        return true
     }
 }

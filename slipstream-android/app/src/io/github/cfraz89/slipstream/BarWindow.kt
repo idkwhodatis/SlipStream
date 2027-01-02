@@ -136,9 +136,10 @@ object BarWindow {
     private val main = Handler(Looper.getMainLooper())
 
     /** Blocks. */
-    fun show(context: Context, layout: Navbar.Layout): Runnable? {
+    fun show(context: Context, layout: Navbar.Layout, owner: Shell.DisplayOwner): Runnable? {
+        if (!Shell.owns(owner)) return null
         val view = layout.display
-        val id = Shell.displayId ?: return null
+        val id = owner.id
         val apps = Rect(layout.apps).apply { offset(-view.left, -view.top) }
         val whole = Rect(0, 0, view.width(), view.height())
         val collapses = layout.bars.isNotEmpty()
@@ -165,15 +166,15 @@ object BarWindow {
         }
         val dock = HomeBars.Dock(Navbar.side(context, layout), tint, panels[Navbar.Kind.NAVBAR])
         val bars = HomeBars.Bars(id, insets, panels.values.toList(), dock, view, dashTop = layout.status?.thickness ?: 0)
-        main.post { HomeBars.current = bars }
+        main.post { if (Shell.owns(owner)) HomeBars.current = bars }
         val immersive = if (collapses) Navbar.beside(whole, grip) else null
-        Shell.setApps(apps, ComponentName(context, HomeActivity::class.java), immersive)
+        Shell.setApps(apps, ComponentName(context, HomeActivity::class.java), immersive, owner)
         val swipe = if (!collapses) null else {
             val px = ScreenStream.density(context, DevicePrefs.current(context), null) / 160f
             val top = layout.status?.let { Rect(0, 0, whole.right, it.thickness) }
-            EdgeSwipe(listOfNotNull(grip, top).map { GripSwipe(it, whole, px) }, shown)
+            EdgeSwipe(listOfNotNull(grip, top).map { GripSwipe(it, whole, px) }, shown, owner)
         }
-        edge = swipe
+        if (Shell.owns(owner)) edge = swipe
         return Runnable {
             if (edge === swipe) edge = null
             main.post {
@@ -184,10 +185,10 @@ object BarWindow {
     }
 
     /** Any of [gestures] reveals [shown]. */
-    private class EdgeSwipe(val gestures: List<GripSwipe>, val shown: Shown)
+    private class EdgeSwipe(val gestures: List<GripSwipe>, val shown: Shown, val owner: Shell.DisplayOwner)
 
     /** A swipe that may reveal the bars, from where it began. */
-    private class Swipe(val x: Float, val y: Float, val gestures: List<GripSwipe>)
+    private class Swipe(val x: Float, val y: Float, val gestures: List<GripSwipe>, val edge: EdgeSwipe)
 
     @Volatile private var edge: EdgeSwipe? = null
     /** On the touch thread. */
@@ -215,15 +216,15 @@ object BarWindow {
     }
 
     /** A swipe in from a collapsed bar's edge reveals them all. */
-    fun touched(action: Int, pointer: Int, x: Float, y: Float) {
-        val edge = edge ?: return
+    fun touched(action: Int, pointer: Int, x: Float, y: Float, owner: Shell.DisplayOwner? = Shell.displayOwner) {
+        val edge = edge?.takeIf { it.owner === owner && Shell.owns(it.owner) } ?: return
         if (pointer != 0) return
         when (action) {
-            Touch.DOWN -> swiping = Swipe(x, y, edge.gestures.filter { it.starts(x, y) }).takeIf { edge.shown.swipeable }
+            Touch.DOWN -> swiping = Swipe(x, y, edge.gestures.filter { it.starts(x, y) }, edge).takeIf { edge.shown.swipeable }
             Touch.MOVE -> swiping?.let { from ->
-                if (from.gestures.any { it.reveals(x - from.x, y - from.y) }) {
+                if (from.edge === edge && from.gestures.any { it.reveals(x - from.x, y - from.y) }) {
                     swiping = null
-                    main.post { edge.shown.reveal() }
+                    main.post { if (this.edge === edge && Shell.owns(edge.owner)) edge.shown.reveal() }
                 }
             }
             else -> swiping = null

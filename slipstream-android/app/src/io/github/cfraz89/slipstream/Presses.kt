@@ -6,7 +6,10 @@ import android.os.Handler
  * Distinguishes single, double and long presses for inputs that map them; a single press then waits
  * [DOUBLE_MS], or for another input, and fires as a tap. Other inputs pass through as held. Runs on [handler]'s thread.
  */
-class Presses(private val handler: Handler, private val perform: (Action, Boolean) -> Unit) {
+class Presses internal constructor(private val handler: Handler, private val output: (Action) -> ActionEdges) {
+    internal constructor(handler: Handler, output: ActionEdges) : this(handler, { output })
+    constructor(handler: Handler, perform: (Action, Boolean) -> Unit) : this(handler, ActionEdges(emit = perform))
+
     private companion object {
         const val DOUBLE_MS = 300L
         const val LONG_MS = 600L
@@ -38,7 +41,7 @@ class Presses(private val handler: Handler, private val perform: (Action, Boolea
     private fun start(current: Scheme, input: Input) {
         pressed[input]?.let {
             // Keep direct repeat edges, but don't restart an in-flight gesture or change its scheme.
-            if (it.direct) perform(it.action, true)
+            if (it.direct) output(it.action).press(it, it.action, true)
             return
         }
         val state = Held(current, input)
@@ -52,7 +55,7 @@ class Presses(private val handler: Handler, private val perform: (Action, Boolea
         }
         pressed[input] = state
         when {
-            state.direct -> perform(state.action, true)
+            state.direct -> output(state.action).press(state, state.action, true)
             again != null -> {
                 handler.removeCallbacks(again.timer)
                 pending.remove(input)
@@ -75,7 +78,7 @@ class Presses(private val handler: Handler, private val perform: (Action, Boolea
         val state = pressed.remove(input) ?: return
         state.timer?.let(handler::removeCallbacks)
         when {
-            state.direct -> perform(state.action, false)
+            state.direct -> output(state.action).press(state, state.action, false)
             state.consumed -> Unit
             state.double == null -> tap(state.action)
             else -> {
@@ -99,11 +102,13 @@ class Presses(private val handler: Handler, private val perform: (Action, Boolea
         pending.values.forEach { handler.removeCallbacks(it.timer) }
         pressed.clear()
         pending.clear()
-        if (releaseHeld) held.filter { it.direct }.forEach { perform(it.action, false) }
+        held.filter { it.direct }.forEach { output(it.action).retire(it, it.action, releaseHeld) }
     }
 
     private fun tap(action: Action) {
-        perform(action, true)
-        perform(action, false)
+        val owner = Any()
+        val edges = output(action)
+        edges.press(owner, action, true)
+        edges.press(owner, action, false)
     }
 }

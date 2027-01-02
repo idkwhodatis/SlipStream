@@ -41,15 +41,15 @@ object Shell {
 
     @Volatile private var seenListener: SeenListener? = null
 
-    private class SeenListener : ISeenListener.Stub() {
+    private class SeenListener(private val owner: DisplayOwner) : ISeenListener.Stub() {
         override fun seen(top: String?, covered: Boolean, immersive: Boolean, recent: Array<String>) {
             // A call may be on its way as the display closes.
-            synchronized(Shell) { if (seenListener === this) seen = Seen(top, covered, immersive, recent.toList()) }
+            synchronized(Shell) { if (owns(owner) && seenListener === this) seen = Seen(top, covered, immersive, recent.toList()) }
         }
     }
 
     private fun watchSeen(owner: DisplayOwner) {
-        val listener = SeenListener()
+        val listener = SeenListener(owner)
         synchronized(this) {
             if (!owns(owner)) return
             seenListener = listener
@@ -66,10 +66,11 @@ object Shell {
      * Blocks. Apps lay out within [apps], relative to the display, null for all of it. Those
      * hiding the system bars fill [immersive], if any.
      */
-    fun setApps(apps: Rect?, home: ComponentName, immersive: Rect? = null) {
+    fun setApps(apps: Rect?, home: ComponentName, immersive: Rect? = null, owner: DisplayOwner? = displayOwner) {
+        if (owner == null || !owns(owner)) return
         fun Rect?.edges() = this?.run { intArrayOf(left, top, right, bottom) } ?: IntArray(0)
         try {
-            active?.setApps(apps.edges(), home.flattenToString(), immersive.edges())
+            owner.service.setAppsOwned(owner.epoch, apps.edges(), home.flattenToString(), immersive.edges())
         } catch (ignored: RemoteException) {
         }
     }
@@ -132,6 +133,8 @@ object Shell {
                 lastOwner = owner
                 displayId = owner.id
                 active = service
+                seenListener = null
+                seen = null
                 displayOwner = owner
             }
             watchSeen(owner)
@@ -156,8 +159,8 @@ object Shell {
         }
     }
 
-    fun appEnded(): Boolean = try {
-        active?.appEnded() == true
+    fun appEnded(owner: DisplayOwner? = displayOwner): Boolean = try {
+        owner != null && owns(owner) && owner.service.appEndedOwned(owner.epoch)
     } catch (e: RemoteException) {
         false
     }
@@ -220,9 +223,11 @@ object Shell {
         withService(Unit) { it.enableBluetooth() }
     }
 
-    fun disconnectDevice(address: String): Boolean = withService(false) { it.disconnectDevice(address) }
+    fun disconnectDevice(address: String, admit: () -> Boolean = { true }): Boolean =
+        withService(false) { admit() && it.disconnectDevice(address) }
 
-    fun connectDevice(address: String): Boolean = withService(false) { it.connectDevice(address) }
+    fun connectDevice(address: String, admit: () -> Boolean = { true }): Boolean =
+        withService(false) { admit() && it.connectDevice(address) }
 
     fun nameDevice(address: String, name: String?): Boolean = withService(false) { it.nameDevice(address, name) }
 

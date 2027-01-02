@@ -322,7 +322,7 @@ class HomeDisplay(private val withBars: Boolean = true) : ExternalResource() {
         assertNotNull("no display", display)
         surface = reader
         opening()
-        home = DeviceDisplay.showHome(context, Navbar.layout(context, Rect(0, 0, width, height)))
+        home = DeviceDisplay.showHome(context, Navbar.layout(context, Rect(0, 0, width, height)), checkNotNull(Shell.displayOwner))
     }
 
     companion object {

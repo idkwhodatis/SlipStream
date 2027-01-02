@@ -122,8 +122,7 @@ object Dash {
     private var entries = emptyList<String>()
 
     /** Follows the display, just opened, until the result is run. Blocks. */
-    fun watch(context: Context): Runnable {
-        val shell = Shell.displayOwner ?: return Runnable {}
+    fun watch(context: Context, shell: Shell.DisplayOwner): Runnable {
         val run = begin(shell) ?: return Runnable {}
         var scope: CoroutineScope? = null
         var theme: Any? = null
@@ -145,11 +144,11 @@ object Dash {
                 if (live) QuickSettings.connect(app, run)
                 readControls(context)
             }
-            val display = snapshotFlow { Shell.seen }.filterNotNull()
+            val display = snapshotFlow { Shell.seen?.takeIf { Shell.owns(shell) } }.filterNotNull()
             val now = runBlocking { withTimeoutOrNull(SEEN_WAIT_MS) { display.first() } } ?: Seen()
             update(run, context, Seen(), now)
             // An app left on the display carries on, but one started again may come up blank.
-            val carriesOn = now.covered && !Shell.appEnded()
+            val carriesOn = now.covered && owns(run) && !Shell.appEnded(shell)
             owned(run) { synchronized(HomeDash) {
                 // Home may be up already, and worked.
                 val worked = HomeDash.state as? DashState.Open

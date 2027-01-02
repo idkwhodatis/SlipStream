@@ -23,6 +23,8 @@ import android.view.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import io.github.cfraz89.slipstream.CapturedTouches
+import io.github.cfraz89.slipstream.Touch
 import io.github.cfraz89.slipstream.DevicePrefs
 import io.github.cfraz89.slipstream.Input
 import io.github.cfraz89.slipstream.Scheme
@@ -428,17 +430,20 @@ object AndroidAuto {
         }
     }
 
-    /** Android Auto takes touches relative to the content, excluding margins. False without a session. */
-    fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean = { true }): Boolean {
-        if (!current()) return false
-        val s = session ?: return false
-        if (!s.controls.touch) return false
-        val picture = s.geometry.picture
-        val x = picture.touchX(panelX - viewX, viewWidth)
-        val y = picture.touchY(panelY - viewY, viewHeight)
-        // A preview's touches come on the main thread, which may not use the network.
-        keys.post { if (current() && session === s) s.touch(action, pointer, x, y) }
-        return true
+    /** Bound to an open projection. A new socket may take fresh DOWNs, never old MOVE/UPs. */
+    internal fun touchReceiver(viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean): Touch? {
+        val owner = projection ?: return null
+        fun owned(s: AaSession) = current() && projection === owner && owner.session === s && s.handshook && s.controls.touch
+        return CapturedTouches(
+            { _, _ -> owner.session?.takeIf(::owned) },
+            ::owned,
+        ) { s, action, pointer, panelX, panelY ->
+            val picture = s.geometry.picture
+            val x = picture.touchX(panelX - viewX, viewWidth)
+            val y = picture.touchY(panelY - viewY, viewHeight)
+            // A preview's touches come on the main thread, which may not use the network.
+            keys.post { if (owned(s)) s.touch(action, pointer, x, y) }
+        }
     }
 
     internal fun videoProgress(): String = session?.videoProgress().orEmpty()
@@ -501,7 +506,7 @@ object AndroidAuto {
         keys.post {
             if (session !== owner) return@post
             val input = Input.of(code)
-            if (input == null) owner.key(code, down) else owner.perform(Scheme.DPAD.action(input), down)
+            if (input == null) owner.key(code, down, remote = true) else owner.remotePresses.press(Scheme.DPAD, input, down)
         }
     }
 }

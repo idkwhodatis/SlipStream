@@ -47,6 +47,8 @@ class PresentedBar(
     /** The pointer held on the bar, or -1; on the caller's thread. */
     private var held = -1
     private var downAt = 0L
+    private var lastX = 0f
+    private var lastY = 0f
 
     init {
         reader.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.use { draw(it.toBitmap()) } }, Handler(frames.looper))
@@ -71,7 +73,9 @@ class PresentedBar(
     }
 
     /** [Touch] actions, one pointer at a time, as the bar has no multi-touch. */
-    fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float) {
+    @Synchronized
+    fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, current: () -> Boolean = { true }) {
+        if (!current()) return
         val motion = when (action) {
             Touch.DOWN -> {
                 if (held != -1) return
@@ -89,14 +93,33 @@ class PresentedBar(
         val x = panelX - strip.left
         val y = panelY - strip.top
         val at = downAt
+        lastX = x
+        lastY = y
         main.post {
+            if (!current()) return@post
             val event = MotionEvent.obtain(at, SystemClock.uptimeMillis(), motion, x, y, 0)
             presentation?.window?.decorView?.dispatchTouchEvent(event)
             event.recycle()
         }
     }
 
+    /** A retired attachment's cancelled pointer cannot hold this bar into the next attachment. */
+    @Synchronized
+    fun cancelTouches() {
+        if (held == -1) return
+        held = -1
+        val at = downAt
+        val x = lastX
+        val y = lastY
+        main.post {
+            val event = MotionEvent.obtain(at, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x, y, 0)
+            presentation?.window?.decorView?.dispatchTouchEvent(event)
+            event.recycle()
+        }
+    }
+
     fun close() {
+        cancelTouches()
         main.post {
             presentation?.dismiss()
             presentation = null

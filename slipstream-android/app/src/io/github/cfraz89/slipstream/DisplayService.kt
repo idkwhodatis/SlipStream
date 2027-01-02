@@ -289,6 +289,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
             id
         } catch (e: RuntimeException) {
             Log.e(TAG, "Could not create a display", e)
+            try { release() } catch (cleanup: RuntimeException) { Log.w(TAG, "Could not clean up failed display", cleanup) }
             -1
         }
     }
@@ -297,8 +298,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     override fun resume(surface: Surface, width: Int, height: Int, density: Int): Int {
         val d = display ?: return -1
         retireKeys()
-        displayEpoch.retire()
-        appTasks.setDensities(emptyMap())
+        retireAttachment()
+        awake?.stop()
+        awake = null
         return try {
             if (size != Triple(width, height, density)) {
                 d.resize(width, height, density)
@@ -350,9 +352,8 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     override fun detach() {
         val d = display ?: return
         retireKeys()
-        displayEpoch.retire()
+        retireAttachment()
         left = frontProcess(d.display.displayId)
-        appTasks.setDensities(emptyMap())
         d.surface = null
         awake?.stop()
         awake = null
@@ -429,7 +430,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         val id = displayId
         if (id != null) {
             for ((code, held) in downAt) {
-                injectKeyEvent(id, keyEvent(held.at, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, held.meta, 0))
+                injectKeyEvent(id, keyEvent(held.at, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, held.meta, KeyEvent.FLAG_CANCELED))
             }
             fingers.cancel()?.let { event ->
                 try { inject(event, id) } catch (e: RuntimeException) { Log.w(TAG, "Could not cancel touch", e) } finally { event.recycle() }
@@ -478,15 +479,19 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         seenWatch?.look()
     }
 
-    private val appTasks by lazy { AppTasks(repeater) { displayId } }
+    private val appTasks by lazy { AppTasks(repeater, this, displayEpoch::current) { displayId } }
 
-    override fun setAppDensities(apps: Array<String>, densities: IntArray) = appTasks.setDensities(apps.zip(densities.toList()).toMap())
+    @Synchronized
+    override fun setAppDensities(apps: Array<String>, densities: IntArray) {
+        val epoch = displayEpoch.current()
+        if (epoch != 0L) appTasks.setDensities(apps.zip(densities.toList()).toMap(), epoch)
+    }
 
     /** Keeps apps clear of our bars, including tasks they open. */
-    private fun insetTasks(atm: IActivityTaskManager, bars: Bars, tasks: List<RootTaskInfo>) {
+    private fun insetTasks(atm: IActivityTaskManager, bars: Bars, tasks: List<RootTaskInfo>, epoch: Long, hiding: Set<String>?) {
         val from = SystemClock.uptimeMillis()
         try {
-            refreshImmersive(bars, tasks.firstOrNull { it.visible }, tasks.mapNotNull { it.baseActivity?.packageName }.toSet())
+            refreshImmersive(bars, tasks.firstOrNull { it.visible }, tasks.mapNotNull { it.baseActivity?.packageName }.toSet(), hiding)
             insets.keys.retainAll(tasks.map { it.taskId }.toSet())
             for (task in tasks) {
                 val app = task.baseActivity ?: continue
@@ -495,7 +500,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
             }
             // They ignore insets.
             val short = bars.immersive?.takeIf { it != bars.whole }
-            appTasks.setImmersive(short?.takeIf { immersive.isNotEmpty() }?.let { ImmersiveApps(immersive, it, bars.home) })
+            appTasks.setImmersive(short?.takeIf { immersive.isNotEmpty() }?.let { ImmersiveApps(immersive, it, bars.home) }, epoch)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Couldn't inset the display's tasks", e)
         } finally {
@@ -514,24 +519,22 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     /** For [top]'s apps, at most every [IMMERSIVE_MS]; the others [running] stay as last seen. */
-    private fun refreshImmersive(bars: Bars, top: RootTaskInfo?, running: Set<String>) {
+    private fun refreshImmersive(bars: Bars, top: RootTaskInfo?, running: Set<String>, hiding: Set<String>?) {
         if (bars.immersive == null || bars.frames.isEmpty()) {
             immersive = emptySet()
             return
         }
-        val now = SystemClock.uptimeMillis()
-        if (now - immersiveAt < IMMERSIVE_MS) return
-        immersiveAt = now
+        if (hiding == null) return
+        immersiveAt = SystemClock.uptimeMillis()
         val apps = setOfNotNull(top?.baseActivity?.packageName, top?.topActivity?.packageName) - APP_ID
-        val hiding = apps.filter(::hidesBars).toSet()
         val left = (immersive intersect apps) - hiding
         immersive = (immersive intersect running) - (left intersect leaving) + hiding
         leaving = left
     }
 
     /** From the bar visibility its windows on the display request. A dump holds the window manager's lock, so only [app]'s. */
-    private fun hidesBars(app: String): Boolean {
-        val here = "mDisplayId=$displayId "
+    private fun hidesBars(id: Int, app: String): Boolean {
+        val here = "mDisplayId=$id "
         var its = false
         for (line in run("dumpsys", "window", app).lineSequence()) {
             val t = line.trim()
@@ -712,32 +715,75 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     @Volatile private var seenWatch: SeenWatch? = null
-    /** On [repeater]. */
+    @Volatile private var seenToken: Any? = null
+    /** Under the display monitor, even when the observer worker schedules it. */
     private var nextLook: ScheduledFuture<*>? = null
+
+    private fun stopSeenWatch() {
+        seenToken = null
+        nextLook?.cancel(false)
+        nextLook = null
+        val old = seenWatch
+        seenWatch = null
+        try { old?.stop() } catch (e: RuntimeException) { Log.w(TAG, "Couldn't stop display observer", e) }
+    }
+
+    /** The next attachment starts with neither this attachment's bars nor its pending observer. */
+    private fun retireAttachment() {
+        displayEpoch.retire()
+        stopSeenWatch()
+        bars = null
+        immersive = emptySet()
+        leaving = emptySet()
+        immersiveAt = 0L
+        appTasks.attachmentChanged()
+    }
+
+    private fun ownsWatch(epoch: Long, token: Any) = displayEpoch.owns(epoch) && seenToken === token
 
     @Synchronized
     override fun watchSeen(listener: ISeenListener?) {
-        seenWatch?.stop()
-        seenWatch = listener?.let { SeenWatch(repeater, ::look, it) }?.also { it.start() }
+        stopSeenWatch()
+        val epoch = displayEpoch.current()
+        if (listener == null || epoch == 0L) return
+        val token = Any()
+        seenToken = token
+        seenWatch = SeenWatch(repeater, { look(epoch, token) }, listener) { ownsWatch(epoch, token) }
+        seenWatch?.start()
     }
 
-    /** What's on the display, with its apps kept clear of our bars. */
-    private fun look(): Seen {
-        val id = displayId ?: return Seen()
-        val atm = ActivityTaskManager.getService()
-        val tasks = appTasks.on(id)
-        val bars = bars
-        if (bars != null) insetTasks(atm, bars, tasks)
-        val seen = Seen.of(tasks, immersive)
-        launched.keys -= seen.recent.toSet()
-        nextLook?.cancel(false)
-        // Nothing announces an app hiding the system bars.
-        nextLook = if (bars?.immersive != null && seen.covered) {
-            repeater.schedule({ seenWatch?.look() }, IMMERSIVE_MS, TimeUnit.MILLISECONDS)
-        } else {
-            null
+    private data class LookAt(val id: Int, val bars: Bars?, val refresh: Boolean)
+
+    /** Slow reads do not hold the display monitor. Revalidate before any OS mutation or publication. */
+    private fun look(epoch: Long, token: Any): Seen? {
+        val at = synchronized(this) {
+            if (!ownsWatch(epoch, token)) return null
+            val id = displayId ?: return null
+            val current = bars
+            LookAt(id, current, current?.immersive != null && current.frames.isNotEmpty() &&
+                SystemClock.uptimeMillis() - immersiveAt >= IMMERSIVE_MS)
         }
-        return seen
+        val atm = ActivityTaskManager.getService()
+        val tasks = appTasks.on(at.id)
+        val top = tasks.firstOrNull { it.visible }
+        val hiding = if (at.refresh) {
+            (setOfNotNull(top?.baseActivity?.packageName, top?.topActivity?.packageName) - APP_ID)
+                .filter { hidesBars(at.id, it) }.toSet()
+        } else null
+        return synchronized(this) {
+            // A new layout (even on the same attachment) also invalidates this read.
+            if (!ownsWatch(epoch, token) || displayId != at.id || bars !== at.bars) return@synchronized null
+            at.bars?.let { insetTasks(atm, it, tasks, epoch, hiding) }
+            val seen = Seen.of(tasks, immersive)
+            launched.keys -= seen.recent.toSet()
+            nextLook?.cancel(false)
+            nextLook = if (at.bars?.immersive != null && seen.covered) {
+                repeater.schedule({
+                    synchronized(this) { if (ownsWatch(epoch, token)) seenWatch?.look() }
+                }, IMMERSIVE_MS, TimeUnit.MILLISECONDS)
+            } else null
+            seen
+        }
     }
 
     /** Moves the app's tasks over first, or the launch would resume it on the phone. */
@@ -1109,9 +1155,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     @Synchronized
     override fun release() {
         retireKeys()
-        displayEpoch.retire()
-        appTasks.setDensities(emptyMap())
-        bars = null
+        retireAttachment()
         left = null
         launched.clear()
         looks.clear()
@@ -1133,14 +1177,21 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     @Synchronized
     override fun openOwned(surface: Surface, width: Int, height: Int, density: Int, home: String, preview: Boolean): LongArray {
         var id = if (preview) -1 else resume(surface, width, height, density)
-        if (id >= 0) {
-            if (!hasTask(home)) launch(home)
-        } else {
-            id = create(surface, width, height, density)
-            if (id < 0) return longArrayOf(-1, 0)
-            if (preview) launchExitingOnBack(home) else launch(home)
+        try {
+            if (id >= 0) {
+                if (!hasTask(home)) launch(home)
+            } else {
+                id = create(surface, width, height, density)
+                if (id < 0) return longArrayOf(-1, 0)
+                if (preview) launchExitingOnBack(home) else launch(home)
+            }
+            return longArrayOf(id.toLong(), displayEpoch.current())
+        } catch (e: RuntimeException) {
+            Log.e(TAG, "Could not open the display's home", e)
+            // Do not leave an attachment live when its ownership token was never returned.
+            try { release() } catch (cleanup: RuntimeException) { Log.w(TAG, "Could not clean up failed display", cleanup) }
+            return longArrayOf(-1, 0)
         }
-        return longArrayOf(id.toLong(), displayEpoch.current())
     }
 
     @Synchronized
@@ -1161,7 +1212,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
 
     @Synchronized
     override fun setAppDensitiesOwned(epoch: Long, apps: Array<String>, densities: IntArray) {
-        if (displayEpoch.owns(epoch)) appTasks.setDensities(apps.zip(densities.toList()).toMap()) { displayEpoch.owns(epoch) }
+        if (displayEpoch.owns(epoch)) appTasks.setDensities(apps.zip(densities.toList()).toMap(), epoch)
     }
 
     @Synchronized
@@ -1184,6 +1235,14 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     @Synchronized
     override fun snapshotOwned(epoch: Long, pkg: String): HardwareBuffer? =
         if (displayEpoch.owns(epoch)) snapshot(pkg) else null
+
+    @Synchronized
+    override fun setAppsOwned(epoch: Long, apps: IntArray, home: String, immersive: IntArray) {
+        if (displayEpoch.owns(epoch)) setApps(apps, home, immersive)
+    }
+
+    @Synchronized
+    override fun appEndedOwned(epoch: Long): Boolean = displayEpoch.owns(epoch) && appEnded()
 
     override fun destroy() {
         release()

@@ -20,6 +20,7 @@ import io.github.cfraz89.slipstream.launcher.HomeDash
 /** What the device shows, and its input: the shell server's display in Slipstream mode, else Android Auto. */
 object DeviceDisplay {
     private const val TAG = "slipstream"
+    internal val lease = DisplayLease()
     private const val PHONE_REMOTE = "$APP_ID/io.github.cfraz89.slipstream.PhoneRemoteActivity"
     private const val LAUNCHER = "$APP_ID/io.github.cfraz89.slipstream.launcher.HomeActivity"
 
@@ -93,23 +94,27 @@ object DeviceDisplay {
         return Shell.openPreview(target, width, height, density, LAUNCHER)
     }
 
-    fun touch(viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean = { true }) =
-        Touch { action, pointer, panelX, panelY ->
-            if (!current()) return@Touch false
-            if (AndroidAuto.active) {
-                return@Touch AndroidAuto.touch(action, pointer, panelX, panelY, viewX, viewY, viewWidth, viewHeight, current)
-            }
-            val display = Shell.displayOwner ?: return@Touch false
-            if (!current() || !Shell.owns(display)) return@Touch false
-            BarWindow.touched(action, pointer, panelX - viewX, panelY - viewY)
+    /** Created while this attachment is open. Never resolve another display or projection on a later event. */
+    fun touch(viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean = { true }): Touch {
+        AndroidAuto.touchReceiver(viewX, viewY, viewWidth, viewHeight, current)?.let { return it }
+        val display = Shell.displayOwner ?: return Touch { _, _, _, _ -> false }
+        fun owned() = current() && Shell.owns(display)
+        return CapturedTouches(
+            { _, _ -> display.takeIf { owned() } },
+            { owned() },
+        ) { owner, action, pointer, panelX, panelY ->
+            if (!owned()) return@CapturedTouches false
+            BarWindow.touched(action, pointer, panelX - viewX, panelY - viewY, owner)
             try {
-                display.service.touchOwned(display.epoch, action, pointer, panelX - viewX, panelY - viewY)
+                if (!owned()) return@CapturedTouches false
+                owner.service.touchOwned(owner.epoch, action, pointer, panelX - viewX, panelY - viewY)
                 true
             } catch (e: RemoteException) {
                 Log.w(TAG, "Touch lost", e)
                 false
             }
         }
+    }
 
     fun switchgear(context: Context, code: Int, down: Boolean, current: () -> Boolean = { true }) {
         if (!current()) return
@@ -157,11 +162,12 @@ object DeviceDisplay {
     val barsInDisplay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
 
     /** The dash and bars over the display just opened, until the result is run. Off the main thread. */
-    fun showHome(context: Context, layout: Navbar.Layout): Runnable {
+    fun showHome(context: Context, layout: Navbar.Layout, owner: Shell.DisplayOwner): Runnable {
+        if (!Shell.owns(owner)) return Runnable {}
         HomeDash.landscape = layout.display.run { width() > height() }
-        val watch = Dash.watch(context)
+        val watch = Dash.watch(context, owner)
         val bars = try {
-            if (barsInDisplay) BarWindow.show(context, layout) else withoutBars(context, layout)
+            if (barsInDisplay) BarWindow.show(context, layout, owner) else withoutBars(context, layout, owner)
         } catch (e: RuntimeException) {
             watch.run()
             throw e
@@ -172,12 +178,13 @@ object DeviceDisplay {
     }
 
     /** Apps fill the display, whose bars are drawn beside it. */
-    private fun withoutBars(context: Context, layout: Navbar.Layout): Runnable? {
-        Shell.setApps(null, ComponentName(context, HomeActivity::class.java))
+    private fun withoutBars(context: Context, layout: Navbar.Layout, owner: Shell.DisplayOwner): Runnable? {
+        if (!Shell.owns(owner)) return null
+        Shell.setApps(null, ComponentName(context, HomeActivity::class.java), owner = owner)
         val dock = HomeBars.Dock(Navbar.side(context, layout), BarWindow.tint)
-        val bars = HomeBars.Bars(Shell.displayId ?: return null, Rect(), emptyList(), dock, layout.display)
+        val bars = HomeBars.Bars(owner.id, Rect(), emptyList(), dock, layout.display)
         val main = Handler(Looper.getMainLooper())
-        main.post { HomeBars.current = bars }
+        main.post { if (Shell.owns(owner)) HomeBars.current = bars }
         return Runnable { main.post { if (HomeBars.current === bars) HomeBars.current = null } }
     }
 

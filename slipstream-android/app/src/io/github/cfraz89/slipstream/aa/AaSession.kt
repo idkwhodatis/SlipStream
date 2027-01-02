@@ -6,6 +6,8 @@ import android.view.KeyEvent
 import android.os.Handler
 import android.os.SystemClock
 import io.github.cfraz89.slipstream.Action
+import io.github.cfraz89.slipstream.ActionEdges
+import io.github.cfraz89.slipstream.KeyEdges
 import io.github.cfraz89.slipstream.Presses
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
@@ -45,8 +47,13 @@ class AaSession(
     /** Whether the handshake completed. */
     private val onEnded: (handshook: Boolean) -> Unit,
 ) {
-    // Delayed taps and holds must not leak across reconnects.
-    val presses = Presses(keyHandler, ::perform)
+    // Independent press timers, but the wire receiver has only one hold per keycode.
+    // Relative detents have no keycode and retain every down step.
+    private val edges = ActionEdges(key = { AaInputs.keyCode(controls, it) ?: it }, emit = ::perform)
+    val presses = Presses(keyHandler, edges)
+    internal val remotePresses = Presses(keyHandler, edges)
+    private data class RawOwner(val code: Int, val remote: Boolean)
+    private val raw = KeyEdges<Int> { code, down -> AaInputs.button(code, down)?.let { sendControl(it) } }
 
     private val sessionIds = SparseIntArray()
     private var stopNight: Runnable? = null
@@ -382,12 +389,16 @@ class AaSession(
         )
     }
 
-    fun key(code: Int, down: Boolean) {
-        if (!running || !handshook) return
-        AaInputs.button(code, down)?.let { sendControl(it) }
+    fun key(code: Int, down: Boolean, remote: Boolean = false) {
+        if (!running || !handshook || code !in AaInputs.keys) return
+        // Raw keys may be aliases of an existing mapped action (e.g. SEARCH and VOICE).
+        val alias = Action.entries.firstOrNull { AaInputs.keyCode(controls, it) == code }
+        val owner = RawOwner(code, remote)
+        if (alias != null) edges.press(owner, alias, down)
+        else raw.press(owner, code, down)
     }
 
-    fun perform(action: Action, down: Boolean) {
+    private fun perform(action: Action, down: Boolean) {
         if (!running || !handshook) return
         val report = AaInputs.report(controls, action, down)
         if (report != null) sendControl(report)

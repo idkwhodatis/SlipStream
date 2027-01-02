@@ -8,7 +8,7 @@ import java.util.concurrent.Executor
  * [read]s the display as its tasks change, on [worker], telling [listener] what's new until [stop]
  * or its process dies. In the shell server.
  */
-class SeenWatch(worker: Executor, private val read: () -> Seen, private val listener: ISeenListener) {
+class SeenWatch(worker: Executor, private val read: () -> Seen?, private val listener: ISeenListener, private val current: () -> Boolean = { true }) {
     private var told: Seen? = null
     private val tasks = TaskWatch(worker, ::tell)
 
@@ -20,8 +20,9 @@ class SeenWatch(worker: Executor, private val read: () -> Seen, private val list
 
     private fun tell() {
         try {
-            val seen = read()
-            if (seen == told) return
+            if (!current()) return
+            val seen = read() ?: return
+            if (!current() || seen == told) return
             told = seen
             listener.seen(seen.top, seen.covered, seen.immersive, seen.recent.toTypedArray())
         } catch (e: RemoteException) {

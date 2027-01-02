@@ -46,7 +46,7 @@ class ScreenStream(
 
         private const val TAG = "slipstream"
         private val encoderLease = EncoderLease()
-        internal val displayOwned: Boolean get() = encoderLease.occupied
+        private const val PREVIEW_RETIRE_WAIT_MS = 8_000L
         private const val DISPLAY_STOP_GRACE_MS = 4_000L
         private const val RETIRE_WAIT_MS = 8_000L
         private const val RELAY_REQUEST_MS = 4_000L
@@ -278,6 +278,8 @@ class ScreenStream(
     private val stopping = AtomicBoolean()
     @Volatile private var codec: MediaCodec? = null
     private var closeDisplay: Runnable? = null
+    @Volatile private var touches: Touch? = null
+    @Volatile private var touchOwner: Any? = null
     private var closeBars: Runnable? = null
     private var closingDisplay: ProducerClose? = null
     private var reopenFailed = false
@@ -298,7 +300,13 @@ class ScreenStream(
     /** The display and the system bar share the view rectangle of the panel as [layout] splits it. */
     fun start(width: Int, height: Int, fps: Int, layout: Navbar.Layout, hevc: Boolean) {
         check(!stopping.get())
-        check(encoderLease.acquire(this)) { "The previous video encoder is still retiring; retry when its cleanup finishes" }
+        check(DeviceDisplay.lease.acquireLive(this, PREVIEW_RETIRE_WAIT_MS, PreviewDisplay::retireForLive)) {
+            "The previous display is still retiring; retry when its cleanup finishes"
+        }
+        if (!encoderLease.acquire(this)) {
+            DeviceDisplay.lease.releaseLive(this)
+            error("The previous video encoder is still retiring; retry when its cleanup finishes")
+        }
         val density = density(context)
         val viewX = layout.display.left
         val viewY = layout.display.top
@@ -364,7 +372,15 @@ class ScreenStream(
             val now = density(context)
             val target = newInputSurface() ?: return@reopen
             closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, target)
-            if (closeDisplay != null && SlipstreamMode.isOn(context)) closeBars = DeviceDisplay.showHome(context, layout)
+            if (closeDisplay != null) {
+                if (SlipstreamMode.isOn(context)) {
+                    val owner = checkNotNull(Shell.displayOwner)
+                    closeBars = DeviceDisplay.showHome(context, layout, owner)
+                }
+                val owner = Any()
+                touchOwner = owner
+                touches = touchFor(layout, owner)
+            }
         }
         // Set before opening: Android Auto crops through it on connect.
         current = this
@@ -451,12 +467,34 @@ class ScreenStream(
         }
     }
 
-    /** Panel pixels in [bar]'s [Navbar.strip]. False without that bar. */
-    fun touchBar(bar: Navbar.Kind, action: Int, pointer: Int, panelX: Float, panelY: Float): Boolean {
-        val shown = relayBars[bar] ?: return false
-        shown.touch(action, pointer, panelX, panelY)
-        return true
+    private fun touchFor(layout: Navbar.Layout, owner: Any): Touch {
+        fun current() = touchOwner === owner && !stopping.get() && DeviceDisplay.lease.ownsLive(this)
+        val d = layout.display
+        val display = DeviceDisplay.touch(d.left, d.top, d.width(), d.height(), ::current)
+        if (DeviceDisplay.barsInDisplay || layout.bars.isEmpty()) return display
+        val strips = layout.bars.associate { it.kind to Navbar.strip(context, it) }
+        // A pointer's bar is fixed at DOWN, even if redrawBars replaces the bar.
+        return CapturedTouches(
+            { x, y ->
+                if (!current()) null else {
+                    val kind = strips.entries.firstOrNull { it.value.contains(x.toInt(), y.toInt()) }?.key
+                    if (kind == null) display else relayBars[kind]?.let { bar ->
+                        fun ownsBar() = current() && relayBars[kind] === bar
+                        Touch { action, pointer, panelX, panelY ->
+                            if (!ownsBar()) false else {
+                                bar.touch(action, pointer, panelX, panelY, ::ownsBar)
+                                true
+                            }
+                        }
+                    }
+                }
+            },
+            { current() },
+        ) { target, action, pointer, x, y -> target.touch(action, pointer, x, y) }
     }
+
+    fun touch(action: Int, pointer: Int, x: Float, y: Float): Boolean =
+        touches?.touch(action, pointer, x, y) == true
 
     private fun intSetting(key: String, fallback: Int): Int =
         Profiles.setting(context, key, fallback.toString()).toIntOrNull() ?: fallback
@@ -492,6 +530,9 @@ class ScreenStream(
 
     /** Called on the session handler; the same worker owns the close through reopen and stop. */
     private fun retireDisplay(before: (() -> Unit)? = null): ProducerClose? {
+        touchOwner = null
+        touches = null
+        relayBars.values.forEach(PresentedBar::cancelTouches)
         closingDisplay?.let { return it }
         val barDisplay = closeBars
         closeBars = null
@@ -558,7 +599,10 @@ class ScreenStream(
             if (retired) {
                 // Forced disconnection may finish the codec before the producer's close returns.
                 producersClosed.await(null)
-                if (encoderLease.release(this)) Log.i(TAG, "Video pipeline retired")
+                if (encoderLease.release(this)) {
+                    DeviceDisplay.lease.releaseLive(this)
+                    Log.i(TAG, "Video pipeline retired")
+                }
             } else Log.w(TAG, "Video retirement incomplete; reconnect cannot replace this encoder")
         }, "slipstream-video-retire").apply { isDaemon = true; start() }
         // A vendor stop/release may itself hang; the retirement worker retains exclusive ownership.

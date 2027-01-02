@@ -208,6 +208,8 @@ interface IDisplayService {
     void voiceOwned(long epoch) = 83;
     HardwareBuffer snapshotOwned(long epoch, String pkg) = 84;
     void touchOwned(long epoch, int action, int pointer, float x, float y) = 85;
+    void setAppsOwned(long epoch, in int[] apps, String home, in int[] immersive) = 86;
+    boolean appEndedOwned(long epoch) = 87;
 
     /** Shizuku's teardown call. */
     void destroy() = 16777114;
