@@ -17,9 +17,6 @@ use crate::vehicle_mic::{Request, VehiclePlayer, speech_output};
 /// What an iPhone asks for on its media stream, far above the output latency in `/info`.
 const LATENCY: Duration = Duration::from_millis(1000);
 
-/// catplay plays out [`LATENCY`] before TEARDOWN, and a SETUP meanwhile would stall the session.
-const TEARDOWN: Duration = Duration::from_millis(1200);
-
 /// Covers the gap between tracks.
 const LINGER: Duration = Duration::from_secs(5);
 
@@ -190,6 +187,17 @@ fn step(phase: Phase, event: Event) -> (Phase, &'static [Action]) {
     }
 }
 
+/// Arm a deadline only on entry, after any transition work has finished.
+fn entered_deadline(previous: Phase, next: Phase) -> Option<Duration> {
+    match next {
+        _ if previous == next => None,
+        Phase::Lingering => Some(LINGER),
+        Phase::Restoring => Some(Duration::from_millis(150)),
+        Phase::Checking => Some(Duration::from_millis(800)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClockEvent {
     Drift,
@@ -197,6 +205,7 @@ pub(crate) enum ClockEvent {
 }
 
 /// Local PCM delivery vs monotonic time. RTP timing belongs to CatPlay.
+#[derive(Clone)]
 pub(crate) struct PcmClock {
     rate: u64,
     samples: u64,
@@ -206,7 +215,7 @@ pub(crate) struct PcmClock {
 }
 
 impl PcmClock {
-    fn new(config: &MediaAudioConfig, events: mpsc::Sender<ClockEvent>) -> Self {
+    pub(crate) fn new(config: &MediaAudioConfig, events: mpsc::Sender<ClockEvent>) -> Self {
         Self {
             rate: u64::from(config.sample_rate) * u64::from(config.channels),
             samples: 0,
@@ -275,6 +284,10 @@ impl AudioRecovery {
     }
 }
 
+fn voice_active(requests: &watch::Receiver<Option<Arc<Request>>>) -> bool {
+    requests.borrow().as_ref().is_some_and(|req| !req.stop.is_cancelled())
+}
+
 pub(crate) async fn run(
     tx: AirPlayTransmitterProxyRef,
     config: MediaAudioConfig,
@@ -304,7 +317,7 @@ pub(crate) async fn run(
                 biased;
                 interruption = interruptions.recv() => match interruption {
                     Some(Interruption::RefreshMedia) if !*playing.borrow()
-                        || *output.borrow() != Output::Accessory || requests.borrow().is_some() => continue,
+                        || *output.borrow() != Output::Accessory || voice_active(&requests) => continue,
                     Some(Interruption::ProjectionVisible) if !*playing.borrow() => continue,
                     Some(interruption) => Event::Accessory(interruption),
                     None => return,
@@ -344,7 +357,7 @@ pub(crate) async fn run(
                     Err(_) => return,
                 },
                 Some(signal) = clock.recv(), if phase == Phase::Open => {
-                    let active = *playing.borrow() && *output.borrow() == Output::Accessory && requests.borrow().is_none();
+                    let active = *playing.borrow() && *output.borrow() == Output::Accessory && !voice_active(&requests);
                     if !active || signal == ClockEvent::Stable {
                         recovery.due(signal, active);
                         continue;
@@ -358,7 +371,7 @@ pub(crate) async fn run(
                     };
                     if !tokio::time::timeout(Duration::from_secs(1), allowed).await.unwrap_or(false)
                         || !recovery.due(signal, *playing.borrow() && *output.borrow() == Output::Accessory
-                            && requests.borrow().is_none())
+                            && !voice_active(&requests))
                     {
                         continue;
                     }
@@ -385,15 +398,8 @@ pub(crate) async fn run(
                 }
             }
         };
+        let previous = phase;
         let (next, actions) = step(phase, event);
-        if next == Phase::Restoring && phase != next {
-            linger_until = Instant::now() + Duration::from_millis(150);
-        }
-        if next == Phase::Checking && phase != next {
-            // Start the grace period after TEARDOWN when a stream was open.
-            let wait = if stream.is_some() { TEARDOWN } else { Duration::ZERO };
-            linger_until = Instant::now() + wait + Duration::from_millis(800);
-        }
         if next != phase {
             tracing::info!(?event, from = ?phase, to = ?next, "Media audio");
         }
@@ -433,14 +439,21 @@ pub(crate) async fn run(
                 Action::Close => {
                     player.stop();
                     if stream.take().is_some() {
-                        tokio::time::sleep(TEARDOWN).await;
+                        // The guard enqueues TEARDOWN, not its completion. A fixed
+                        // playout delay alone can overlap a queued SETUP (e.g.
+                        // playback restarts during accessory ownership changes).
+                        if !drain_audio(&tx, LATENCY).await && !drain_audio(&tx, Duration::ZERO).await {
+                            tracing::warn!("Media audio close left TEARDOWN unconfirmed");
+                        }
                     }
                     let _ = main_audio.send(MainAudio::Release).await;
                 }
             }
         }
-        if phase == Phase::Lingering {
-            linger_until = Instant::now() + LINGER;
+        if let Some(delay) = entered_deadline(previous, phase) {
+            // Grace starts when teardown actually finishes, not when an
+            // ownership notification arrived. No-op events cannot extend it.
+            linger_until = Instant::now() + delay;
         }
     }
 }
@@ -639,6 +652,66 @@ async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noop_events_do_not_extend_linger_or_check_deadline() {
+        assert_eq!(entered_deadline(Phase::Open, Phase::Lingering), Some(LINGER));
+        let (same, _) = step(Phase::Lingering, Event::Accessory(Interruption::ProjectionVisible));
+        assert_eq!(same, Phase::Lingering);
+        assert_eq!(entered_deadline(Phase::Lingering, same), None);
+        assert_eq!(entered_deadline(Phase::Open, Phase::Checking), Some(Duration::from_millis(800)));
+        assert_eq!(entered_deadline(Phase::Checking, Phase::Checking), None);
+        let (restoring, actions) = step(Phase::Open, Event::Accessory(Interruption::RefreshMedia));
+        assert_eq!(restoring, Phase::Restoring);
+        assert_eq!(actions, &[Action::Drain]);
+        assert_eq!(entered_deadline(Phase::Open, restoring), Some(Duration::from_millis(150)));
+        assert_eq!(entered_deadline(restoring, restoring), None);
+    }
+
+    #[test]
+    fn retired_voice_request_does_not_suppress_audio_recovery() {
+        use catplay_carplay::msg::{AudioFormat, AudioFormatStruct, AudioType};
+        let microphone = crate::vehicle_mic::VehicleMic::default();
+        let requests = microphone.subscribe(&[AudioFormatStruct {
+            stream_type: StreamType::MainAudio,
+            audio_type: Some(AudioType::SpeechRecognition),
+            audio_input_formats: Some(AudioFormat::PCM_16000_MONO),
+            audio_output_formats: Some(AudioFormat::PCM_16000_MONO),
+        }]);
+        assert!(microphone.open(7, true));
+        assert!(voice_active(&requests));
+        requests.borrow().as_ref().unwrap().stop.cancel();
+        assert!(!voice_active(&requests));
+    }
+
+    #[tokio::test]
+    async fn unexpected_pcm_eof_reports_once_and_restarted_recorder_keeps_monitor() {
+        use catplay_carplay::audio::AudioRecorder;
+        use catplay_carplay::msg::{AudioFormat, AudioType};
+        let config = MediaAudioConfig {
+            stream_type: StreamType::MainHighAudio,
+            audio_type: AudioType::Media,
+            audio_format: AudioFormat::AAC_LC_48000_STEREO,
+            channels: 2,
+            sample_rate: 48000,
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let (events, mut signals) = mpsc::channel(2);
+        let mut recorder = MediaPcmRecorder::new(rx).monitor(PcmClock::new(&config, events));
+        recorder.start();
+        recorder.stop(false);
+        // An intentional stop is not a failed capture.
+        tokio::task::yield_now().await;
+        assert!(signals.try_recv().is_err());
+        recorder.start();
+        drop(tx);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), signals.recv()).await.unwrap(),
+            Some(ClockEvent::Drift)
+        );
+        tokio::task::yield_now().await;
+        assert!(signals.try_recv().is_err());
+    }
 
     #[test]
     fn stale_recorder_cannot_recover_a_replacement_stream() {

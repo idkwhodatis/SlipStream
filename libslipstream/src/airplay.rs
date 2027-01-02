@@ -1634,7 +1634,9 @@ impl AudioRecorder for MediaPcmRecorder {
             return;
         }
 
-        let mut clock = self.clock.take();
+        // A resumed recorder needs a fresh time origin and the same
+        // generation-bound monitor. Do not consume the monitor on first start.
+        let mut clock = self.clock.clone();
         let start = tokio::time::Instant::now();
         let rx = self.rx.clone();
         let sink = self.sink.clone();
@@ -1643,6 +1645,7 @@ impl AudioRecorder for MediaPcmRecorder {
         self.task = Some(tokio::spawn(async move {
             loop {
                 let samples = tokio::select! {
+                    biased;
                     () = task_cancel.cancelled() => break,
                     samples = async { rx.lock().await.recv().await } => samples,
                     () = tokio::time::sleep(Duration::from_secs(3)), if clock.is_some() => {
@@ -1653,6 +1656,13 @@ impl AudioRecorder for MediaPcmRecorder {
                     }
                 };
                 let Some(samples) = samples else {
+                    // Unexpected EOF differs from our own stop: report it once
+                    // so a still-playing route can use its bounded recovery.
+                    if !task_cancel.is_cancelled()
+                        && let Some(clock) = &mut clock
+                    {
+                        clock.silent();
+                    }
                     break;
                 };
                 if let Some(clock) = &mut clock {

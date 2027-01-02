@@ -141,6 +141,10 @@ pub(crate) async fn run_with_metadata<S>(
     loop {
         let mut publish = false;
         let mut file_reply = None;
+        // A paused track may not publish any more metadata updates. Schedule a
+        // bounded retry even when the optional file transfer is idle.
+        let retry_at = artwork.retry_at().filter(|_| connected && control.is_some()
+            && subscription.wants_artwork() && playing.borrow().is_some());
         tokio::select! {
             biased;
             received = iap2.receive_packet() => match received {
@@ -184,11 +188,12 @@ pub(crate) async fn run_with_metadata<S>(
             }
             // Transmitting must stay outside the select; it isn't cancellation-safe.
             () = iap2.wait_for_link_work() => {},
+            () = async { tokio::time::sleep_until(retry_at.unwrap()).await }, if retry_at.is_some() => { publish = true; },
             () = tokio::time::sleep(Duration::from_millis(20)), if artwork.sending() => {}
         }
         let now = tokio::time::Instant::now();
         let timeout = artwork.expire(now);
-        publish |= timeout.is_some();
+        publish |= timeout.is_some() || retry_at.is_some_and(|deadline| now >= deadline);
         if let Some(entry) = &file {
             for reply in [file_reply, timeout].into_iter().flatten() {
                 if let Err(e) = iap2.send_packet(ControlByte::with_ack(), entry.id, reply).await {
@@ -408,6 +413,81 @@ mod tests {
         }).await.unwrap();
         worker.abort();
         assert_eq!(data[..2], [reference, 0xc0]);
+        assert_eq!(data[2..], image);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_track_retries_timed_out_artwork_without_a_metadata_change() {
+        use iap2_proto::stream::{SessionEntry, SynPayload};
+        let (ours, mut peer) = tokio::io::duplex(8192);
+        let image = vec![0xff, 0xd8, 7, 0xff, 0xd9];
+        let (_sender, playing) = watch::channel(Some(NowPlaying {
+            title: "Paused track".into(),
+            status: 2,
+            artwork: image.clone(),
+            ..NowPlaying::default()
+        }));
+        let worker = tokio::spawn(async move {
+            let link = Iap2::start(ours).await.unwrap();
+            run_with_metadata(link, playing, true).await;
+        });
+        let syn = SynPayload {
+            max_outstanding: 127,
+            max_length: 2048,
+            retx_timeout: 2000,
+            cumack_timeout: 256,
+            max_retx: 30,
+            max_cumack: 1,
+            sessions: vec![
+                SessionEntry { id: 1, session_type: SessionType::Control, version: 2 },
+                SessionEntry { id: 2, session_type: SessionType::FileTransfer, version: 1 },
+            ],
+            ..SynPayload::new()
+        };
+        let packet = Packet::new(ControlByte { syn: true, ..Default::default() }, 0xa8, 0, 0, syn.to_bytes());
+        peer.write_all(&Frame::Iap2(packet).to_bytes().unwrap()).await.unwrap();
+        let mut buffered = Vec::new();
+        let reply = tokio::time::timeout(Duration::from_secs(2), next_packet(&mut peer, &mut buffered)).await.unwrap();
+        assert!(reply.header.control.syn && reply.header.control.ack);
+        let ack = Packet::new(ControlByte::with_ack(), 0xa8, reply.header.seq, 0, vec![]);
+        peer.write_all(&Frame::Iap2(ack).to_bytes().unwrap()).await.unwrap();
+
+        // Acknowledge link-layer traffic, but never START the first file transfer.
+        // No watch publication occurs; retry must be driven by its own deadline.
+        let (retry, retry_seq) = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut first = None;
+            let mut cancelled = false;
+            loop {
+                let packet = next_packet(&mut peer, &mut buffered).await;
+                if !packet.payload.is_empty() {
+                    let ack = Packet::new(ControlByte::with_ack(), 0xa8, packet.header.seq, 0, vec![]);
+                    peer.write_all(&Frame::Iap2(ack).to_bytes().unwrap()).await.unwrap();
+                }
+                if packet.header.session_id != 2 { continue; }
+                match packet.payload.get(1) {
+                    Some(4) if first.is_none() => first = Some(packet.payload[0]),
+                    Some(2) if Some(packet.payload[0]) == first => cancelled = true,
+                    Some(4) => {
+                        assert!(cancelled);
+                        assert_ne!(Some(packet.payload[0]), first);
+                        return (packet.payload[0], packet.header.seq);
+                    }
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        let start = Packet::new(ControlByte::with_ack(), 0xa9, retry_seq, 2, vec![retry, 1]);
+        peer.write_all(&Frame::Iap2(start).to_bytes().unwrap()).await.unwrap();
+        let data = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let packet = next_packet(&mut peer, &mut buffered).await;
+                if packet.header.session_id == 2 && packet.payload.get(1) == Some(&0xc0) {
+                    return packet.payload;
+                }
+            }
+        }).await.unwrap();
+        worker.abort();
+        assert_eq!(data[..2], [retry, 0xc0]);
         assert_eq!(data[2..], image);
     }
 

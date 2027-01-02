@@ -112,7 +112,7 @@ impl VehicleMic {
                 *out = frame;
                 FRAME as i32
             }
-            Err(sync::RecvTimeoutError::Timeout) => 0,
+            Err(sync::RecvTimeoutError::Timeout) if !req.stop.is_cancelled() => 0,
             _ => -1,
         }
     }
@@ -129,12 +129,16 @@ impl VehicleMic {
     }
 
     pub fn interrupt(&self, reason: &str) {
-        if let Some(req) = self.current.borrow().as_ref()
-            && !req.stop.is_cancelled()
-        {
-            tracing::info!(id = req.id, reason, "Vehicle microphone interrupted");
-            req.stop.cancel();
-        }
+        // Retire the watch slot as well as the reader. A delayed AA close must
+        // not keep clock recovery/manual refresh disabled after an interruption.
+        self.current.send_if_modified(|slot| {
+            let Some(req) = slot.take() else { return false; };
+            if !req.stop.is_cancelled() {
+                tracing::info!(id = req.id, reason, "Vehicle microphone interrupted");
+                req.stop.cancel();
+            }
+            true
+        });
     }
 }
 
@@ -373,6 +377,7 @@ mod tests {
         req.send.try_send([77; FRAME]).unwrap();
         mic.interrupt("call");
         assert!(req.stop.is_cancelled());
+        assert!(requests.borrow().is_none());
         let mut out = [0; FRAME];
         assert_eq!(mic.read(1, &mut out), -1);
         assert_eq!(out, [0; FRAME]);
