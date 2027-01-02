@@ -92,7 +92,7 @@ jobs:
           from pathlib import Path
           from xml.etree import ElementTree as ET
           suites = [ET.parse(p).getroot() for p in Path("target/gradle/slipstream/test-results/testDebugUnitTest").glob("TEST-*.xml")]
-          expected = {"AaPictureTest", "AaProjectionTest", "AaResolutionPrefsTest", "UpdatesInstallTest", "AaControlsTest", "VehicleNowPlayingTest", "ReconnectsTest", "AaNightTest", "NoticeTest", "ShizukuAccessTest", "ProjectionTest", "ProjectionActionTest", "DisconnectedTest"}
+          expected = {"AaPictureTest", "AaProjectionTest", "AaResolutionPrefsTest", "UpdatesInstallTest", "AaControlsTest", "VehicleNowPlayingTest", "ReconnectsTest", "AaNightTest", "NoticeTest", "ShizukuAccessTest", "ProjectionTest", "ProjectionActionTest", "UntilGoneTest", "RelayTimestampsTest", "DisplayPowerDiagnosticsTest", "VehicleArtworkUriTest", "LogRetentionTest"}
           assert expected <= {s.get("name").split(".")[-1] for s in suites if int(s.get("tests")) > int(s.get("skipped", 0))}
           print("JVM tests:", sum(int(s.get("tests")) for s in suites), "Skipped:", sum(int(s.get("skipped",0)) for s in suites))
           PYTEST
