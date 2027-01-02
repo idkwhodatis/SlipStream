@@ -1,4 +1,5 @@
 mod artwork;
+mod homekit_storage;
 pub mod access_unit;
 pub mod airplay;
 pub mod bluetooth;

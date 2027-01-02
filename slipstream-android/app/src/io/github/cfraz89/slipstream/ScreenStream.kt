@@ -287,6 +287,7 @@ class ScreenStream(
     private var encoderStarted = false
     /** Off the encoder thread, which it watches. */
     private val watchdogHandler = Handler(Looper.getMainLooper())
+    private val displayPower = DisplayPowerDiagnostics(context, watchdogHandler, session, generation) { Log.i(TAG, it) }
     @Volatile private var lastOutput = 0L
     val stats = StreamStats(SystemClock.uptimeMillis())
     private val statsLog = Executors.newSingleThreadScheduledExecutor()
@@ -376,6 +377,7 @@ class ScreenStream(
                 onError.run()
                 return@reopen
             }
+            displayPower.attached()
             if (SlipstreamMode.isOn(context)) {
                 val owner = checkNotNull(Shell.displayOwner)
                 closeBars = DeviceDisplay.showHome(context, layout, owner)
@@ -387,6 +389,7 @@ class ScreenStream(
         // Set before opening: Android Auto crops through it on connect.
         current = this
         reopen?.invoke()
+        displayPower.start()
         lastOutput = SystemClock.uptimeMillis()
         watchdogHandler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS)
         statsLog.scheduleWithFixedDelay(::logStats, STATS_INTERVAL_MS, STATS_INTERVAL_MS, TimeUnit.MILLISECONDS)
@@ -397,7 +400,8 @@ class ScreenStream(
         val memory = ActivityManager.MemoryInfo().also(context.getSystemService(ActivityManager::class.java)::getMemoryInfo)
         val power = context.getSystemService(PowerManager::class.java)
         val thermal = power.currentThermalStatus
-        val cpu = cpuShare.take(Process.getElapsedCpuTime(), SystemClock.elapsedRealtime())
+        val display = displayPower.sample()
+        val cpu = cpuShare.take(Process.getElapsedCpuTime(), display.elapsedRealtimeMs)
         val cpuText = cpu?.let { String.format(Locale.ROOT, "%.1f", it) } ?: "n/a"
         val frames = stats.take(SystemClock.uptimeMillis())
         val stages = stats.stages.take()
@@ -406,7 +410,7 @@ class ScreenStream(
             "Stream: $frames; ${Shell.workload() ?: "no shell display"}; " +
                 "$decoder thermal status $thermal, ${memory.availMem shr 20} of ${memory.totalMem shr 20} MB free" +
                 (if (memory.lowMemory) ", low" else "") +
-                "; interactive=${power.isInteractive}; appCpuCorePct=$cpuText; $stages",
+                "; $display; appCpuCorePct=$cpuText; $stages",
         )
     }
 
@@ -561,6 +565,7 @@ class ScreenStream(
         Native.aaContentState(session, generation, Long.MAX_VALUE, false)
         if (current === this) current = null
         watchdogHandler.removeCallbacks(watchdog)
+        displayPower.stop()
         statsLog.shutdownNow()
         val bars = synchronized(barsLock) {
             showBars = { emptyMap() }

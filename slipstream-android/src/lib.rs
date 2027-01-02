@@ -242,7 +242,7 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_init(
     logcat::init();
     if let Some(path) = string(&mut env, &homekit_path)
         && let Err(e) = libslipstream::airplay::init_homekit_storage(std::path::Path::new(&path)) {
-            tracing::warn!("No HomeKit storage ({e}); pairing from scratch every run");
+            tracing::warn!("HomeKit storage unavailable ({e}); retrying persistent storage on connection");
         }
 }
 

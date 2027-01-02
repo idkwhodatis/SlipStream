@@ -578,6 +578,10 @@ The process restart check does not exercise a phone reboot.
 - [ ] **Device that calls RFCOMM channel 1** Android refuses its call, and it takes ours before it
   hangs up, connecting on its first link.
 - [x] Session notices offer Disconnect. Failures offer retry and stop. [NoticeTest]
+- [x] Persistent HomeKit identity is initialized once per process and path. A
+  failed load is retried from the same path rather than silently generating an
+  ephemeral identity. A same-process service restart keeps the active identity;
+  an unfamiliar advertised UUID still constrains a later pairing exchange.
 - [ ] **Device that can't sign** A device that answers the authentication challenge with an empty
   signature still connects if it sends its Wi-Fi details. After 10 s without them, or if it drops
   the link, the failed authentication error shows and it isn't reconnected until Retry.
@@ -887,20 +891,24 @@ The process restart check does not exercise a phone reboot.
   speech and a phone call. Switch the screen away and back. Check no automatic Play,
   screen takeover or interruption. If the receiver stays blank despite healthy queues,
   use Refresh A/V and then Reconnect. Check the resulting picture directly.
-- [ ] **Parked, receiver resync** Stall screen transport or provoke repeated ForceKeyFrame
-  after fresh configured IDRs. When the controller owns the screen and no interruption
-  is active, allow one screen-only teardown/SETUP per session; preserve AA and audio.
-  Verify the receiver actually displays the fresh reference. A repeated failure escalates
-  to session recovery. Duplicate self-borrow returns the current state, never steals
+- [ ] **Parked, receiver resync** Stall screen transport, close just its TCP socket,
+  or provoke repeated ForceKeyFrame after fresh configured IDRs. When control remains
+  healthy, the controller owns the screen and no interruption is active, allow a bounded
+  screen-only teardown/SETUP; preserve AA and audio. A second failure before sustained
+  transport progress escalates to session recovery; authentication or control/event
+  failure still ends the projection. Verify the receiver actually displays the fresh
+  reference. Duplicate self-borrow returns the current state, never steals
   the screen. Explicit Reconnect first reclaims the projection if resources permit,
   then reopens only the screen stream with bounded TEARDOWN, SETUP and configured IDR
   waits. A resource takeover during recovery suspends it until resources return,
   preserving AA and audio. A failure or a second explicit Reconnect within 30 s
   of local recovery escalates to full session rejoin only when resources permit. Check the
-  picture directly: local enqueue success is not presentation acknowledgement.
-  Disconnect cancels an old request. Full rejoin waits for bounded TEARDOWN before Wi-Fi release.
-  Hold back an RTSP /feedback reply and verify screen teardown and setup remain
-  responsive; only one advisory feedback request is outstanding, with a 2 s timeout.
+  picture directly: local enqueue, fully kernel-written frames and TCP acknowledgement
+  are distinct evidence; none acknowledges presentation. Disconnect cancels an old
+  request. Full rejoin waits for bounded TEARDOWN before Wi-Fi release.
+  Hold back an RTSP /feedback reply, or a screen SETUP/TEARDOWN response pending an
+  accessory command ACK, and verify command dispatch remains responsive. Only one
+  advisory feedback request is outstanding, with a 2 s timeout.
   A timed-out advisory request still waiting to be serialized is discarded; control and
   fire-and-forget requests retain their ordering.
 - [x] Screen ownership assertions are single-flight with a three-second deadline;
@@ -943,8 +951,10 @@ The process restart check does not exercise a phone reboot.
   complete the join. If primary proof is unavailable, use the bounded existing
   local-only fallback; no direct reconnect solely on a scan abort. A 15 s Wi-Fi
   health sample shows network handle, bound state, signal, frequency, link speed
-  and display interactive state; API 34+ low-latency locks do not guarantee
-  screen-off radio power-save suppression. [WifiCandidateTest]
+  and display interactive state; elapsed realtime and acquired Wi-Fi lock count
+  correlate samples without treating a held lock as effective low latency.
+  API 34+ low-latency locks do not guarantee screen-off radio power-save
+  suppression. [WifiCandidateTest]
 - [x] HID reports reconcile sustained desired and FIFO-admitted keys across
   devices; a dropped release retries when capacity returns, even if no more
   reports arrive. Rotary and pad pulses are atomic per report and not replayed.
@@ -955,8 +965,15 @@ The process restart check does not exercise a phone reboot.
   units or proof of displayed pixels. Audio diagnostics report per-stream
   feedback sample-rate extrema and local RTP packets prepared/submitted/dropped;
   do not infer receiver delivery or change audio resampling. [AaVideoUnitTest]
-- [ ] **Parked, diagnostics acceptance** Compare physical display on/off and the
-  AA picture input, submission and output counters. Switch screen ownership away
+- [x] Display diagnostics distinguish physical default-display ON, OFF, DOZE and
+  suspended states, including unavailable states. Each sample and transition has
+  elapsed realtime, session, encoder generation and attachment; listeners retire
+  with their stream. No system flags or screen-on settings are changed.
+  [DisplayPowerDiagnosticsTest]
+- [ ] **Parked, diagnostics acceptance** Compare physical display ON with the app
+  foreground/background, DOZE/AOD and true OFF. Repeat with the same content,
+  charging, temperature and network location. Compare AA picture input, submission
+  and output counters, Wi-Fi actual lock mode and transport progress. Switch screen ownership away
   and back while music is playing, verifying actual visible recovery and no
   unwanted seizure. Compare screen TCP progress and Wi-Fi health for the same
   session. A controller key/pad return must not remain held; verify native
@@ -1001,10 +1018,12 @@ The process restart check does not exercise a phone reboot.
 [AaVideoUnitTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/AaVideoUnitTest.kt
 [VideoStageStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/VideoStageStatsTest.kt
 [Pcm16WindowStatsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/Pcm16WindowStatsTest.kt
-[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/d5f896ed7ff08ab341196c7303df76612cc1291f/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
+[FeedbackDiagnostics tests]: https://github.com/idkwhodatis/CatPlay/blob/f17fa2fffd8772d5ad4bc3945215d9eabb094c00/carplay/catplay_carplay/src/carplay_tx/transmitter_impl.rs
 [logcat tests]: ../slipstream-android/src/logcat.rs
 [WifiCandidateTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/WifiCandidateTest.kt
 [airplay tests]: ../libslipstream/src/airplay.rs
 [HID tests]: ../libslipstream/src/hid.rs
 
 [EncoderTeardownTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/EncoderTeardownTest.kt
+
+[DisplayPowerDiagnosticsTest]: ../slipstream-android/app/unit-test/io/github/cfraz89/slipstream/DisplayPowerDiagnosticsTest.kt

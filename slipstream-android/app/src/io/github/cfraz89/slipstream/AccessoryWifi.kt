@@ -390,7 +390,8 @@ class AccessoryWifi(
                 val info = connectivity.getNetworkCapabilities(on.network)?.transportInfo as? WifiInfo
                 Log.i(TAG, "WiFi health network=${on.network.networkHandle} bound=${connectivity.boundNetworkForProcess == on.network} " +
                     "rssi=${info?.rssi} frequency=${info?.frequency} linkMbps=${info?.linkSpeed} " +
-                    "interactive=${power.isInteractive} api=${Build.VERSION.SDK_INT}")
+                    "interactive=${power.isInteractive} api=${Build.VERSION.SDK_INT} elapsedRealtimeMs=${SystemClock.elapsedRealtime()} " +
+                    "wifiLocksHeld=${locks.count { it.isHeld }}/${locks.size} wifiLowLatencyEffective=unknown")
                 handler.postDelayed(this, HEALTH_INTERVAL_MS)
             }
         }.also { handler.post(it) }

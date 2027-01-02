@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -22,11 +22,11 @@ use catplay_carplay::msg::{
     SiriAction, StreamType,
 };
 use catplay_carplay::rtsp_frame::{HttpStatus, RtspResult};
-use catplay_carplay::screen::tx::{ScreenTransmitError, ScreenTransmitSink};
+use catplay_carplay::screen::tx::{ScreenTransmitError, ScreenTransmitSink, ScreenTransportProgress};
 use catplay_carplay::video::{
     AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts, VideoView,
 };
-use catplay_hap::{HomekitStorageFile, HomekitStorageRef};
+use crate::homekit_storage::HomekitSlot;
 use eyre::{eyre, Result};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
@@ -212,22 +212,13 @@ impl AirPlayConnection {
     }
 }
 
-/// Unset, each connection gets a throwaway identity.
-static HOMEKIT: OnceLock<HomekitStorageRef> = OnceLock::new();
+static HOMEKIT: HomekitSlot = HomekitSlot::new();
 
-/// Corrupt storage costs one re-pair; catplay starts a fresh identity.
 pub fn init_homekit_storage(path: &Path) -> Result<()> {
     let path = path
         .to_str()
         .ok_or_else(|| eyre!("HomeKit storage path {path:?} is not UTF-8"))?;
-    let storage = HomekitStorageFile::file(path).map_err(|e| eyre!("{e:?}"))?;
-    tracing::info!(
-        "HomeKit identity {} from {path} ({} accessory pairing(s) known)",
-        storage.device_id(),
-        storage.paired_ids().len()
-    );
-    let _ = HOMEKIT.set(storage);
-    Ok(())
+    HOMEKIT.init(path)
 }
 
 /// Pairing refusals require intervention. Timeouts and socket loss remain retryable.
@@ -271,15 +262,15 @@ pub async fn connect_airplay(
     device_id: String,
     mac_address: String,
 ) -> Result<AirPlayConnection> {
-    let homekit = HOMEKIT
-        .get()
-        .cloned()
-        .unwrap_or_else(HomekitStorageFile::memory);
+    let homekit = HOMEKIT.storage()?;
 
-    let remote_homekit_id = remote_homekit_id.filter(|id| homekit.find_paired_by_id(id).is_some());
-    match remote_homekit_id {
-        Some(id) => tracing::info!("Known HomeKit accessory {id}; expecting pair-verify"),
-        None => tracing::info!("Unknown HomeKit accessory; expecting a full pair-setup"),
+    // Discovery identity and cached trust are different facts. Even a new
+    // pairing must verify the UUID the accessory advertised.
+    let pair_verify_first = remote_homekit_id.is_some_and(|id| homekit.find_paired_by_id(&id).is_some());
+    if pair_verify_first {
+        tracing::info!(?remote_homekit_id, "Known HomeKit accessory; expecting pair-verify");
+    } else {
+        tracing::info!(?remote_homekit_id, "Unknown HomeKit accessory; starting setup without cached pairing");
     }
 
     let bluetooth_id = device_id.clone();
@@ -290,7 +281,7 @@ pub async fn connect_airplay(
         remote_homekit_id,
         device_id,
         mac_address,
-        pair_verify_first: remote_homekit_id.is_some(),
+        pair_verify_first,
     };
 
     let tx = AirPlayTransmitterProxy::connect(bootstrap).await?;
@@ -483,15 +474,17 @@ impl PeriodicRefresh {
     const INTERVAL: Duration = Duration::from_secs(15);
     const RETRY: Duration = Duration::from_secs(3);
     const MAX_ATTEMPTS: u8 = 2;
+    const REARM: Duration = Duration::from_secs(60);
 
     fn due(&self, now: Duration, active: bool, queued: usize) -> bool {
         active && queued <= 1
             && now.saturating_sub(self.last_configured) >= Self::INTERVAL
-            && self.attempts < Self::MAX_ATTEMPTS
+            && (self.attempts < Self::MAX_ATTEMPTS || self.attempted.is_some_and(|last| now.saturating_sub(last) >= Self::REARM))
             && self.attempted.is_none_or(|last| now.saturating_sub(last) >= Self::RETRY)
     }
 
     fn attempted(&mut self, now: Duration) {
+        if self.attempts >= Self::MAX_ATTEMPTS { self.attempts = 0; }
         self.attempted = Some(now);
         self.attempts += 1;
     }
@@ -500,11 +493,7 @@ impl PeriodicRefresh {
         *self = Self { last_configured: now, ..Self::default() };
     }
 
-    // Even an overlapping remote request may be satisfied by the periodic IDR.
-    // Conservatively do not use that admission as evidence of receiver rejection.
-    fn outstanding(&self) -> bool {
-        self.attempted.is_some()
-    }
+
 }
 
 /// Attribute only configured admissions requested by the receiver, not a
@@ -514,6 +503,8 @@ struct RemoteRefresh {
     pending: bool,
     inflight_since: Option<Duration>,
     last_configured: u64,
+    candidates: std::collections::VecDeque<(u64, std::time::Instant)>,
+    acknowledged_at: Option<std::time::Instant>,
 }
 
 impl RemoteRefresh {
@@ -537,12 +528,25 @@ impl RemoteRefresh {
         self.inflight_since.is_some()
     }
 
-    fn configured(&mut self, frame: u64, periodic: bool, synced: bool) {
+    fn configured(&mut self, frame: u64, pts: std::time::Instant, periodic: bool, synced: bool) {
         if self.inflight_since.is_some() && !periodic && synced {
-            self.last_configured = frame;
+            if self.candidates.len() == 32 { self.candidates.pop_front(); }
+            self.candidates.push_back((frame, pts));
         }
         self.pending = false;
         self.inflight_since = None;
+    }
+
+    fn observe(&mut self, evidence: ScreenTransportProgress) {
+        if evidence.terminal { return; }
+        let Some(acked) = evidence.last_acked_idr_pts else { return };
+        while self.candidates.front().is_some_and(|(_, pts)| *pts <= acked) {
+            let (frame, _) = self.candidates.pop_front().unwrap();
+            // Cumulative ACK of a later configured IDR covers all earlier
+            // accepted frames in this FIFO and transport generation.
+            self.last_configured = frame;
+            self.acknowledged_at = evidence.sampled_at;
+        }
     }
 }
 
@@ -572,6 +576,7 @@ impl ReceiverSync {
 #[derive(Debug)]
 enum ScreenFault {
     Stalled,
+    Socket,
     ReceiverSync,
     Manual { id: i64 },
     ManualFallback { id: i64 },
@@ -581,6 +586,7 @@ impl std::fmt::Display for ScreenFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Stalled => "Screen transmit stalled",
+            Self::Socket => "Screen TCP transport disconnected",
             Self::ReceiverSync => "Receiver repeatedly requests keyframes",
             Self::Manual { .. } | Self::ManualFallback { .. } => "Manual screen recovery failed",
         })
@@ -736,19 +742,69 @@ impl VideoHealth {
     }
 }
 
-async fn next_video(
-    rx: &mut mpsc::Receiver<EncodedFrame>,
-    deadline: tokio::time::Instant,
-    keyframes: &mpsc::Sender<()>,
-) -> Result<Option<EncodedFrame>> {
-    let probe = deadline - Duration::from_secs(4);
-    if tokio::time::Instant::now() < probe {
-        if let Ok(frame) = tokio::time::timeout_at(probe, rx.recv()).await {
-            return Ok(frame);
+/// A fresh full-frame transport marker, not producer activity or queue admission.
+/// Once ACK telemetry exists, kernel-only movement cannot reset the peer watchdog.
+#[derive(Default)]
+struct TransportHealth {
+    kernel: u64,
+    acked: Option<u64>,
+}
+
+impl TransportHealth {
+    fn advanced(&mut self, sample: ScreenTransportProgress) -> bool {
+        if sample.terminal { return false; }
+        let kernel_advanced = sample.kernel_complete_frames > self.kernel;
+        self.kernel = self.kernel.max(sample.kernel_complete_frames);
+        match sample.acked_frames {
+            Some(acked) => {
+                let advanced = acked > self.acked.unwrap_or(0);
+                self.acked = Some(self.acked.unwrap_or(0).max(acked));
+                advanced
+            }
+            None => self.acked.is_none() && kernel_advanced,
         }
-        let _ = keyframes.try_send(());
     }
-    tokio::time::timeout_at(deadline, rx.recv()).await.map_err(|_| ScreenFault::Stalled.into())
+}
+
+#[derive(Default)]
+struct ScreenRecoveryBudget {
+    consumed: bool,
+    healthy_since: Option<std::time::Instant>,
+}
+
+impl ScreenRecoveryBudget {
+    fn observe(&mut self, now: std::time::Instant, healthy: bool) {
+        if !healthy { self.healthy_since = None; return; }
+        let since = *self.healthy_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= Duration::from_secs(30) {
+            self.consumed = false;
+        }
+    }
+    fn consume(&mut self) { self.consumed = true; self.healthy_since = None; }
+}
+
+fn check_screen_watchdog(now: std::time::Instant, last_progress: std::time::Instant, active: bool, eligible: bool, probe_sent: &mut bool) -> Result<bool, ScreenFault> {
+    if !active || !eligible { return Ok(false); }
+    let elapsed = now.saturating_duration_since(last_progress);
+    if elapsed >= STALL { return Err(ScreenFault::Stalled); }
+    if eligible && elapsed >= Duration::from_secs(2) && !*probe_sent {
+        *probe_sent = true;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Ownership transitions and ineligible intervals re-anchor the active
+/// screen watchdog even without a new video frame.
+fn rebase_screen_watchdog(now: std::time::Instant, last_progress: &mut std::time::Instant, probe_sent: &mut bool, changed: bool, eligible: bool) {
+    if changed || !eligible {
+        *last_progress = now;
+        *probe_sent = false;
+    }
+}
+
+fn manual_idr_ready(closed: bool, evidence: ScreenTransportProgress, ack_supported: bool, pts: std::time::Instant) -> bool {
+    !closed && !evidence.terminal && (if ack_supported || evidence.acked_frames.is_some() { evidence.last_acked_idr_pts } else { evidence.last_kernel_idr_pts }).is_some_and(|written| written >= pts)
 }
 
 pub async fn run_video_stream(
@@ -908,17 +964,25 @@ async fn project(
         )))
     });
 
-    let mut restarted = false;
+    let mut recovery_budget = ScreenRecoveryBudget::default();
     let mut report_reopened: Option<(i64, tokio::time::Instant)> = None;
     let mut video_ownership = *ownership_rx.borrow();
     // A screen-only reopen has its own configured-IDR request. Retain the
     // most recent content-tag request across it, rather than reissuing forever.
     let mut content_refresh = ContentRefresh::default();
+    let mut last_pts = None;
     loop {
         let result = async {
             let mut health = VideoHealth::default();
             let clock = std::time::Instant::now();
             let mut last_progress = clock;
+            let mut transport = TransportHealth::default();
+            transport.advanced(screen_guard.transport_progress());
+            let mut probe_sent = false;
+            let mut manual_idr = None;
+            let mut epoch_idr = None;
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut refresh = Refresh::default();
             let mut forced = 0u64;
             let mut dropped_full: u64 = 0;
@@ -931,7 +995,6 @@ async fn project(
             // into the past, which accessories reject, or too far ahead.
             let fps = if max_fps == 0 { 30 } else { max_fps };
             let frame_dur = Duration::from_nanos(1_000_000_000 / fps as u64);
-            let mut last_pts = None;
             let mut min_lead = Duration::MAX;
 
             let mut pending = first_frame.take();
@@ -939,20 +1002,103 @@ async fn project(
             let mut remote = RemoteRefresh::default();
             let mut periodic = PeriodicRefresh::default();
             let mut content_inflight = false;
+            let mut periodic_inflight = false;
+            let mut last_wire_idr = None;
+            let mut was_eligible = video_ownership.controller
+                && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow());
             loop {
                 if report_reopened.is_some_and(|(id, _)| reopen_state.borrow().map(|r| r.id) != Some(id)) {
                     report_reopened = None;
+                    manual_idr = None;
                 }
-                if let Some((id, _)) = report_reopened
-                    && await_screen_resources(&mut modes_rx, &mut recovery_settings, &mut video_rx).await?
-                {
-                    report_reopened = Some((id, tokio::time::Instant::now() + STALL));
-                    last_progress = std::time::Instant::now();
+                if screen_guard.is_closed() {
+                    return Err(if screen_guard.recoverable_socket_failure() { ScreenFault::Socket.into() } else { eyre!("Screen socket closed by accessory") });
+                }
+                let now = std::time::Instant::now();
+                let evidence = screen_guard.transport_progress();
+                let current_owner = *ownership_rx.borrow();
+                let eligible = current_owner.controller
+                    && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow());
+                let owner_changed = current_owner != video_ownership;
+                let eligibility_changed = eligible != was_eligible;
+                was_eligible = eligible;
+                rebase_screen_watchdog(now, &mut last_progress, &mut probe_sent, owner_changed || eligibility_changed, eligible);
+                if owner_changed {
+                    video_ownership = current_owner;
+                    refresh.pending = false;
+                    receiver_sync = ReceiverSync::default();
+                    remote = RemoteRefresh::default();
+                    manual_idr = None;
+                    epoch_idr = None;
                     health.lose_reference();
+                    transport.advanced(evidence);
+                    recovery_budget.observe(now, false);
+                    content_inflight = false;
+                    periodic_inflight = false;
+                    last_wire_idr = if transport.acked.is_some() { evidence.last_acked_idr_pts } else { evidence.last_kernel_idr_pts };
+                    periodic.configured(clock.elapsed());
+                    if current_owner.controller {
+                        pending = None;
+                        for _ in 0..4 {
+                            if video_rx.try_recv().is_err() { break; }
+                        }
+                        refresh.pending = true;
+                        let _ = keyframe_tx.try_send(());
+                    }
+                }
+                if let Some((id, _)) = report_reopened && (!eligible || owner_changed || eligibility_changed) {
+                    report_reopened = Some((id, tokio::time::Instant::now() + STALL));
+                    health.lose_reference();
+                    manual_idr = None;
+                    epoch_idr = None;
                     pending = None;
+                    refresh.pending = true;
+                }
+                let advanced = transport.advanced(evidence);
+                let wire_idr = if transport.acked.is_some() { evidence.last_acked_idr_pts } else { evidence.last_kernel_idr_pts };
+                // Monotonic PTS fences old-epoch queued pictures; no old ACK can
+                // establish the new epoch’s reference chain.
+                let epoch_ready = epoch_idr.is_some_and(|pts| wire_idr.is_some_and(|written| written >= pts));
+                if !evidence.terminal && eligible && epoch_ready && wire_idr > last_wire_idr {
+                    periodic.configured(clock.elapsed());
+                    last_wire_idr = wire_idr;
+                }
+                let gap = now.saturating_duration_since(last_progress) >= Duration::from_secs(2);
+                if evidence.terminal || !eligible || gap || !health.synced || !epoch_ready {
+                    recovery_budget.observe(now, false);
+                    health.since = None;
+                }
+                if advanced {
+                    last_progress = now;
+                    probe_sent = false;
+                    if eligible && health.synced && epoch_ready {
+                        recovery_budget.observe(now, true);
+                        if let Some(stable) = health.accepted(clock.elapsed()) && let Some(report) = &relay_progress {
+                            report(stable);
+                        }
+                    }
+                }
+                if let Some((id, epoch, pts)) = manual_idr && eligible && current_owner.epoch == epoch
+                    && report_reopened.is_some_and(|(pending, _)| pending == id)
+                    && manual_idr_ready(screen_guard.is_closed(), screen_guard.transport_progress(), transport.acked.is_some(), pts)
+                    && *ownership_rx.borrow() == current_owner
+                    && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
+                    && reopen_state.borrow().map(|r| r.id) == Some(id)
+                {
+                    if let Some(report) = &screen_reopened { report(id, ScreenReopenOutcome::LocalReady); }
+                    report_reopened = None;
+                    manual_idr = None;
+                }
+                if screen_guard.is_closed() {
+                    return Err(if screen_guard.recoverable_socket_failure() { ScreenFault::Socket.into() } else { eyre!("Screen socket closed by accessory") });
+                }
+                if check_screen_watchdog(now, last_progress, relay_progress.is_some(), eligible, &mut probe_sent)? {
                     let _ = keyframe_tx.try_send(());
                 }
-                let deadline = tokio::time::Instant::from_std(last_progress + STALL);
+                if let Some((id, limit)) = report_reopened && tokio::time::Instant::now() >= limit {
+                    return Err(ScreenFault::ManualFallback { id }.into());
+                }
+                let deadline = tokio::time::Instant::from_std(if relay_progress.is_some() { last_progress } else { now } + STALL);
                 let deadline = report_reopened.map_or(deadline, |(_, limit)| deadline.min(limit));
                 let next = tokio::select! {
                     biased;
@@ -970,11 +1116,11 @@ async fn project(
                     }
                     frame = async {
                         match pending.take() {
-                            Some(frame) => Ok(Some(frame)),
-                            None if relay_progress.is_some() => next_video(&mut video_rx, deadline, &keyframe_tx).await,
-                            None => Ok(video_rx.recv().await),
+                            Some(frame) => Some(frame),
+                            None => video_rx.recv().await,
                         }
-                    } => frame?,
+                    } => frame,
+                    _ = tick.tick() => continue,
                 };
                 let Some(encoded) = next else { break };
                 let data_len = encoded.data.len();
@@ -987,44 +1133,34 @@ async fn project(
                     return Err(ScreenFault::ManualFallback { id }.into());
                 }
                 if screen_guard.is_closed() {
-                    return Err(eyre!("Screen socket closed by accessory"));
+                    return Err(if screen_guard.recoverable_socket_failure() { ScreenFault::Socket.into() } else { eyre!("Screen socket closed by accessory") });
                 }
-                if now.duration_since(last_progress) >= STALL {
-                    return Err(ScreenFault::Stalled.into());
-                }
+                // If ownership changes while waiting for a frame, return to
+                // the top-of-loop fence before consuming any refresh signals.
+                if *ownership_rx.borrow() != video_ownership { continue; }
+                if report_reopened.is_some() && !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) { continue; }
                 let queued = screen_guard.queue_len();
                 // Consume the latest signals before taking the ownership snapshot.
                 // If ownership changes concurrently, a future-epoch signal must
                 // not be consumed against an earlier snapshot.
                 let local_epoch = take_refresh_epoch(&mut refresh_rx);
-                let remote_epoch = take_refresh_epoch(&mut force_rx);
+                let remote_signal = take_remote_refresh(&mut force_rx);
                 let ownership = *ownership_rx.borrow();
-                let remote_requested = remote_epoch == Some(ownership.epoch);
-                let returned = ownership != video_ownership && ownership.controller;
+                let remote_requested = remote_signal.is_some_and(|signal| signal.epoch == ownership.epoch);
                 if ownership != video_ownership {
-                    video_ownership = ownership;
-                    refresh.pending = false;
-                    receiver_sync = ReceiverSync::default();
-                    remote = RemoteRefresh::default();
-                    content_inflight = false;
-                    periodic.configured(clock.elapsed());
-                    if returned {
-                        // Discard buffered pictures from the previous ownership epoch; a
-                        // new reference will be requested through the common refresh budget.
-                        health.lose_reference();
-                        for _ in 0..4 {
-                            if video_rx.try_recv().is_err() { break; }
-                        }
-                        refresh.pending = true;
-                    }
+                    // A concurrent transition coalesced with refresh signals.
+                    // The top-of-loop return path requests a fresh reference.
+                    continue;
                 }
+                remote.observe(screen_guard.transport_progress());
                 let requested = (ownership.controller && local_epoch == Some(ownership.epoch)) || remote_requested;
                 if remote_requested {
                     if relay_progress.is_some() && ownership.controller
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
                     {
                         remote.requested();
-                        if receiver_sync.requested(clock.elapsed(), remote.last_configured) {
+                        if remote_signal.is_some_and(|signal| remote.acknowledged_at.is_some_and(|at| signal.at >= at))
+                            && receiver_sync.requested(clock.elapsed(), remote.last_configured) {
                             return Err(ScreenFault::ReceiverSync.into());
                         }
                     } else {
@@ -1032,12 +1168,14 @@ async fn project(
                         remote = RemoteRefresh::default();
                     }
                 }
-                let gap = now.duration_since(last_progress) >= Duration::from_secs(2);
+                let gap = relay_progress.is_some() && now.duration_since(last_progress) >= Duration::from_secs(2);
                 if health.synced && (gap || queued >= 3) {
                     tracing::warn!(queued, gap, "Screen reference lost");
                     health.lose_reference();
+                    epoch_idr = None;
+                    manual_idr = None;
                 }
-                let send = !returned && can_send(queued, health.synced, configured);
+                let send = can_send(queued, health.synced, configured);
                 refresh.pending |= requested || !send;
                 let elapsed = clock.elapsed();
                 let remote_awaiting = remote.awaiting(elapsed);
@@ -1046,7 +1184,7 @@ async fn project(
                 let content_tag = content_refresh.pending(*aa_content.borrow(), ownership.controller);
                 let explicit_pending = refresh.pending;
                 let periodic_due = !explicit_pending && content_tag.is_none() && !remote_awaiting && health.synced
-                    && periodic.due(elapsed, auto_kit && ownership.controller
+                    && periodic.due(elapsed, !gap && (epoch_ready || relay_progress.is_none()) && auto_kit && ownership.controller
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()), queued);
                 if !(send && configured) && refresh.due(elapsed, queued, periodic_due || content_tag.is_some()) {
                     if periodic_due {
@@ -1066,6 +1204,7 @@ async fn project(
                             tracing::info!(?tag, epoch = ownership.epoch, "AA content configured IDR requested");
                         }
                         if periodic_due {
+                            periodic_inflight = true;
                             tracing::info!(epoch = ownership.epoch, "Periodic configured IDR requested");
                         } else {
                             remote.sent(elapsed);
@@ -1109,26 +1248,28 @@ async fn project(
                     .await.map_err(|_| ScreenFault::Stalled)?;
                 if let Err((err, _)) = pushed {
                     if matches!(err, ScreenTransmitError::Closed) {
-                        return Err(eyre!("Screen socket closed by accessory"));
+                        return Err(if screen_guard.recoverable_socket_failure() { ScreenFault::Socket.into() } else { eyre!("Screen socket closed by accessory") });
                     }
                     if health.synced {
                         tracing::warn!("Screen frame rejected: {err}");
                     }
                     refresh.pending = true;
                     health.lose_reference();
+                    epoch_idr = None;
+                    manual_idr = None;
                 } else {
-                    last_progress = std::time::Instant::now();
                     last_pts = Some(pts_instant);
-                    min_lead = min_lead.min(pts_instant.saturating_duration_since(last_progress));
+                    min_lead = min_lead.min(pts_instant.saturating_duration_since(now));
                     frames_sent += 1;
                     // push_frame can yield during an ownership flip. This is a
                     // local queue admission, not evidence about the next epoch.
                     let same_epoch = *ownership_rx.borrow() == ownership;
                     if configured && same_epoch {
+                        epoch_idr.get_or_insert(pts_instant);
                         remote.awaiting(clock.elapsed());
-                        remote.configured(frames_sent, periodic.outstanding() || content_inflight, health.synced);
+                        remote.configured(frames_sent, pts_instant, periodic_inflight || content_inflight, health.synced);
+                        periodic_inflight = false;
                         content_inflight = false;
-                        periodic.configured(clock.elapsed());
                         refresh.pending = false;
                         tracing::info!(frames_sent, queued, "Configured keyframe queued");
                     }
@@ -1136,16 +1277,9 @@ async fn project(
                         && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow())
                         && reopen_state.borrow().map(|r| r.id) == Some(id)
                     {
-                        if let Some(report) = &screen_reopened {
-                            report(id, ScreenReopenOutcome::LocalReady);
-                        }
-                        report_reopened = None;
+                        manual_idr.get_or_insert((id, ownership.epoch, pts_instant));
                     }
-                    if same_epoch && let Some(stable) = health.accepted(clock.elapsed())
-                        && let Some(report) = &relay_progress
-                    {
-                        report(stable);
-                    }
+                    if same_epoch && configured { health.synced = true; }
                 }
 
                 let elapsed = last_heartbeat.elapsed();
@@ -1220,12 +1354,12 @@ async fn project(
             let _ = keyframe_tx.try_send(());
             continue;
         }
-        let recoverable = fault.is_some() && (manual.is_some() || !restarted)
+        let recoverable = fault.is_some() && (manual.is_some() || !recovery_budget.consumed)
             && relay_progress.is_some() && permitted;
         if !recoverable {
             return Err(error);
         }
-        restarted = true;
+        recovery_budget.consume();
         tracing::warn!(?error, manual = manual.is_some(), "Restarting screen stream within the projection");
         drop(screen_guard);
         let mut retried_after_decline = false;
@@ -1273,6 +1407,7 @@ async fn project(
             report_reopened = Some((id, tokio::time::Instant::now() + STALL));
         }
         screen_guard = guard;
+        last_pts = None;
         first_frame = Some(frame);
         tracing::info!("Screen stream re-established with fresh codec configuration");
     }
@@ -1489,9 +1624,16 @@ fn take_refresh_epoch(rx: &mut watch::Receiver<Option<u64>>) -> Option<u64> {
     if rx.has_changed().unwrap_or(false) { *rx.borrow_and_update() } else { None }
 }
 
-fn request_remote_refresh(tx: &watch::Sender<Option<u64>>, ownership: ScreenOwnership) {
+#[derive(Clone, Copy, Debug)]
+struct RemoteRefreshSignal { epoch: u64, at: std::time::Instant }
+
+fn take_remote_refresh(rx: &mut watch::Receiver<Option<RemoteRefreshSignal>>) -> Option<RemoteRefreshSignal> {
+    if rx.has_changed().unwrap_or(false) { *rx.borrow_and_update() } else { None }
+}
+
+fn request_remote_refresh(tx: &watch::Sender<Option<RemoteRefreshSignal>>, ownership: ScreenOwnership) {
     // Latest demand wins, even if the video consumer was paused during a takeover.
-    tx.send_replace(Some(ownership.epoch));
+    tx.send_replace(Some(RemoteRefreshSignal { epoch: ownership.epoch, at: std::time::Instant::now() }));
 }
 
 fn refresh_projection(
@@ -1750,7 +1892,7 @@ struct AccessoryInputs {
     settings: watch::Receiver<BridgeSettings>,
     resync: Arc<tokio::sync::Notify>,
     modes_tx: watch::Sender<ResourceController>,
-    force_tx: watch::Sender<Option<u64>>,
+    force_tx: watch::Sender<Option<RemoteRefreshSignal>>,
     ownership_tx: watch::Sender<ScreenOwnership>,
     reopen_screen: watch::Receiver<Option<ManualScreenRequest>>,
     restart_tx: mpsc::Sender<ScreenFault>,
@@ -2298,15 +2440,15 @@ mod tests {
         assert_eq!(video.accepted(Duration::from_secs(60)), None);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn silent_relay_probes_once_and_expires_without_another_frame() {
-        let (_tx, mut rx) = mpsc::channel(1);
-        let (request, mut requests) = mpsc::channel(2);
-        let deadline = tokio::time::Instant::now() + STALL;
-        assert!(next_video(&mut rx, deadline, &request).await.is_err());
-        assert_eq!(tokio::time::Instant::now(), deadline);
-        assert_eq!(requests.try_recv(), Ok(()));
-        assert!(requests.try_recv().is_err());
+    #[test]
+    fn silent_relay_probes_once_and_expires_without_another_frame() {
+        let now = std::time::Instant::now();
+        let mut probed = false;
+        assert!(!check_screen_watchdog(now + Duration::from_secs(1), now, true, true, &mut probed).unwrap());
+        assert!(check_screen_watchdog(now + Duration::from_secs(2), now, true, true, &mut probed).unwrap());
+        assert!(!check_screen_watchdog(now + Duration::from_secs(3), now, true, true, &mut probed).unwrap());
+        assert!(matches!(check_screen_watchdog(now + STALL, now, true, true, &mut probed), Err(ScreenFault::Stalled)));
+        assert!(!check_screen_watchdog(now + STALL, now, false, true, &mut probed).unwrap());
     }
 
     #[test]
@@ -2654,7 +2796,7 @@ mod tests {
         for frame in 1..=10 {
             remote.requested();
             remote.sent(Duration::ZERO);
-            remote.configured(frame, true, true);
+            remote.configured(frame, std::time::Instant::now(), true, true);
             assert_eq!(remote.last_configured, 0);
             assert!(!sync.requested(Duration::from_millis(frame * 500), remote.last_configured));
         }
@@ -2662,12 +2804,14 @@ mod tests {
         remote.sent(Duration::ZERO);
         // The first fresh reference after a return may answer an old queued
         // request; don't infer a rejected remote response from it.
-        remote.configured(11, false, false);
+        remote.configured(11, std::time::Instant::now(), false, false);
         assert_eq!(remote.last_configured, 0);
         for frame in 12..=19 {
             remote.requested();
             remote.sent(Duration::ZERO);
-            remote.configured(frame, false, true);
+            let pts = std::time::Instant::now();
+            remote.configured(frame, pts, false, true);
+            remote.observe(ScreenTransportProgress { last_acked_idr_pts: Some(pts), ..Default::default() });
             assert_eq!(sync.requested(Duration::from_millis(frame * 500), remote.last_configured), frame == 19);
         }
     }
@@ -2687,8 +2831,8 @@ mod tests {
         let returned = *observed.borrow();
         assert_eq!(returned.epoch, initial.epoch + 2);
         // A stale request is not demand in the returned epoch.
-        assert_ne!(take_refresh_epoch(&mut remote), Some(returned.epoch));
-        assert_eq!(take_refresh_epoch(&mut remote), None);
+        assert_ne!(take_remote_refresh(&mut remote).map(|signal| signal.epoch), Some(returned.epoch));
+        assert_eq!(take_remote_refresh(&mut remote).map(|signal| signal.epoch), None);
 
         // Pause the consumer again: the old request must not occupy the new
         // epoch's single slot. The separate ownership-return signal survives.
@@ -2702,11 +2846,11 @@ mod tests {
         request_remote_refresh(&force, current);
         request_remote_refresh(&force, current);
         let local_epoch = take_refresh_epoch(&mut local);
-        let remote_epoch = take_refresh_epoch(&mut remote);
+        let remote_epoch = take_remote_refresh(&mut remote).map(|signal| signal.epoch);
         let ownership = *observed.borrow();
         assert_eq!(local_epoch, Some(ownership.epoch));
         assert_eq!(remote_epoch, Some(ownership.epoch));
-        assert_eq!(take_refresh_epoch(&mut remote), None);
+        assert_eq!(take_remote_refresh(&mut remote).map(|signal| signal.epoch), None);
     }
 
     #[test]
@@ -2722,7 +2866,7 @@ mod tests {
         let now = t + RemoteRefresh::RESPONSE_WINDOW;
         assert!(!remote.awaiting(now));
         assert!(periodic.due(now, true, 0));
-        remote.configured(7, false, true);
+        remote.configured(7, std::time::Instant::now(), false, true);
         assert_eq!(remote.last_configured, 0);
         periodic.attempted(now);
         assert!(!periodic.due(now + Duration::from_secs(1), true, 0));
@@ -2730,9 +2874,118 @@ mod tests {
         remote.requested();
         remote.sent(now);
         assert!(remote.awaiting(now));
-        remote.configured(8, false, true);
+        let pts = std::time::Instant::now();
+        remote.configured(8, pts, false, true);
+        assert_eq!(remote.last_configured, 0);
+        remote.observe(ScreenTransportProgress { last_acked_idr_pts: Some(pts), ..Default::default() });
         assert_eq!(remote.last_configured, 8);
         assert!(!remote.awaiting(now));
+    }
+
+    #[test]
+    fn actual_transport_progress_distinguishes_fast_recovery_from_stalled_admission() {
+        let mut transport = TransportHealth::default();
+        let start = std::time::Instant::now();
+        let mut budget = ScreenRecoveryBudget::default();
+        budget.consume();
+        let baseline = ScreenTransportProgress { kernel_complete_frames: 10, acked_frames: Some(10), ..Default::default() };
+        assert!(transport.advanced(baseline));
+        // Fast 45ms configured recovery does not consume a reopen; sample records the real ACK.
+        assert!(transport.advanced(ScreenTransportProgress { kernel_complete_frames: 11, acked_frames: Some(11), ..baseline }));
+        budget.observe(start + Duration::from_millis(45), true);
+        // Encoder / queue may stay busy, but no increasing full-frame ACK is not healthy.
+        for frames in 12..50 {
+            assert!(!transport.advanced(ScreenTransportProgress { serialized_frames: frames, kernel_complete_frames: frames, acked_frames: Some(11), ..baseline }));
+        }
+        assert!(!transport.advanced(ScreenTransportProgress { kernel_complete_frames: 50, acked_frames: None, ..baseline }));
+        budget.observe(start + Duration::from_secs(6), false);
+        assert!(budget.consumed);
+        for second in 7..37 { budget.observe(start + Duration::from_secs(second), true); }
+        assert!(budget.consumed);
+        budget.observe(start + Duration::from_secs(37), true);
+        assert!(!budget.consumed);
+        // No ACK support is explicit unknown: kernel-completed frames are the available local evidence.
+        let mut local = TransportHealth::default();
+        assert!(local.advanced(ScreenTransportProgress { kernel_complete_frames: 1, ..Default::default() }));
+        assert!(!local.advanced(ScreenTransportProgress { serialized_frames: 2, kernel_complete_frames: 1, ..Default::default() }));
+    }
+
+    #[test]
+    fn receiver_rejection_needs_ack_of_exact_configured_candidate() {
+        let pts = std::time::Instant::now();
+        let mut remote = RemoteRefresh::default();
+        let mut sync = ReceiverSync::default();
+        for n in 1..=29 {
+            let stamp = pts + Duration::from_millis(n * 45);
+            remote.requested();
+            remote.sent(Duration::from_millis(n * 45));
+            remote.configured(n, stamp, false, true);
+            remote.observe(ScreenTransportProgress { last_kernel_idr_pts: Some(stamp), last_acked_idr_pts: Some(pts), ..Default::default() });
+            assert!(!sync.requested(Duration::from_millis(n * 45), remote.last_configured));
+        }
+        assert_eq!(remote.last_configured, 0);
+    }
+
+    #[test]
+    fn cumulative_ack_of_later_idr_confirms_prior_remote_candidate() {
+        let pts = std::time::Instant::now();
+        let mut remote = RemoteRefresh::default();
+        remote.requested();
+        remote.sent(Duration::ZERO);
+        remote.configured(1, pts, false, true);
+        let later = pts + Duration::from_millis(20);
+        remote.configured(2, later, true, true); // unrelated periodic IDR
+        let sampled_at = later + Duration::from_millis(5);
+        remote.observe(ScreenTransportProgress { last_acked_idr_pts: Some(later), sampled_at: Some(sampled_at), ..Default::default() });
+        assert_eq!(remote.last_configured, 1);
+        assert_eq!(remote.acknowledged_at, Some(sampled_at));
+        assert!(remote.candidates.is_empty());
+        // The timestamp gate excludes a request already sent before that ACK.
+        assert!(!remote.acknowledged_at.is_some_and(|at| pts >= at));
+        assert!(remote.acknowledged_at.is_some_and(|at| sampled_at >= at));
+    }
+
+    #[test]
+    fn final_ack_and_closed_socket_never_report_manual_ready() {
+        let pts = std::time::Instant::now();
+        let evidence = ScreenTransportProgress { last_acked_idr_pts: Some(pts), last_kernel_idr_pts: Some(pts), acked_frames: Some(1), kernel_complete_frames: 1, ..Default::default() };
+        assert!(manual_idr_ready(false, evidence, true, pts));
+        assert!(!manual_idr_ready(true, evidence, true, pts));
+        let final_evidence = ScreenTransportProgress { terminal: true, ..evidence };
+        assert!(!manual_idr_ready(false, final_evidence, true, pts));
+        assert!(!TransportHealth::default().advanced(final_evidence));
+        assert!(!manual_idr_ready(false, final_evidence, false, pts));
+    }
+
+    #[test]
+    fn no_frame_takeover_and_return_get_fresh_watchdog_window() {
+        let start = std::time::Instant::now();
+        let mut last = start;
+        let mut probe = true;
+        let borrowed = start + Duration::from_secs(5);
+        rebase_screen_watchdog(borrowed, &mut last, &mut probe, true, false);
+        assert!(!check_screen_watchdog(borrowed + STALL, last, true, false, &mut probe).unwrap());
+        // A return after the old deadline gets a full new window without
+        // requiring a frame to arrive or granting stable/progress credit.
+        let returned = borrowed + Duration::from_secs(20);
+        rebase_screen_watchdog(returned, &mut last, &mut probe, true, true);
+        assert_eq!(last, returned);
+        assert!(!check_screen_watchdog(returned, last, true, true, &mut probe).unwrap());
+        assert!(check_screen_watchdog(returned + Duration::from_secs(2), last, true, true, &mut probe).unwrap());
+        assert!(matches!(check_screen_watchdog(returned + STALL, last, true, true, &mut probe), Err(ScreenFault::Stalled)));
+    }
+
+    #[test]
+    fn periodic_rearms_slowly_after_attempt_budget() {
+        let mut refresh = PeriodicRefresh::default();
+        refresh.attempted(Duration::from_secs(15));
+        refresh.attempted(Duration::from_secs(18));
+        assert!(!refresh.due(Duration::from_secs(77), true, 0));
+        assert!(!refresh.due(Duration::from_secs(78), false, 0));
+        assert!(refresh.due(Duration::from_secs(78), true, 0));
+        refresh.attempted(Duration::from_secs(78));
+        assert!(!refresh.due(Duration::from_secs(79), true, 0));
+        assert!(refresh.due(Duration::from_secs(81), true, 0));
     }
 
     #[test]
@@ -2750,9 +3003,7 @@ mod tests {
             }
         }
         assert_eq!(requested, [Duration::from_secs(15), Duration::from_secs(18)]);
-        assert!(periodic.outstanding());
         periodic.configured(Duration::from_secs(60));
-        assert!(!periodic.outstanding());
         assert!(!periodic.due(Duration::from_secs(74), true, 0));
         assert!(periodic.due(Duration::from_secs(75), true, 0));
     }
