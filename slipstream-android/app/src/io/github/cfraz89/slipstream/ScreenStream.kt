@@ -19,7 +19,6 @@ import android.util.Log
 import io.github.cfraz89.slipstream.aa.AndroidAuto
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import android.view.Surface
@@ -294,8 +293,7 @@ class ScreenStream(
     private val cpuShare = ProcessCpuShare(Process.getElapsedCpuTime(), SystemClock.elapsedRealtime())
     private var backCue: Bitmap? = null
     private var selectCue: Bitmap? = null
-    private var sampled = 0
-    private var sample: FileOutputStream? = null
+    private val sample = StreamSample(SAMPLE_BUFFERS) { e -> Log.w(TAG, "No stream sample", e) }
 
     /** The display and the system bar share the view rectangle of the panel as [layout] splits it. */
     fun start(width: Int, height: Int, fps: Int, layout: Navbar.Layout, hevc: Boolean) {
@@ -372,15 +370,19 @@ class ScreenStream(
             val now = density(context)
             val target = newInputSurface() ?: return@reopen
             closeDisplay = DeviceDisplay.open(context, viewWidth, viewHeight, now, target)
-            if (closeDisplay != null) {
-                if (SlipstreamMode.isOn(context)) {
-                    val owner = checkNotNull(Shell.displayOwner)
-                    closeBars = DeviceDisplay.showHome(context, layout, owner)
-                }
-                val owner = Any()
-                touchOwner = owner
-                touches = touchFor(layout, owner)
+            if (closeDisplay == null) {
+                reopenFailed = true
+                Log.w(TAG, "No display producer attached; ending the session")
+                onError.run()
+                return@reopen
             }
+            if (SlipstreamMode.isOn(context)) {
+                val owner = checkNotNull(Shell.displayOwner)
+                closeBars = DeviceDisplay.showHome(context, layout, owner)
+            }
+            val owner = Any()
+            touchOwner = owner
+            touches = touchFor(layout, owner)
         }
         // Set before opening: Android Auto crops through it on connect.
         current = this
@@ -540,9 +542,17 @@ class ScreenStream(
         closeDisplay = null
         if (before == null && barDisplay == null && display == null) return null
         return ProducerClose {
-            before?.invoke()
-            cleanup("display bars") { barDisplay?.run() }
-            cleanup("display") { display?.run() }
+            try {
+                before?.invoke()
+                cleanup("display bars") { barDisplay?.run() }
+            } finally {
+                try {
+                    display?.run()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Display producer close failed; retaining lease", e)
+                    throw e
+                }
+            }
         }.also { closingDisplay = it }
     }
 
@@ -569,8 +579,9 @@ class ScreenStream(
         val previousClose = closingDisplay
         val producersClosed = if (previousClose == null) checkNotNull(retireDisplay(closeRelayBars)) else ProducerClose {
             closeRelayBars()
-            previousClose.await(null)
+            check(previousClose.await(null)) { "Display retirement failed" }
         }
+        sample.retire()
         val retirement = Thread({
             val retired = try {
                 EncoderTeardown(
@@ -598,7 +609,10 @@ class ScreenStream(
             }
             if (retired) {
                 // Forced disconnection may finish the codec before the producer's close returns.
-                producersClosed.await(null)
+                if (!producersClosed.await(null)) {
+                    Log.w(TAG, "Display retirement failed; preventing an overlapping producer")
+                    return@Thread
+                }
                 if (encoderLease.release(this)) {
                     DeviceDisplay.lease.releaseLive(this)
                     Log.i(TAG, "Video pipeline retired")
@@ -621,33 +635,25 @@ class ScreenStream(
 
     /** Saves the stream's start as a playable file beside the log, for debugging black screens. */
     private fun sample(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-        try {
-            var out = sample
-            if (out == null) {
-                val dir = context.getExternalFilesDir(null)
-                if (dir == null || !Logging.on(context)) {
-                    sampled = SAMPLE_BUFFERS
-                    return
-                }
-                val name = SAMPLE_PREFIX + SimpleDateFormat("HHmmss", Locale.ROOT).format(Date()) +
-                    if (codec?.name?.contains("hevc") == true) ".hevc" else ".h264"
-                val old = dir.listFiles { _, n -> n.startsWith(SAMPLE_PREFIX) }
-                if (old != null && old.size >= KEPT_SAMPLES) {
-                    old.sortBy { it.lastModified() }
-                    for (i in 0..old.size - KEPT_SAMPLES) old[i].delete()
-                }
-                out = FileOutputStream(File(dir, name))
-                sample = out
-            }
+        sample.append(open = ::openSample) {
             val bytes = ByteArray(info.size)
             buffer.position(info.offset)
             buffer.get(bytes)
-            out.write(bytes)
-            if (++sampled == SAMPLE_BUFFERS) out.close()
-        } catch (e: IOException) {
-            Log.w(TAG, "No stream sample", e)
-            sampled = SAMPLE_BUFFERS
+            bytes
         }
+    }
+
+    private fun openSample(): FileOutputStream? {
+        val dir = context.getExternalFilesDir(null)
+        if (dir == null || !Logging.on(context)) return null
+        val name = SAMPLE_PREFIX + SimpleDateFormat("HHmmss", Locale.ROOT).format(Date()) +
+            if (codec?.name?.contains("hevc") == true) ".hevc" else ".h264"
+        val old = dir.listFiles { _, n -> n.startsWith(SAMPLE_PREFIX) }
+        if (old != null && old.size >= KEPT_SAMPLES) {
+            old.sortBy { it.lastModified() }
+            for (i in 0..old.size - KEPT_SAMPLES) old[i].delete()
+        }
+        return FileOutputStream(File(dir, name))
     }
 
     private val callback = object : MediaCodec.Callback() {
@@ -669,7 +675,7 @@ class ScreenStream(
                     }
                     val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                     if (keyframe) Log.i(TAG, "Keyframe of ${info.size} bytes")
-                    if (info.size > 0 && sampled < SAMPLE_BUFFERS) {
+                    if (info.size > 0 && sample.active) {
                         c.getOutputBuffer(index)?.let { sample(it, info) }
                     }
                     if (info.size > 0 && !stopping.get() && c === codec) {

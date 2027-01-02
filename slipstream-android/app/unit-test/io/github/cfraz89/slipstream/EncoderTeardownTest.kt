@@ -146,4 +146,10 @@ class EncoderTeardownTest {
         assertTrue(task.cancel(false))
         assertThrows(CancellationException::class.java) { awaitRelayRequest(task, null) }
     }
+    @Test fun producerCloseExceptionIsNotSuccessfulRetirement() {
+        val close = ProducerClose { error("producer still attached") }
+        assertFalse(close.await(1000L))
+        assertFalse(close.await(null))
+    }
+
 }

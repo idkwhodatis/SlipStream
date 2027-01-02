@@ -69,6 +69,7 @@ class Bluetooth(
         private const val SPEAK_MS = 3_000L
         private const val CONNECT_MS = 12_000L
         private const val DROP_MS = 10_000L
+        private const val RENEWAL_MS = 30_000L
         /** Lets the device reconnect first, as it would on its own. */
         private const val SETTLE_MS = 2_000L
 
@@ -640,7 +641,12 @@ class Bluetooth(
         val wanted: () -> Boolean,
         val done: (Boolean) -> Unit,
     ) {
-        val permit = IapRenewalPermit()
+        val permit = IapRenewalPermit(SystemClock.elapsedRealtime() + RENEWAL_MS, SystemClock::elapsedRealtime)
+        private var finished = false
+        private val deadline = Runnable {
+            Log.w(TAG, "ACL renewal timed out for ${device.address}")
+            finish(false)
+        }
         private val stuck = Runnable {
             Log.w(TAG, "${device.address}'s link didn't drop")
             finish(false)
@@ -669,21 +675,27 @@ class Bluetooth(
 
         // The binding may block; the guard runs at dispatch, not before binding.
         // An OS disconnect admitted before accept cannot be recalled.
-        fun drop() = shell({ Shell.disconnectDevice(device.address) {
-            synchronized(channelLock) {
-                permit.admitDrop(ownerValid() && renewalAllowed(device))
+        fun drop() {
+            if (!handler.postDelayed(deadline, RENEWAL_MS)) {
+                finish(false)
+                return
             }
-        } }) { asked ->
-            when {
-                down -> {}
-                !asked -> finish(false)
-                !hasLink(device.address) -> dropped()
-                else -> handler.postDelayed(stuck, DROP_MS)
+            shell({ Shell.disconnectDevice(device.address) {
+                synchronized(channelLock) {
+                    permit.admitDrop(ownerValid() && renewalAllowed(device))
+                }
+            } }) { asked ->
+                when {
+                    down -> {}
+                    !asked -> finish(false)
+                    !hasLink(device.address) -> dropped()
+                    else -> handler.postDelayed(stuck, DROP_MS)
+                }
             }
         }
 
         fun dropped() {
-            if (down) return
+            if (finished || down) return
             down = true
             synchronized(channelLock) { permit.linkDropped() }
             handler.removeCallbacks(stuck)
@@ -692,6 +704,9 @@ class Bluetooth(
         }
 
         private fun finish(renewed: Boolean) {
+            if (finished) return
+            finished = true
+            handler.removeCallbacks(deadline)
             handler.removeCallbacks(stuck)
             handler.removeCallbacks(settle)
             val wasActive = synchronized(channelLock) {
@@ -707,7 +722,7 @@ class Bluetooth(
                 Log.w(TAG, "Renewing ${device.address} failed: ${e.message}")
                 false
             }
-            handler.post { then(answer) }
+            handler.post { if (!finished) then(answer) }
         }, "slipstream-renew").start()
     }
 

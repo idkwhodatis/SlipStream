@@ -379,4 +379,17 @@ class IapChannelTest {
         assertTrue(permit.admitRestore(allowed = true))
     }
 
+    @Test
+    fun renewalAdmissionExpiresEvenBeforeHandlerProcessesTimeout() {
+        var now = 0L
+        val lateDrop = IapRenewalPermit(30L) { now }
+        val lateRestore = IapRenewalPermit(30L) { now }
+        assertTrue(lateRestore.admitDrop(true))
+        lateRestore.linkDropped()
+        now = 30L
+        assertFalse(lateDrop.admitDrop(true))
+        assertFalse(lateRestore.admitRestore(true))
+        assertTrue(lateRestore.dropAdmitted)
+    }
+
 }

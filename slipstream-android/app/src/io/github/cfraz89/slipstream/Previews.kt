@@ -93,7 +93,16 @@ object PreviewDisplay {
 
     class Open(val close: Runnable, val touch: Touch, val valid: () -> Boolean)
 
-    private class Active(val token: DisplayLease.Preview, val close: Runnable, val onRevoked: () -> Unit)
+    private class Active(val token: DisplayLease.Preview, val close: Runnable, val onRevoked: () -> Unit) {
+        private var notified = false
+        fun revoke() {
+            close.run()
+            if (!notified) {
+                notified = true
+                onRevoked()
+            }
+        }
+    }
     /** Only on [worker]. */
     private var latest: Active? = null
 
@@ -102,10 +111,7 @@ object PreviewDisplay {
         // A still capture may be waiting for a frame on the same worker.
         DisplayStills.cancel()
         worker.execute {
-            latest?.takeIf { it.token === token }?.let {
-                it.close.run()
-                it.onRevoked()
-            }
+            latest?.takeIf { it.token === token }?.revoke()
         }
     }
 
@@ -115,47 +121,59 @@ object PreviewDisplay {
      */
     fun open(
         context: Context, out: Surface, width: Int, height: Int, scale: Int? = null,
-        replace: Boolean = true, onRevoked: () -> Unit = {},
+        replace: Boolean = true, onReleased: () -> Unit = {}, onRevoked: () -> Unit = {},
     ): Open? {
-        if (!replace && latest != null) return null
+        latest?.takeIf { it.token.retired.count == 0L }?.let { latest = null }
         latest?.let {
-            it.close.run()
-            it.onRevoked()
+            if (replace) it.revoke()
+            // A normal replacement can wait briefly; a stalled producer must not strand this worker.
+            if (!replace || !awaitSignal(it.token.retired, REPLACE_WAIT_MS)) {
+                onReleased()
+                return null
+            }
+            latest = null
         }
-        val token = DeviceDisplay.lease.beginPreview() ?: return null
+        val token = DeviceDisplay.lease.beginPreview() ?: run {
+            onReleased()
+            return null
+        }
         fun valid() = DeviceDisplay.lease.owns(token)
         var relay: Relay? = null
         var closeDisplay: Runnable? = null
         var bars: Runnable? = null
-        var closed = false
-        val close = Runnable {
-            if (!closed) {
-                DeviceDisplay.lease.revokePreview(token)
-                // Producers close before their surfaces: AA may still be submitting decoder frames.
+        val retirement = PreviewRetirement {
+            // Producers close before their surfaces: AA may still be submitting decoder frames.
+            try {
+                try { bars?.run() } catch (e: RuntimeException) {
+                    Log.w("slipstream", "Couldn't close preview bars", e)
+                } finally { bars = null }
+                closeDisplay?.run()
+                closeDisplay = null
+            } catch (e: RuntimeException) {
+                Log.w("slipstream", "Preview producer retirement failed; keeping its lease", e)
+            } finally {
                 try {
-                    try { bars?.run() } catch (e: RuntimeException) {
-                        Log.w("slipstream", "Couldn't close preview bars", e)
-                    } finally { bars = null }
-                    closeDisplay?.run()
-                    closeDisplay = null
+                    if (relay?.awaitStopped(null) != false) relay = null
                 } catch (e: RuntimeException) {
-                    Log.w("slipstream", "Preview producer retirement failed; keeping its lease", e)
+                    Log.w("slipstream", "Preview relay retirement failed; keeping its lease", e)
                 } finally {
-                    try {
-                        if (relay?.awaitStopped(null) != false) relay = null
-                    } catch (e: RuntimeException) {
-                        Log.w("slipstream", "Preview relay retirement failed; keeping its lease", e)
-                    } finally {
-                        // Even a failed/retrying cleanup should no longer use the preview profile.
-                        LauncherPreview.profile = null
-                        if (closeDisplay == null && relay == null) {
-                            closed = true
-                            if (latest?.token === token) latest = null
-                            DeviceDisplay.lease.retirePreview(token)
-                        }
-                    }
+                    LauncherPreview.profile = null
                 }
             }
+            if (closeDisplay != null || relay != null) false else {
+                try {
+                    onReleased()
+                } catch (e: RuntimeException) {
+                    Log.w("slipstream", "Couldn't release preview output", e)
+                } finally {
+                    DeviceDisplay.lease.retirePreview(token)
+                }
+                true
+            }
+        }
+        val close = Runnable {
+            DeviceDisplay.lease.revokePreview(token)
+            retirement.request()
         }
         // Keep the cleanup handle even if an in-progress open fails before returning an Open.
         latest = Active(token, close, onRevoked)
@@ -192,6 +210,8 @@ object PreviewDisplay {
             }
         }
     }
+
+    private const val REPLACE_WAIT_MS = 1500L
 }
 
 /** [base] editing [editingProfile]. */
@@ -617,8 +637,18 @@ object DisplayStills {
         LauncherPreview.drawn += onDrawn
         Log.i(TAG, "Opening $id")
         var opened: PreviewDisplay.Open? = null
+        val releaseReader = {
+            reader.setOnImageAvailableListener(null, null)
+            frames.post {
+                newest.getAndSet(null)?.close()
+                reader.close()
+            }
+            Unit
+        }
         try {
-            val preview = PreviewDisplay.open(context, reader.surface, width, height, scale, replace = false) ?: return null
+            val preview = PreviewDisplay.open(
+                context, reader.surface, width, height, scale, replace = false, onReleased = releaseReader,
+            ) ?: return null
             opened = preview
             Log.i(TAG, "Opened $id")
             val wasDrawn = !cancelled && preview.valid() && drawn.await(DRAWN_TIMEOUT_MS, TimeUnit.MILLISECONDS) && !cancelled && preview.valid()
@@ -643,15 +673,7 @@ object DisplayStills {
         } finally {
             LauncherPreview.drawn -= onDrawn
             waiting = null
-            try {
-                opened?.close?.run()
-            } finally {
-                reader.setOnImageAvailableListener(null, null)
-                frames.post {
-                    newest.getAndSet(null)?.close()
-                    reader.close()
-                }
-            }
+            opened?.close?.run()
         }
     }
 }

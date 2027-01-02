@@ -240,7 +240,10 @@ internal class ManualIapSelection {
  * All changes run under Bluetooth.channelLock; an already admitted Binder call
  * cannot be recalled, but one waiting for a shell binding must re-check.
  */
-internal class IapRenewalPermit {
+internal class IapRenewalPermit(
+    private val deadline: Long = Long.MAX_VALUE,
+    private val now: () -> Long = { 0L },
+) {
     @Volatile var active = true
         private set
     var dropAdmitted = false
@@ -253,13 +256,13 @@ internal class IapRenewalPermit {
     fun revoke() { active = false }
 
     fun admitDrop(allowed: Boolean): Boolean {
-        if (!active || !allowed || down || dropAdmitted || restoreAdmitted) return false
+        if (!active || now() >= deadline || !allowed || down || dropAdmitted || restoreAdmitted) return false
         dropAdmitted = true
         return true
     }
 
     fun admitRestore(allowed: Boolean): Boolean {
-        if (!active || !allowed || !down || restoreAdmitted) return false
+        if (!active || now() >= deadline || !allowed || !down || restoreAdmitted) return false
         restoreAdmitted = true
         return true
     }

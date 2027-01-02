@@ -87,18 +87,22 @@ internal class EncoderLease {
 /** The display close remains owned by its worker after any caller's timed wait. */
 internal class ProducerClose(action: () -> Unit) {
     private val done = CountDownLatch(1)
+    private var succeeded = false
 
     init {
         Thread({
             try {
                 action()
+                succeeded = true
+            } catch (ignored: Exception) {
+                // The caller must retain the producer lease on a failed close.
             } finally {
                 done.countDown()
             }
         }, "slipstream-display-retire").apply { isDaemon = true; start() }
     }
 
-    fun await(timeoutMs: Long?): Boolean = awaitSignal(done, timeoutMs)
+    fun await(timeoutMs: Long?): Boolean = awaitSignal(done, timeoutMs) && succeeded
 }
 
 /** One retirement owner; only disconnects the codec consumer early if graceful GL cleanup stalls. */

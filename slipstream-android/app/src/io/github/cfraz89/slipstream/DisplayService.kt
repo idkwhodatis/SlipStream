@@ -384,7 +384,6 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     /** Down times by key, so a release spans its press. */
-    private class HeldKey(val at: Long, val meta: Int)
     private val downAt = HashMap<Int, HeldKey>()
 
     /** Injected keys get no repeats from the system, so apps never see a long press without these. */
@@ -393,20 +392,29 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
 
     /** As the virtual keyboard, which Android labels every injected key with. */
     private fun injectKey(id: Int, code: Int, down: Boolean, meta: Int) {
-        repeats.remove(code)?.cancel(false)
         val now = SystemClock.uptimeMillis()
-        val held = if (down) HeldKey(now, meta).also { downAt[code] = it } else downAt.remove(code) ?: return
-        val pressed = held.at
-        val sent = injectKeyEvent(id, keyEvent(pressed, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, code, 0, held.meta, 0))
-        if (!sent || !down) return
-        var count = 0
+        val existing = downAt[code]
+        if (!down) {
+            repeats.remove(code)?.cancel(false)
+            val held = downAt.remove(code) ?: return
+            injectKeyEvent(id, keyEvent(held.at, now, KeyEvent.ACTION_UP, code, 0, held.meta, 0))
+            return
+        }
+        if (existing != null) {
+            injectKeyEvent(id, keyEvent(existing.at, now, KeyEvent.ACTION_DOWN, code, existing.repeat(), existing.meta, 0))
+            return
+        }
+        val held = HeldKey(now, meta)
+        if (!injectKeyEvent(id, keyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, meta, 0))) return
+        downAt[code] = held
         repeats[code] = repeater.scheduleWithFixedDelay({
             synchronized(this) {
-                // The display closed under the press.
                 if (displayId != id || downAt[code] !== held || displayEpoch.current() == 0L) return@synchronized
-                count++
-                val flags = if (count == 1) KeyEvent.FLAG_LONG_PRESS else 0
-                injectKeyEvent(id, keyEvent(pressed, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, count, meta, flags))
+                val repeat = held.timedRepeat()
+                val flags = if (repeat.longPress) KeyEvent.FLAG_LONG_PRESS else 0
+                injectKeyEvent(
+                    id, keyEvent(held.at, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, repeat.count, held.meta, flags),
+                )
             }
         }, REPEAT_TIMEOUT_MS, REPEAT_DELAY_MS, TimeUnit.MILLISECONDS)
     }

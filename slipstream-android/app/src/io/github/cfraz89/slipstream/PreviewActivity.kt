@@ -154,8 +154,11 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
             val out = Surface(texture)
             output = out
             PreviewDisplay.worker.execute {
-                if (output !== out) return@execute
-                val open = PreviewDisplay.open(this@PreviewActivity, out, width, height) {
+                if (output !== out) {
+                    out.release()
+                    return@execute
+                }
+                val open = PreviewDisplay.open(this@PreviewActivity, out, width, height, onReleased = out::release) {
                     main.post { if (output === out) finish() }
                 }
                 if (open == null) {
@@ -248,7 +251,6 @@ class PreviewActivity : ComponentActivity(), ProfileEditor {
                 try { it.handle.close.run() } finally { if (opened === it) opened = null }
             }
         }
-        closing.release()
     }
 
     /** Ahead of the page behind starting, which opens its own preview. */
