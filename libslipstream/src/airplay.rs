@@ -679,8 +679,155 @@ async fn drain_projection(tx: &AirPlayTransmitterProxyRef) -> Result<()> {
     Ok(())
 }
 
-fn can_send(queued: usize, synced: bool, keyframe: bool) -> bool {
-    if synced { queued < 3 } else { keyframe && queued <= 1 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenDiscard {
+    QueuePressure,
+    AwaitingConfiguredIdr,
+}
+
+/// Classify the original admission predicate without conflating queue pressure
+/// with discarding a delta while the screen's reference chain is lost.
+fn screen_discard(queued: usize, synced: bool, configured: bool) -> Option<ScreenDiscard> {
+    if queued >= 3 || (!synced && configured && queued > 1) {
+        Some(ScreenDiscard::QueuePressure)
+    } else if !synced && !configured {
+        Some(ScreenDiscard::AwaitingConfiguredIdr)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn can_send(queued: usize, synced: bool, configured: bool) -> bool {
+    screen_discard(queued, synced, configured).is_none()
+}
+
+/// Local producer-to-screen-queue telemetry. An admission is not a kernel write,
+/// TCP ACK, or presentation acknowledgement. Counters live for one screen guard,
+/// even if the projection's inner send loop pauses or restarts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScreenCounters {
+    admitted: u64,
+    queue_pressure: u64,
+    awaiting_idr: u64,
+    resource_suppressed: u64,
+    send_rejected: u64,
+    send_errors: u64,
+    budgeted_refresh_enqueued: u64,
+}
+
+impl ScreenCounters {
+    fn delta(self, prior: Self) -> Self {
+        Self {
+            admitted: self.admitted - prior.admitted,
+            queue_pressure: self.queue_pressure - prior.queue_pressure,
+            awaiting_idr: self.awaiting_idr - prior.awaiting_idr,
+            resource_suppressed: self.resource_suppressed - prior.resource_suppressed,
+            send_rejected: self.send_rejected - prior.send_rejected,
+            send_errors: self.send_errors - prior.send_errors,
+            budgeted_refresh_enqueued: self.budgeted_refresh_enqueued - prior.budgeted_refresh_enqueued,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScreenHeartbeatSample {
+    generation: u64,
+    interval: Duration,
+    delta: ScreenCounters,
+    total: ScreenCounters,
+    last_admitted_bytes: Option<usize>,
+    min_pts_lead_ms: Option<i64>,
+}
+
+struct ScreenHeartbeat {
+    generation: u64,
+    last_report: std::time::Instant,
+    total: ScreenCounters,
+    reported: ScreenCounters,
+    last_admitted_bytes: Option<usize>,
+    min_pts_lead_ms: Option<i64>,
+}
+
+impl ScreenHeartbeat {
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    fn new(generation: u64, now: std::time::Instant) -> Self {
+        Self { generation, last_report: now, total: ScreenCounters::default(), reported: ScreenCounters::default(), last_admitted_bytes: None, min_pts_lead_ms: None }
+    }
+
+    fn discarded(&mut self, reason: ScreenDiscard) {
+        match reason {
+            ScreenDiscard::QueuePressure => self.total.queue_pressure += 1,
+            ScreenDiscard::AwaitingConfiguredIdr => self.total.awaiting_idr += 1,
+        }
+    }
+
+    fn admitted(&mut self, bytes: usize, pts: std::time::Instant, at: std::time::Instant) {
+        self.total.admitted += 1;
+        self.last_admitted_bytes = Some(bytes);
+        let millis = |duration: Duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+        let lead = if pts >= at { millis(pts - at) } else { -millis(at - pts) };
+        self.min_pts_lead_ms = Some(self.min_pts_lead_ms.map_or(lead, |min| min.min(lead)));
+    }
+
+    fn rejected(&mut self, error: &ScreenTransmitError) {
+        match error {
+            ScreenTransmitError::Closed | ScreenTransmitError::FailedToConnect(_) => self.total.send_errors += 1,
+            _ => self.total.send_rejected += 1,
+        }
+    }
+
+    fn sample(&mut self, now: std::time::Instant, partial: bool) -> Option<ScreenHeartbeatSample> {
+        let interval = now.saturating_duration_since(self.last_report);
+        let delta = self.total.delta(self.reported);
+        if interval.is_zero() || (interval < Self::INTERVAL && (!partial || delta == ScreenCounters::default())) {
+            return None;
+        }
+        let result = ScreenHeartbeatSample {
+            generation: self.generation,
+            interval,
+            delta,
+            total: self.total,
+            last_admitted_bytes: self.last_admitted_bytes.take(),
+            min_pts_lead_ms: self.min_pts_lead_ms.take(),
+        };
+        self.last_report = now;
+        self.reported = self.total;
+        Some(result)
+    }
+
+    fn log(&mut self, now: std::time::Instant, fps: u32, auto_kit: bool, partial: bool) {
+        if let Some(sample) = self.sample(now, partial) {
+            let delta = sample.delta;
+            let total = sample.total;
+            let admitted_fps = delta.admitted as f64 / sample.interval.as_secs_f64();
+            tracing::info!(
+                screen_generation = sample.generation,
+                interval_ms = sample.interval.as_millis() as u64,
+                partial,
+                target_fps = fps,
+                auto_kit,
+                admitted_frames_delta = delta.admitted,
+                queue_pressure_frames_delta = delta.queue_pressure,
+                awaiting_configured_idr_frames_delta = delta.awaiting_idr,
+                resource_suppressed_frames_delta = delta.resource_suppressed,
+                send_rejections_delta = delta.send_rejected,
+                send_errors_delta = delta.send_errors,
+                budgeted_refresh_enqueued_delta = delta.budgeted_refresh_enqueued,
+                admitted_frames_total = total.admitted,
+                queue_pressure_frames_total = total.queue_pressure,
+                awaiting_configured_idr_frames_total = total.awaiting_idr,
+                resource_suppressed_frames_total = total.resource_suppressed,
+                send_rejections_total = total.send_rejected,
+                send_errors_total = total.send_errors,
+                budgeted_refresh_enqueued_total = total.budgeted_refresh_enqueued,
+                last_admitted_bytes = ?sample.last_admitted_bytes,
+                min_admission_pts_lead_ms = ?sample.min_pts_lead_ms,
+                "Streaming heartbeat: {admitted_fps:.1} queue-admitted fps"
+            );
+        }
+    }
 }
 
 // A burst can put the next deadline ahead of the target. Re-anchoring directly
@@ -971,6 +1118,8 @@ async fn project(
     // most recent content-tag request across it, rather than reissuing forever.
     let mut content_refresh = ContentRefresh::default();
     let mut last_pts = None;
+    let fps = if max_fps == 0 { 30 } else { max_fps };
+    let mut heartbeat = ScreenHeartbeat::new(1, std::time::Instant::now());
     loop {
         let result = async {
             let mut health = VideoHealth::default();
@@ -984,18 +1133,11 @@ async fn project(
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut refresh = Refresh::default();
-            let mut forced = 0u64;
-            let mut dropped_full: u64 = 0;
             let mut frames_sent: u64 = 0;
-            let mut last_heartbeat = std::time::Instant::now();
-            let mut frames_at_last_heartbeat: u64 = 0;
-            const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 
             // Evenly spaced PTS for smooth playback (`respect_timestamps`), re-anchored when it drifts
             // into the past, which accessories reject, or too far ahead.
-            let fps = if max_fps == 0 { 30 } else { max_fps };
             let frame_dur = Duration::from_nanos(1_000_000_000 / fps as u64);
-            let mut min_lead = Duration::MAX;
 
             let mut pending = first_frame.take();
             let mut receiver_sync = ReceiverSync::default();
@@ -1007,6 +1149,9 @@ async fn project(
             let mut was_eligible = video_ownership.controller
                 && screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow());
             loop {
+                // The 200ms tick reaches this even while no frames arrive or
+                // every frame is discarded before push_frame.
+                heartbeat.log(std::time::Instant::now(), fps, auto_kit, false);
                 if report_reopened.is_some_and(|(id, _)| reopen_state.borrow().map(|r| r.id) != Some(id)) {
                     report_reopened = None;
                     manual_idr = None;
@@ -1137,8 +1282,17 @@ async fn project(
                 }
                 // If ownership changes while waiting for a frame, return to
                 // the top-of-loop fence before consuming any refresh signals.
-                if *ownership_rx.borrow() != video_ownership { continue; }
-                if report_reopened.is_some() && !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) { continue; }
+                // A dequeued frame withheld by a resource transition is not a
+                // queue rejection. Bulk lifecycle/preroll drains elsewhere are
+                // intentionally outside these per-frame admission counters.
+                if *ownership_rx.borrow() != video_ownership {
+                    heartbeat.total.resource_suppressed += 1;
+                    continue;
+                }
+                if report_reopened.is_some() && !screen_recovery_allowed(*modes_rx.borrow(), *recovery_settings.borrow()) {
+                    heartbeat.total.resource_suppressed += 1;
+                    continue;
+                }
                 let queued = screen_guard.queue_len();
                 // Consume the latest signals before taking the ownership snapshot.
                 // If ownership changes concurrently, a future-epoch signal must
@@ -1150,6 +1304,7 @@ async fn project(
                 if ownership != video_ownership {
                     // A concurrent transition coalesced with refresh signals.
                     // The top-of-loop return path requests a fresh reference.
+                    heartbeat.total.resource_suppressed += 1;
                     continue;
                 }
                 remote.observe(screen_guard.transport_progress());
@@ -1175,7 +1330,8 @@ async fn project(
                     epoch_idr = None;
                     manual_idr = None;
                 }
-                let send = can_send(queued, health.synced, configured);
+                let discard = screen_discard(queued, health.synced, configured);
+                let send = discard.is_none();
                 refresh.pending |= requested || !send;
                 let elapsed = clock.elapsed();
                 let remote_awaiting = remote.awaiting(elapsed);
@@ -1197,7 +1353,7 @@ async fn project(
                     let current = aa_content.borrow();
                     let content_tag = content_tag.filter(|tag| *current == Some(*tag) && *ownership_rx.borrow() == ownership);
                     if (explicit_pending || periodic_due || content_tag.is_some()) && keyframe_tx.try_send(()).is_ok() {
-                        forced += 1;
+                        heartbeat.total.budgeted_refresh_enqueued += 1;
                         if let Some(tag) = content_tag {
                             content_refresh.sent(tag);
                             content_inflight = true;
@@ -1217,8 +1373,8 @@ async fn project(
                     // own state, not persisted as an unrelated demand.
                     refresh.pending = false;
                 }
-                if !send {
-                    dropped_full += 1;
+                if let Some(reason) = discard {
+                    heartbeat.discarded(reason);
                     continue;
                 }
 
@@ -1245,8 +1401,12 @@ async fn project(
                 };
 
                 let pushed = tokio::time::timeout_at(deadline, screen_guard.push_frame(frame))
-                    .await.map_err(|_| ScreenFault::Stalled)?;
+                    .await.map_err(|_| {
+                        heartbeat.total.send_errors += 1;
+                        ScreenFault::Stalled
+                    })?;
                 if let Err((err, _)) = pushed {
+                    heartbeat.rejected(&err);
                     if matches!(err, ScreenTransmitError::Closed) {
                         return Err(if screen_guard.recoverable_socket_failure() { ScreenFault::Socket.into() } else { eyre!("Screen socket closed by accessory") });
                     }
@@ -1259,7 +1419,7 @@ async fn project(
                     manual_idr = None;
                 } else {
                     last_pts = Some(pts_instant);
-                    min_lead = min_lead.min(pts_instant.saturating_duration_since(now));
+                    heartbeat.admitted(data_len, pts_instant, std::time::Instant::now());
                     frames_sent += 1;
                     // push_frame can yield during an ownership flip. This is a
                     // local queue admission, not evidence about the next epoch.
@@ -1282,22 +1442,12 @@ async fn project(
                     if same_epoch && configured { health.synced = true; }
                 }
 
-                let elapsed = last_heartbeat.elapsed();
-                if elapsed >= HEARTBEAT_INTERVAL {
-                    let sent = frames_sent - frames_at_last_heartbeat;
-                    let rate = sent as f64 / elapsed.as_secs_f64();
-                    tracing::info!(
-                        min_lead_ms = min_lead.as_millis() as u64, auto_kit,
-                        "Streaming heartbeat: {rate:.1} fps ({sent} frames / {:.1}s), last frame {data_len} bytes, target {fps} fps, {dropped_full} dropped to backpressure, {forced} refreshes",
-                        elapsed.as_secs_f64()
-                    );
-                    last_heartbeat = std::time::Instant::now();
-                    frames_at_last_heartbeat = frames_sent;
-                    min_lead = Duration::MAX;
-                }
             }
             Ok::<(), eyre::Report>(())
         }.await;
+        // Capture a short final/paused interval (including push errors) before
+        // possibly dropping the guard. A pause keeps the same cumulative counts.
+        heartbeat.log(std::time::Instant::now(), fps, auto_kit, true);
         let Err(error) = result else { break };
         let fault = error.downcast_ref::<ScreenFault>();
         let request_id = fault.and_then(ScreenFault::manual_id).or(report_reopened.map(|(id, _)| id));
@@ -1407,6 +1557,7 @@ async fn project(
             report_reopened = Some((id, tokio::time::Instant::now() + STALL));
         }
         screen_guard = guard;
+        heartbeat = ScreenHeartbeat::new(heartbeat.generation + 1, std::time::Instant::now());
         last_pts = None;
         first_frame = Some(frame);
         tracing::info!("Screen stream re-established with fresh codec configuration");
@@ -3025,6 +3176,83 @@ mod tests {
         assert!(periodic.due(t + Duration::from_secs(1), true, 0));
         periodic.configured(t + Duration::from_secs(1)); // new ownership epoch
         assert!(!periodic.due(t + Duration::from_secs(2), true, 0));
+    }
+
+    #[test]
+    fn screen_discard_classifies_pressure_and_reference_wait_without_changing_admission() {
+        for queued in 0..=6 {
+            for synced in [false, true] {
+                for configured in [false, true] {
+                    let old = if synced { queued < 3 } else { configured && queued <= 1 };
+                    assert_eq!(screen_discard(queued, synced, configured).is_none(), old);
+                }
+            }
+        }
+        assert_eq!(screen_discard(0, false, false), Some(ScreenDiscard::AwaitingConfiguredIdr));
+        assert_eq!(screen_discard(2, false, false), Some(ScreenDiscard::AwaitingConfiguredIdr));
+        assert_eq!(screen_discard(2, false, true), Some(ScreenDiscard::QueuePressure));
+        assert_eq!(screen_discard(3, false, false), Some(ScreenDiscard::QueuePressure));
+    }
+
+    #[test]
+    fn heartbeat_reports_idle_and_drop_only_intervals_without_repeating_old_counts() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut heartbeat = ScreenHeartbeat::new(1, now);
+        assert!(heartbeat.sample(now + Duration::from_secs(4), false).is_none());
+        let idle = heartbeat.sample(now + Duration::from_secs(5), false).unwrap();
+        assert_eq!(idle.interval, Duration::from_secs(5));
+        assert_eq!(idle.delta, ScreenCounters::default());
+        assert_eq!(idle.total, ScreenCounters::default());
+        assert_eq!(idle.min_pts_lead_ms, None);
+        assert_eq!(idle.last_admitted_bytes, None);
+        heartbeat.discarded(ScreenDiscard::QueuePressure);
+        for _ in 0..3 { heartbeat.discarded(ScreenDiscard::AwaitingConfiguredIdr); }
+        heartbeat.total.resource_suppressed += 1;
+        let drop_only = heartbeat.sample(now + Duration::from_secs(10), false).unwrap();
+        assert_eq!(drop_only.delta, ScreenCounters { queue_pressure: 1, awaiting_idr: 3, resource_suppressed: 1, ..Default::default() });
+        assert_eq!(drop_only.total, drop_only.delta);
+        assert_eq!(drop_only.min_pts_lead_ms, None);
+        let next_idle = heartbeat.sample(now + Duration::from_secs(15), false).unwrap();
+        assert_eq!(next_idle.delta, ScreenCounters::default());
+        assert_eq!(next_idle.total, drop_only.total);
+        assert_eq!(next_idle.min_pts_lead_ms, None);
+    }
+
+    #[test]
+    fn heartbeat_counts_push_results_lead_and_partial_intervals_per_generation() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut heartbeat = ScreenHeartbeat::new(7, now);
+        heartbeat.admitted(1000, now + Duration::from_millis(20), now);
+        heartbeat.admitted(2000, now, now + Duration::from_millis(30));
+        heartbeat.rejected(&ScreenTransmitError::QueueOverflow);
+        heartbeat.rejected(&ScreenTransmitError::NeedsKeyframe);
+        heartbeat.rejected(&ScreenTransmitError::Closed);
+        heartbeat.total.send_errors += 1; // push timeout
+        heartbeat.total.budgeted_refresh_enqueued += 1;
+        let partial = heartbeat.sample(now + Duration::from_secs(2), true).unwrap();
+        assert_eq!(partial.generation, 7);
+        assert_eq!(partial.interval, Duration::from_secs(2));
+        assert_eq!(partial.delta, ScreenCounters { admitted: 2, send_rejected: 2, send_errors: 2, budgeted_refresh_enqueued: 1, ..Default::default() });
+        assert_eq!(partial.total, partial.delta);
+        assert_eq!(partial.min_pts_lead_ms, Some(-30));
+        assert_eq!(partial.last_admitted_bytes, Some(2000));
+        // An inner-loop pause does not reset the guard's generation totals.
+        heartbeat.admitted(500, now + Duration::from_secs(4), now + Duration::from_secs(3));
+        let resumed = heartbeat.sample(now + Duration::from_secs(7), false).unwrap();
+        assert_eq!(resumed.generation, 7);
+        assert_eq!(resumed.delta.admitted, 1);
+        assert_eq!(resumed.total.admitted, 3);
+        assert_eq!(resumed.delta.send_errors, 0);
+        assert_eq!(resumed.min_pts_lead_ms, Some(1000));
+        assert_eq!(resumed.last_admitted_bytes, Some(500));
+        // A replacement guard has its own independent baseline and optionals.
+        let mut reopened = ScreenHeartbeat::new(8, now + Duration::from_secs(8));
+        let sample = reopened.sample(now + Duration::from_secs(13), false).unwrap();
+        assert_eq!(sample.generation, 8);
+        assert_eq!(sample.total, ScreenCounters::default());
+        assert_eq!(sample.min_pts_lead_ms, None);
     }
 
     #[test]

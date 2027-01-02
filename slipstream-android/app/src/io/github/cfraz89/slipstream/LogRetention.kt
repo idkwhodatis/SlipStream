@@ -1,0 +1,254 @@
+package io.github.cfraz89.slipstream
+
+import android.util.Log
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.TimeUnit
+
+/** Two independently rotated system rings, sharing the original four-file budget. */
+internal object LogRetention {
+    const val PARTS_PER_RING = 4
+    private const val KB = 1024L
+    private const val RAW_SUFFIX = ""
+    private const val CRITICAL_SUFFIX = ".critical"
+
+    // Low-volume projection/transport/codec events at INFO. More verbose framework
+    // and unrelated application warnings remain in the recent raw ring.
+    private val criticalTags = listOf(
+        "slipstream:I", "AndroidRuntime:W", "ActivityManager:I", "ActivityTaskManager:I",
+        "WindowManager:I", "PowerManagerService:I", "DisplayManagerService:I", "DisplayDeviceRepository:I",
+        "KeyguardViewMediator:I", "WifiClientModeImpl:I", "WifiNetworkFactory:I", "WifiConnectivityManager:I",
+        "WifiNative:I", "WifiConfigManager:W", "ConnectivityService:I", "BluetoothAdapter:I",
+        "BluetoothManagerService:I", "AdapterService:I", "btm_acl:W", "UserServiceManager:I",
+        "MediaCodec:I", "CCodec:I", "CCodecConfig:W", "CCodecBufferChannel:W",
+        "GraphicBufferSource:W", "Codec2Client:W", "AudioTrack:W", "AudioRecord:W", "AudioFlinger:W",
+        "DisplayMetricsGuard:I", "DisplayUtils:I",
+        // Exact logcat tags, not wildcards. Avoid retaining unrelated notification content.
+        "GH.PreflightManager:I", "GH.GHLifetimeManager:I", "GH.CarClientManager:I",
+        "GH.CarControlManager:I", "GH.ConnBroadcast:I", "GH.MediaBCConnection:I",
+        "GH.MediaPackageInfo:W", "GH.GhMediaPlayback:W", "GH.OverlayStateLD:W",
+        "CAR.SERVICE:I", "CAR.PROJECTION.PRES:I", "CAR.AUTH:W", "CAR.VALIDATOR:W",
+        "CAR.GAL.GAL.LITE:W", "CAR.GAL.SECURITY.LITE:W", "CAR.LITE.LITE:W", "CAR.XFER.LITE:W",
+        "CAR.AUDIO:W", "CAR.AUDIO.FOCUS:I", "CAR.AUDIO.Policy:W", "CAR.INPUT:W", "CAR.BT:W",
+    )
+
+    internal data class Ring(val base: File, val fileKb: Int, val filters: List<String>) {
+        val files get() = rotations(base, PARTS_PER_RING)
+
+        fun command() = listOf(
+            "logcat", "-b", "main,system,crash", "-v", "time", "-T", "1",
+            "-f", base.path, "-r", fileKb.toString(), "-n", (PARTS_PER_RING - 1).toString(),
+        ) + filters
+    }
+
+    fun rings(base: File, legacyFileKb: Int): List<Ring> {
+        if (legacyFileKb <= 0) return emptyList()
+        // Keep a short raw warning context even for a tiny legacy caller's budget.
+        val rawKb = (legacyFileKb / 4).coerceAtLeast(1)
+        val criticalKb = legacyFileKb - rawKb
+        return listOf(
+            Ring(base, rawKb, listOf("*:W")),
+            Ring(File(base.path + CRITICAL_SUFFIX), criticalKb, listOf("*:S") + criticalTags),
+        ).filter { it.fileKb > 0 }
+    }
+
+    fun rotations(base: File, count: Int): List<File> =
+        List(count) { part -> if (part == 0) base else File(base.path + ".$part") }
+
+    /** The legacy AIDL's part numbers 0..3 still address the original raw ring. */
+    fun systemParts(base: File): List<File> =
+        listOf(RAW_SUFFIX, CRITICAL_SUFFIX).flatMap { rotations(File(base.path + it), PARTS_PER_RING) }
+
+    val zipNames = listOf("slipstream-system.log", "slipstream-system-critical.log")
+        .flatMap { rotations(File(it), PARTS_PER_RING).map(File::getName) }
+
+    /** Trim only on startup/resize after writers retire, not while logcat rotates. */
+    @Throws(IOException::class)
+    fun trim(files: List<File>, fileKb: Int) {
+        val limit = fileKb.toLong() * KB
+        for (file in files) {
+            if (file.length() <= limit) continue
+            // Preserve the most recent complete lines. Replace atomically instead
+            // of mutating a file that an already-open report may be reading.
+            val temporary = Files.createTempFile(file.absoluteFile.parentFile!!.toPath(), ".slipstream-log-", ".tmp")
+            try {
+                RandomAccessFile(file, "r").use { input ->
+                    val length = input.length()
+                    val start = (length - limit).coerceAtLeast(0L)
+                    val buffer = ByteArray(8192)
+                    // Find the last complete line, scanning backwards in blocks.
+                    // A process stopped halfway through a line must not turn that
+                    // fragment into an exported log entry.
+                    val end = completeLineEnd(input, start, length, buffer)
+                    if (start > 0L) {
+                        input.seek(start - 1)
+                        if (input.read() != '\n'.code) {
+                            while (input.filePointer < end && input.read() != '\n'.code) {
+                                // Discard a partial first line.
+                            }
+                        }
+                    } else input.seek(start)
+                    Files.newOutputStream(temporary).use { output ->
+                        while (input.filePointer < end) {
+                            val count = input.read(buffer, 0, minOf(buffer.size.toLong(), end - input.filePointer).toInt())
+                            if (count < 0) break
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                Files.move(temporary, file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temporary)
+            }
+        }
+    }
+
+    private fun completeLineEnd(input: RandomAccessFile, start: Long, length: Long, buffer: ByteArray): Long {
+        var end = length
+        while (end > start) {
+            val from = (end - buffer.size).coerceAtLeast(start)
+            input.seek(from)
+            val count = (end - from).toInt()
+            input.readFully(buffer, 0, count)
+            for (i in count - 1 downTo 0) if (buffer[i] == '\n'.code.toByte()) return from + i + 1
+            end = from
+        }
+        return start
+    }
+}
+
+/** Owns both shell logcat subprocesses. Old shell servers can leave orphan logcat writers. */
+internal class SystemLogCapture(
+    private val base: File,
+    private val launch: (List<String>) -> Process = { command ->
+        ProcessBuilder(command).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+    },
+    private val retireOrphans: () -> Boolean = { LogcatProcesses.retireOrphans(base) },
+    private val warning: (String, Exception?) -> Unit = { message, error -> Log.w("slipstream", message, error) },
+) {
+    private val writers = mutableListOf<Process>()
+    private var fileKb = 0
+    private var runningKb = 0
+    val files = LogRetention.systemParts(base)
+
+    @Synchronized
+    fun configure(on: Boolean, legacyFileKb: Int) {
+        fileKb = if (on) legacyFileKb.coerceAtLeast(0) else 0
+        if (fileKb > 0 && fileKb == runningKb &&
+            writers.size == LogRetention.rings(base, fileKb).size && writers.all { it.isAlive }
+        ) return
+        if (stopForRestart()) start()
+    }
+
+    @Synchronized
+    fun clear() {
+        if (!stopForRestart()) return
+        try {
+            files.forEach { Files.deleteIfExists(it.toPath()) }
+            start()
+        } catch (e: IOException) {
+            warning("Couldn't clear the system log", e)
+        }
+    }
+
+    /** Service destruction may overlap its replacement. Stop only our own
+     * processes, never globally signal this path after the new service starts. */
+    @Synchronized
+    fun shutdown() {
+        fileKb = 0
+        retireOwned()
+        if (writers.isNotEmpty()) warning("Owned system log writer did not retire", null)
+    }
+
+    private fun retireOwned() {
+        runningKb = 0
+        writers.removeAll { LogcatProcesses.retire(it) }
+    }
+
+    private fun stopForRestart(): Boolean {
+        // Even if a known child fails to retire, try the orphan cleanup before
+        // declining a replacement. Never start a second writer on its path.
+        retireOwned()
+        val orphansRetired = retireOrphans()
+        writers.removeAll { !it.isAlive }
+        val stopped = writers.isEmpty() && orphansRetired
+        if (!stopped) warning("Previous system log writers did not retire; not restarting", null)
+        return stopped
+    }
+
+    private fun start() {
+        if (fileKb <= 0) return
+        try {
+            val rings = LogRetention.rings(base, fileKb)
+            // Older installations may have filled the whole system budget with
+            // raw files. Trim before assigning part of it to critical history.
+            // A one-KB legacy caller has no space for a critical ring. Remove only
+            // the now-unallocated files, not the retained raw history.
+            for (file in files - rings.flatMap { it.files }.toSet()) Files.deleteIfExists(file.toPath())
+            for (ring in rings) LogRetention.trim(ring.files, ring.fileKb)
+            for (ring in rings) writers += launch(ring.command())
+            runningKb = fileKb
+        } catch (e: IOException) {
+            warning("No system log", e)
+            // A partial start must not leave a live writer beside the next attempt.
+            // Only already-launched owned processes can be affected by this
+            // failure; do not signal another service's newly launched writers.
+            retireOwned()
+        }
+    }
+}
+
+internal object LogcatProcesses {
+    private const val RETIRE_MS = 500L
+    private const val ORPHAN_ROUNDS = 5
+
+    fun retire(process: Process): Boolean = try {
+        if (process.isAlive) {
+            process.destroy()
+            if (!process.waitFor(RETIRE_MS, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly()
+                process.waitFor(RETIRE_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+        !process.isAlive
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
+
+    fun retireOrphans(base: File): Boolean {
+        return try {
+            // Match logcat's executable and its exact output path, not other processes
+            // that merely mention the log name. Include the old and critical ring.
+            val path = base.path.replace(".", "\\.")
+            val pattern = "(^|/)logcat[[:space:]].*[[:space:]]$path(\\.critical)?([[:space:]]|$)"
+            var retired = false
+            repeat(ORPHAN_ROUNDS) {
+                if (!retired) {
+                    val killer = ProcessBuilder("pkill", "-9", "-f", pattern)
+                        .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+                    if (!killer.waitFor(RETIRE_MS, TimeUnit.MILLISECONDS)) {
+                        killer.destroyForcibly()
+                        return false
+                    }
+                    // 1 means no matching writer. After signaling, verify absence.
+                    when (killer.exitValue()) {
+                        1 -> retired = true
+                        0 -> Thread.sleep(50L)
+                        else -> return false
+                    }
+                }
+            }
+            retired
+        } catch (e: IOException) {
+            Log.w("slipstream", "Couldn't retire previous logcat writers", e)
+            false
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+}

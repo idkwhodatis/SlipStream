@@ -84,20 +84,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         /** Out of the user's sight; reports read it through [systemLog]. */
         const val SYSTEM_LOG = "/data/local/tmp/$SYSTEM_LOG_NAME"
         private const val OLD_SYSTEM_LOG = "/sdcard/Download/$SYSTEM_LOG_NAME"
-        val SYSTEM_LOG_SUFFIXES = listOf("", ".1", ".2", ".3")
         const val UPDATE_APK = "/data/local/tmp/slipstream-autokit-p1-update.apk"
-
-        /** Logged at info; everything else at warning. */
-        val SYSTEM_LOG_TAGS = listOf(
-            "slipstream", "AndroidRuntime", "ActivityManager", "ActivityTaskManager", "WindowManager",
-            "PowerManagerService", "DisplayManagerService", "DisplayDeviceRepository",
-            "KeyguardViewMediator", "WifiClientModeImpl", "WifiNetworkFactory",
-            "WifiConnectivityManager", "WifiNative", "ConnectivityService", "BluetoothAdapter",
-            "BluetoothManagerService", "AdapterService", "UserServiceManager", "MediaCodec",
-            "CCodec",
-            // DMD2 rescaling between displays.
-            "DisplayMetricsGuard", "DisplayUtils",
-        )
 
         /** ViewConfiguration's, which apps time long presses by. */
         const val REPEAT_TIMEOUT_MS = 400L
@@ -181,12 +168,10 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     private var size = Triple(0, 0, 0)
     private var awake: StayAwake? = null
     private var fingers = Fingers()
-    private var systemLog: Process? = null
-    /** Files of this size, or no log while zero; set by the app on connecting. */
-    private var systemLogKb = 0
+    private val systemLogs = SystemLogCapture(File(SYSTEM_LOG))
 
     init {
-        SYSTEM_LOG_SUFFIXES.forEach { File(OLD_SYSTEM_LOG + it).delete() }
+        LogRetention.systemParts(File(OLD_SYSTEM_LOG)).forEach { it.delete() }
     }
 
     private val displayId get() = display?.display?.displayId
@@ -198,9 +183,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     override fun releaseAudio() = ShellAudio.release()
 
     override fun systemLog(part: Int): ParcelFileDescriptor? {
-        val suffix = SYSTEM_LOG_SUFFIXES.getOrNull(part) ?: return null
+        val file = systemLogs.files.getOrNull(part) ?: return null
         return try {
-            ParcelFileDescriptor.open(File(SYSTEM_LOG + suffix), ParcelFileDescriptor.MODE_READ_ONLY)
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         } catch (e: FileNotFoundException) {
             null
         }
@@ -224,42 +209,11 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         }
     }
 
-    @Synchronized
-    override fun setSystemLog(on: Boolean, fileKb: Int) {
-        systemLogKb = if (on) fileKb else 0
-        startSystemLog()
-    }
+    override fun setSystemLog(on: Boolean, fileKb: Int) = systemLogs.configure(on, fileKb)
 
-    @Synchronized
-    override fun clearSystemLog() {
-        stopSystemLog()
-        SYSTEM_LOG_SUFFIXES.forEach { File(SYSTEM_LOG + it).delete() }
-        startSystemLog()
-    }
+    override fun clearSystemLog() = systemLogs.clear()
 
-    override fun systemLogSize(): Long = SYSTEM_LOG_SUFFIXES.sumOf { File(SYSTEM_LOG + it).length() }
-
-    private fun stopSystemLog() {
-        systemLog?.destroy()
-        systemLog = null
-        // A previous service's logcat outlives it; two writers would rotate over each other.
-        run("pkill", "-f", SYSTEM_LOG_NAME)
-    }
-
-    /** System logs the app can't read itself, in [SYSTEM_LOG_SUFFIXES]' files of [systemLogKb]. */
-    private fun startSystemLog() {
-        stopSystemLog()
-        if (systemLogKb <= 0) return
-        try {
-            val command = listOf(
-                "logcat", "-b", "main,system,crash", "-v", "time", "-T", "1",
-                "-f", SYSTEM_LOG, "-r", systemLogKb.toString(), "-n", (SYSTEM_LOG_SUFFIXES.size - 1).toString(), "*:W",
-            ) + SYSTEM_LOG_TAGS.map { "$it:I" }
-            systemLog = ProcessBuilder(command).start()
-        } catch (e: IOException) {
-            Log.w(TAG, "No system log", e)
-        }
-    }
+    override fun systemLogSize(): Long = systemLogs.files.sumOf { it.length() }
 
     /** The display service checks the caller's package against its uid. */
     private fun shellContext(): Context = object : ContextWrapper(context) {
@@ -1255,7 +1209,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     override fun destroy() {
         release()
         synchronized(blockLock) { blockHold?.let(::letGo) }
-        systemLog?.destroy()
+        systemLogs.shutdown()
         System.exit(0)
     }
 }

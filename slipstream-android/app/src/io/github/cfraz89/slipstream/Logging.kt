@@ -8,9 +8,9 @@ object Logging {
     private const val PREF_MAX_MB = "log_max_mb"
     val SIZES_MB = listOf(10, 25, 50, 100)
     private const val DEFAULT_MB = 50
-    /** The app log's files; the system log has four. */
     const val APP_FILES = 10
-    const val SYSTEM_FILES = 4
+    /** Legacy wire budget: the shell splits this four-file allowance between two rings. */
+    const val SYSTEM_FILES = LogRetention.PARTS_PER_RING
 
     fun on(context: Context) = Profiles.global(context).getBoolean(PREF_ON, true)
 

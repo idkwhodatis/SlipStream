@@ -18,8 +18,6 @@ import java.util.zip.ZipOutputStream
 object LogBundle {
     private const val TAG = "slipstream"
     const val REPORT_EMAIL = "cfraz89@gmail.com"
-    /** Indexed by [Shell.systemLog] part. */
-    private val SYSTEM_LOG_PARTS = listOf("", ".1", ".2", ".3")
 
     fun dir(context: Context) = File(context.cacheDir, "logs")
 
@@ -59,10 +57,10 @@ object LogBundle {
                 }
             }
             // Streamed from the shell server: a shell copy makes MediaProvider abort.
-            SYSTEM_LOG_PARTS.forEachIndexed { part, suffix ->
+            LogRetention.zipNames.forEachIndexed { part, name ->
                 Shell.systemLog(part)?.let { log ->
                     ParcelFileDescriptor.AutoCloseInputStream(log).use {
-                        addLog(zip, "slipstream-system.log$suffix", it)
+                        addLog(zip, name, it)
                     }
                 }
             }

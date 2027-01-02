@@ -176,6 +176,31 @@ class VehicleNowPlayingTest {
     }
 
     @Test
+    fun withdrawnUriAndOutOfOrderEmbeddedCompletionCannotReplaceCurrentArt() {
+        val selection = VehicleArtworkSelection<String>()
+        val uri = requireNotNull(selection.select(song, "content://art/cover"))
+        assertTrue(selection.isPending(uri))
+        assertNull(selection.select(song, null))
+        selection.abandon(uri)
+        assertFalse(selection.isPending(uri))
+        assertFalse(selection.complete(uri, byteArrayOf(1)))
+        assertNull(selection.bytes)
+        val replacement = requireNotNull(selection.select(song, "content://art/cover"))
+        val embedded = requireNotNull(selection.select(song, "new embedded"))
+        assertFalse(selection.isPending(replacement))
+        assertTrue(selection.isPending(embedded))
+        assertFalse(selection.complete(replacement, byteArrayOf(2)))
+        val cover = byteArrayOf(3)
+        assertTrue(selection.complete(embedded, cover))
+        val fallback = requireNotNull(selection.select(song, "content://art/cover"))
+        selection.abandon(fallback)
+        assertSame(cover, selection.bytes)
+        assertFalse(selection.complete(fallback, byteArrayOf(4)))
+        assertNull(selection.select(song.copy(mediaId = "new"), null))
+        assertNull(selection.bytes)
+    }
+
+    @Test
     fun identicalPixelsFromDifferentBitmapsReuseJpegWithoutSuppressingNewCovers() {
         val cache = VehicleArtworkContentCache<ByteArray>()
         var encodes = 0
