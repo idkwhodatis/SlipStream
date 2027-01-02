@@ -147,6 +147,7 @@ object HomeDash : DashScreen(DashState.Open(), keyed = true) {
     var byTouch by shared { mutableStateOf(false) }
 
     /** Supplied by the app, to open an [DashApp.entry] and to change the [front] app to an [DashMode.id]. */
+    @Volatile var actionOwner: Any? = null
     @Volatile var launch: (String) -> Unit = {}
     @Volatile var changeMode: (String) -> Unit = {}
 

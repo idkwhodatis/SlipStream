@@ -429,14 +429,15 @@ object AndroidAuto {
     }
 
     /** Android Auto takes touches relative to the content, excluding margins. False without a session. */
-    fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int): Boolean {
+    fun touch(action: Int, pointer: Int, panelX: Float, panelY: Float, viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean = { true }): Boolean {
+        if (!current()) return false
         val s = session ?: return false
         if (!s.controls.touch) return false
         val picture = s.geometry.picture
         val x = picture.touchX(panelX - viewX, viewWidth)
         val y = picture.touchY(panelY - viewY, viewHeight)
         // A preview's touches come on the main thread, which may not use the network.
-        keys.post { if (session === s) s.touch(action, pointer, x, y) }
+        keys.post { if (current() && session === s) s.touch(action, pointer, x, y) }
         return true
     }
 
@@ -461,10 +462,11 @@ object AndroidAuto {
     /** Serialises keys, delayed press actions, night changes and touches. */
     private val keys = Handler(HandlerThread("slipstream-aa-keys").apply { start() }.looper)
 
-    fun key(context: Context, code: Int, down: Boolean) {
+    fun key(context: Context, code: Int, down: Boolean, current: () -> Boolean = { true }) {
+        if (!current()) return
         val owner = session ?: return
         keys.post {
-            if (session !== owner) return@post
+            if (!current() || session !== owner) return@post
             val input = Input.of(code)
             if (input == null) {
                 owner.key(if (code == KeyEvent.KEYCODE_ASSIST) KeyEvent.KEYCODE_SEARCH else code, down)

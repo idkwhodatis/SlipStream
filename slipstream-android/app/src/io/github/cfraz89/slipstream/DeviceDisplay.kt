@@ -93,15 +93,17 @@ object DeviceDisplay {
         return Shell.openPreview(target, width, height, density, LAUNCHER)
     }
 
-    fun touch(viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int) =
+    fun touch(viewX: Int, viewY: Int, viewWidth: Int, viewHeight: Int, current: () -> Boolean = { true }) =
         Touch { action, pointer, panelX, panelY ->
+            if (!current()) return@Touch false
             if (AndroidAuto.active) {
-                return@Touch AndroidAuto.touch(action, pointer, panelX, panelY, viewX, viewY, viewWidth, viewHeight)
+                return@Touch AndroidAuto.touch(action, pointer, panelX, panelY, viewX, viewY, viewWidth, viewHeight, current)
             }
-            val display = Shell.active ?: return@Touch false
+            val display = Shell.displayOwner ?: return@Touch false
+            if (!current() || !Shell.owns(display)) return@Touch false
             BarWindow.touched(action, pointer, panelX - viewX, panelY - viewY)
             try {
-                display.touch(action, pointer, panelX - viewX, panelY - viewY)
+                display.service.touchOwned(display.epoch, action, pointer, panelX - viewX, panelY - viewY)
                 true
             } catch (e: RemoteException) {
                 Log.w(TAG, "Touch lost", e)
@@ -109,8 +111,9 @@ object DeviceDisplay {
             }
         }
 
-    fun switchgear(context: Context, code: Int, down: Boolean) {
-        if (AndroidAuto.active) AndroidAuto.key(context, code, down) else Switchgear.key(context, code, down)
+    fun switchgear(context: Context, code: Int, down: Boolean, current: () -> Boolean = { true }) {
+        if (!current()) return
+        if (AndroidAuto.active) AndroidAuto.key(context, code, down, current) else Switchgear.key(context, code, down, current)
     }
 
     fun remote(context: Context, code: Int, down: Boolean) {
@@ -118,27 +121,28 @@ object DeviceDisplay {
     }
 
     /** Home as a key would go to the phone's home on an undecorated display. */
-    fun key(context: Context, code: Int, down: Boolean) {
+    fun key(context: Context, code: Int, down: Boolean, owner: Shell.DisplayOwner? = Shell.displayOwner) {
+        if (!Shell.owns(owner)) return
         when (code) {
-            KeyEvent.KEYCODE_HOME -> if (down) Dash.open(context)
-            KeyEvent.KEYCODE_VOICE_ASSIST, KeyEvent.KEYCODE_ASSIST -> if (down) voice()
-            else -> inject(code, down, 0)
+            KeyEvent.KEYCODE_HOME -> if (down) Dash.open(context, owner)
+            KeyEvent.KEYCODE_VOICE_ASSIST, KeyEvent.KEYCODE_ASSIST -> if (down) voice(owner)
+            else -> inject(code, down, 0, owner)
         }
     }
 
-    fun inject(code: Int, down: Boolean, meta: Int) {
-        val display = Shell.active ?: return
+    fun inject(code: Int, down: Boolean, meta: Int, owner: Shell.DisplayOwner? = Shell.displayOwner) {
+        if (owner == null || !Shell.owns(owner)) return
         try {
-            display.key(code, down, meta)
+            owner.service.keyOwned(owner.epoch, code, down, meta)
         } catch (e: RemoteException) {
             Log.w(TAG, "Key $code lost", e)
         }
     }
 
-    fun voice() {
-        val display = Shell.active ?: return
+    fun voice(owner: Shell.DisplayOwner? = Shell.displayOwner) {
+        if (owner == null || !Shell.owns(owner)) return
         try {
-            display.voice()
+            owner.service.voiceOwned(owner.epoch)
         } catch (e: RemoteException) {
             Log.w(TAG, "Voice lost", e)
         }
@@ -156,10 +160,14 @@ object DeviceDisplay {
     fun showHome(context: Context, layout: Navbar.Layout): Runnable {
         HomeDash.landscape = layout.display.run { width() > height() }
         val watch = Dash.watch(context)
-        val bars = if (barsInDisplay) BarWindow.show(context, layout) else withoutBars(context, layout)
-        return Runnable {
-            bars?.run()
+        val bars = try {
+            if (barsInDisplay) BarWindow.show(context, layout) else withoutBars(context, layout)
+        } catch (e: RuntimeException) {
             watch.run()
+            throw e
+        }
+        return Runnable {
+            try { bars?.run() } finally { watch.run() }
         }
     }
 
@@ -174,13 +182,14 @@ object DeviceDisplay {
     }
 
     /** [app] is a package or a component; as a launcher icon does, an open task comes to the front. */
-    fun switchTo(context: Context, app: String) {
+    fun switchTo(context: Context, app: String, owner: Shell.DisplayOwner? = Shell.displayOwner) {
+        if (!Shell.owns(owner)) return
         val component = ComponentName.unflattenFromString(app)
             ?: context.packageManager.getLaunchIntentForPackage(app)?.component
-        component?.let { Shell.bringOver(it) }
-        HomeDash.close()
+        component?.let { Shell.bringOver(it, owner) }
+        Dash.close(owner)
     }
 
     /** The wallpaper to the front, its activity started if it's gone. */
-    fun launchHome() = Shell.launch(LAUNCHER)
+    fun launchHome(owner: Shell.DisplayOwner? = Shell.displayOwner) = Shell.launch(LAUNCHER, owner)
 }

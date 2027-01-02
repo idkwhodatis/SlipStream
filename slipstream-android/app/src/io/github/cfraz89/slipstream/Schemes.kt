@@ -277,7 +277,10 @@ object Schemes {
         for (address in (orders.keys().asSequence() + readMap(context, PREF_DEVICES).keys().asSequence()).toSet()) {
             val apps = AppOverrides.all(context, address).filterValues { it.scheme == scheme.id }.keys
             val default = orders.optJSONArray(address)?.optString(0) == scheme.id
-            val base = type(context, address).schemes.run { firstOrNull { it.id == scheme.base } ?: first() }
+            val controls = controls(context, address)
+            // The explicit legacy presets may only exist in the saved order, not the detected type.
+            val base = controls.schemes.filterIsInstance<Scheme.BuiltIn>().firstOrNull { it.id == scheme.base }
+                ?: controls.type.schemes.first()
             for (place in if (default) apps + null else apps) use(context, address, place, base.id)
         }
     }

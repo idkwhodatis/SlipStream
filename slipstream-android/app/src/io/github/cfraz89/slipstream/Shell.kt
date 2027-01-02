@@ -27,6 +27,14 @@ object Shell {
     @Volatile var displayId: Int? = null
         private set
 
+    /** Even the same Binder/virtual display is a different input target after resume. */
+    class DisplayOwner internal constructor(internal val service: IDisplayService, internal val epoch: Long, val id: Int)
+    @Volatile var displayOwner: DisplayOwner? = null
+        private set
+    private var lastOwner: DisplayOwner? = null
+
+    fun owns(owner: DisplayOwner?) = owner != null && displayOwner === owner
+
     /** On the display. Null without one, or before the server has said. */
     var seen by shared { mutableStateOf<Seen?>(null) }
         private set
@@ -40,14 +48,15 @@ object Shell {
         }
     }
 
-    private fun watchSeen(service: IDisplayService, on: Boolean) {
-        val listener = if (on) SeenListener() else null
+    private fun watchSeen(owner: DisplayOwner) {
+        val listener = SeenListener()
         synchronized(this) {
+            if (!owns(owner)) return
             seenListener = listener
             seen = null
         }
         try {
-            service.watchSeen(listener)
+            owner.service.watchSeenOwned(owner.epoch, listener)
         } catch (e: RemoteException) {
             Log.i(TAG, "No server to say what's on the display: ${e.message}")
         }
@@ -66,9 +75,10 @@ object Shell {
     }
 
     /** Blocks. Apps' densities on the display, by package; the rest have the display's. */
-    fun setAppDensities(densities: Map<String, Int>) {
+    fun setAppDensities(densities: Map<String, Int>, owner: DisplayOwner? = displayOwner) {
+        if (owner == null || !owns(owner)) return
         try {
-            active?.setAppDensities(densities.keys.toTypedArray(), densities.values.toIntArray())
+            owner.service.setAppDensitiesOwned(owner.epoch, densities.keys.toTypedArray(), densities.values.toIntArray())
         } catch (e: RemoteException) {
             Log.w(TAG, "Apps stay at the display's scale", e)
         }
@@ -102,57 +112,41 @@ object Shell {
      * Resumes the kept display, else creates one; [home] starts where the display doesn't have it.
      * Returns what detaches it; null without the server.
      */
-    fun open(target: Surface, width: Int, height: Int, density: Int, home: String): Runnable? {
-        val s = bind() ?: return null
-        return try {
-            var id = s.resume(target, width, height, density)
-            if (id >= 0) {
-                Log.i(TAG, "Display back as the last session left it")
-                // A crash takes home off it.
-                if (!s.hasTask(home)) {
-                    Log.w(TAG, "Home was gone from it, starting it again")
-                    s.launch(home)
-                }
-            } else {
-                id = s.create(target, width, height, density)
-                if (id < 0) return null
-                s.launch(home)
-                Log.i(TAG, "Display up")
-            }
-            displayId = id
-            active = s
-            watchSeen(s, true)
-            Runnable {
-                active = null
-                displayId = null
-                watchSeen(s, false)
-                try {
-                    s.detach()
-                } catch (ignored: RemoteException) {
-                }
-            }
-        } catch (e: RemoteException) {
-            Log.w(TAG, "Display service failed", e)
-            null
-        }
-    }
+    fun open(target: Surface, width: Int, height: Int, density: Int, home: String): Runnable? =
+        openDisplay(target, width, height, density, home, preview = false)
 
     /** A throwaway display; [app] is asked to exit on back. Null without the server. */
-    fun openPreview(target: Surface, width: Int, height: Int, density: Int, app: String): Runnable? {
-        val s = bind() ?: return null
+    fun openPreview(target: Surface, width: Int, height: Int, density: Int, app: String): Runnable? =
+        openDisplay(target, width, height, density, app, preview = true)
+
+    private fun openDisplay(target: Surface, width: Int, height: Int, density: Int, home: String, preview: Boolean): Runnable? {
+        val service = bind() ?: return null
         return try {
-            val id = s.create(target, width, height, density)
-            if (id < 0) return null
-            s.launchExitingOnBack(app)
-            displayId = id
-            active = s
-            watchSeen(s, true)
+            val result = service.openOwned(target, width, height, density, home, preview)
+            if (result.size != 2 || result[0] < 0 || result[1] == 0L) return null
+            val owner = DisplayOwner(service, result[1], result[0].toInt())
+            synchronized(this) {
+                val previous = lastOwner
+                // Two callers may get their Binder replies out of order.
+                if (previous != null && previous.service.asBinder() == service.asBinder() && owner.epoch <= previous.epoch) return null
+                lastOwner = owner
+                displayId = owner.id
+                active = service
+                displayOwner = owner
+            }
+            watchSeen(owner)
             Runnable {
-                active = null
-                displayId = null
-                watchSeen(s, false)
+                synchronized(this) {
+                    if (owns(owner)) {
+                        displayOwner = null
+                        active = null
+                        displayId = null
+                        seenListener = null
+                        seen = null
+                    }
+                }
                 try {
-                    s.release()
+                    service.closeOwned(owner.epoch, preview)
                 } catch (ignored: RemoteException) {
                 }
             }
@@ -168,16 +162,17 @@ object Shell {
         false
     }
 
-    fun launch(component: String) {
+    fun launch(component: String, owner: DisplayOwner? = displayOwner) {
+        if (owner == null || !owns(owner)) return
         try {
-            active?.launch(component)
+            owner.service.launchOwned(owner.epoch, component, false)
         } catch (ignored: RemoteException) {
         }
     }
 
     /** How [pkg] last looked on the display, if it's there and allows it. Blocks. */
-    fun snapshot(pkg: String): Bitmap? = try {
-        active?.snapshot(pkg)?.use { Bitmap.wrapHardwareBuffer(it, null) }
+    fun snapshot(pkg: String, owner: DisplayOwner? = displayOwner): Bitmap? = try {
+        owner?.takeIf(::owns)?.let { it.service.snapshotOwned(it.epoch, pkg) }?.use { Bitmap.wrapHardwareBuffer(it, null) }
     } catch (e: RemoteException) {
         null
     }
@@ -189,11 +184,11 @@ object Shell {
     fun mostUsed(): List<String> = withService(emptyList()) { it.mostUsed().toList() }
 
     /** False without a display. */
-    fun bringOver(component: ComponentName): Boolean {
-        val s = active ?: return false
+    fun bringOver(component: ComponentName, owner: DisplayOwner? = displayOwner): Boolean {
+        if (owner == null || !owns(owner)) return false
         Thread {
             try {
-                s.bringOver(component.flattenToString())
+                if (owns(owner)) owner.service.launchOwned(owner.epoch, component.flattenToString(), true)
             } catch (ignored: RemoteException) {
             }
         }.start()

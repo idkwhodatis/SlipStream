@@ -190,6 +190,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     private val displayId get() = display?.display?.displayId
+    private val displayEpoch = DisplayEpoch()
 
     override fun captureAudio(sampleRate: Int, channels: Int): ParcelFileDescriptor? =
         context?.let { ShellAudio.capture(it, sampleRate, channels) }
@@ -284,6 +285,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
             Log.i(TAG, "Display $id at ${width}x$height, ${density}dpi")
             awake = StayAwake(shellContext()).also { it.start() }
             keyboardHere(id)
+            displayEpoch.attach()
             id
         } catch (e: RuntimeException) {
             Log.e(TAG, "Could not create a display", e)
@@ -294,6 +296,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     @Synchronized
     override fun resume(surface: Surface, width: Int, height: Int, density: Int): Int {
         val d = display ?: return -1
+        retireKeys()
+        displayEpoch.retire()
+        appTasks.setDensities(emptyMap())
         return try {
             if (size != Triple(width, height, density)) {
                 d.resize(width, height, density)
@@ -303,6 +308,7 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
             fingers = Fingers()
             awake = StayAwake(shellContext()).also { it.start() }
             Log.i(TAG, "Display ${d.display.displayId} resumed at ${width}x$height, ${density}dpi")
+            displayEpoch.attach()
             d.display.displayId
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not resume the display", e)
@@ -343,7 +349,10 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     @Synchronized
     override fun detach() {
         val d = display ?: return
+        retireKeys()
+        displayEpoch.retire()
         left = frontProcess(d.display.displayId)
+        appTasks.setDensities(emptyMap())
         d.surface = null
         awake?.stop()
         awake = null
@@ -374,7 +383,8 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     /** Down times by key, so a release spans its press. */
-    private val downAt = HashMap<Int, Long>()
+    private class HeldKey(val at: Long, val meta: Int)
+    private val downAt = HashMap<Int, HeldKey>()
 
     /** Injected keys get no repeats from the system, so apps never see a long press without these. */
     private val repeater = Executors.newSingleThreadScheduledExecutor()
@@ -384,17 +394,15 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     private fun injectKey(id: Int, code: Int, down: Boolean, meta: Int) {
         repeats.remove(code)?.cancel(false)
         val now = SystemClock.uptimeMillis()
-        val pressed = if (down) now.also { downAt[code] = it } else downAt.remove(code) ?: now
-        val sent = injectKeyEvent(id, keyEvent(pressed, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, code, 0, meta, 0))
+        val held = if (down) HeldKey(now, meta).also { downAt[code] = it } else downAt.remove(code) ?: return
+        val pressed = held.at
+        val sent = injectKeyEvent(id, keyEvent(pressed, now, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, code, 0, held.meta, 0))
         if (!sent || !down) return
         var count = 0
         repeats[code] = repeater.scheduleWithFixedDelay({
             synchronized(this) {
                 // The display closed under the press.
-                if (displayId != id || downAt[code] != pressed) {
-                    repeats.remove(code)?.cancel(false)
-                    return@synchronized
-                }
+                if (displayId != id || downAt[code] !== held || displayEpoch.current() == 0L) return@synchronized
                 count++
                 val flags = if (count == 1) KeyEvent.FLAG_LONG_PRESS else 0
                 injectKeyEvent(id, keyEvent(pressed, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, count, meta, flags))
@@ -414,8 +422,25 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         false
     }
 
+    /** The kept display must never carry a pressed key or auto-repeat into its next attachment. */
+    private fun retireKeys() {
+        repeats.values.forEach { it.cancel(false) }
+        repeats.clear()
+        val id = displayId
+        if (id != null) {
+            for ((code, held) in downAt) {
+                injectKeyEvent(id, keyEvent(held.at, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, held.meta, 0))
+            }
+            fingers.cancel()?.let { event ->
+                try { inject(event, id) } catch (e: RuntimeException) { Log.w(TAG, "Could not cancel touch", e) } finally { event.recycle() }
+            }
+        }
+        downAt.clear()
+    }
+
     @Synchronized
     override fun key(code: Int, down: Boolean, meta: Int) {
+        if (displayEpoch.current() == 0L) return
         val id = displayId ?: return
         injectKey(id, code, down, meta)
     }
@@ -1083,6 +1108,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
 
     @Synchronized
     override fun release() {
+        retireKeys()
+        displayEpoch.retire()
+        appTasks.setDensities(emptyMap())
         bars = null
         left = null
         launched.clear()
@@ -1101,6 +1129,61 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         }
         closeDevice = null
     }
+
+    @Synchronized
+    override fun openOwned(surface: Surface, width: Int, height: Int, density: Int, home: String, preview: Boolean): LongArray {
+        var id = if (preview) -1 else resume(surface, width, height, density)
+        if (id >= 0) {
+            if (!hasTask(home)) launch(home)
+        } else {
+            id = create(surface, width, height, density)
+            if (id < 0) return longArrayOf(-1, 0)
+            if (preview) launchExitingOnBack(home) else launch(home)
+        }
+        return longArrayOf(id.toLong(), displayEpoch.current())
+    }
+
+    @Synchronized
+    override fun closeOwned(epoch: Long, preview: Boolean) {
+        if (!displayEpoch.owns(epoch)) return
+        try { watchSeen(null) } finally { if (preview) release() else detach() }
+    }
+
+    @Synchronized
+    override fun watchSeenOwned(epoch: Long, listener: ISeenListener?) {
+        if (displayEpoch.owns(epoch)) watchSeen(listener)
+    }
+
+    @Synchronized
+    override fun keyOwned(epoch: Long, code: Int, down: Boolean, meta: Int) {
+        if (displayEpoch.owns(epoch)) key(code, down, meta)
+    }
+
+    @Synchronized
+    override fun setAppDensitiesOwned(epoch: Long, apps: Array<String>, densities: IntArray) {
+        if (displayEpoch.owns(epoch)) appTasks.setDensities(apps.zip(densities.toList()).toMap()) { displayEpoch.owns(epoch) }
+    }
+
+    @Synchronized
+    override fun launchOwned(epoch: Long, component: String, bring: Boolean) {
+        if (displayEpoch.owns(epoch)) {
+            if (bring) bringOver(component) else launch(component)
+        }
+    }
+
+    @Synchronized
+    override fun voiceOwned(epoch: Long) {
+        if (displayEpoch.owns(epoch)) voice()
+    }
+
+    @Synchronized
+    override fun touchOwned(epoch: Long, action: Int, pointer: Int, x: Float, y: Float) {
+        if (displayEpoch.owns(epoch)) touch(action, pointer, x, y)
+    }
+
+    @Synchronized
+    override fun snapshotOwned(epoch: Long, pkg: String): HardwareBuffer? =
+        if (displayEpoch.owns(epoch)) snapshot(pkg) else null
 
     override fun destroy() {
         release()

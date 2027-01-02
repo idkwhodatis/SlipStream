@@ -92,7 +92,7 @@ object PreviewDisplay {
     val worker = Executors.newSingleThreadExecutor()
 
     /** The newest open, which owns the display. On [worker]. */
-    private var latest: Any? = null
+    @Volatile private var latest: Any? = null
 
     class Open(val close: Runnable, val touch: Touch)
 
@@ -118,9 +118,9 @@ object PreviewDisplay {
         }
         // Some apps restart themselves when a display's density differs from their last.
         val bars = if (SlipstreamMode.isOn(context)) DeviceDisplay.showHome(context, layout) else null
-        val touch = DeviceDisplay.touch(d.left, d.top, d.width(), d.height())
         val token = Any()
         latest = token
+        val touch = DeviceDisplay.touch(d.left, d.top, d.width(), d.height()) { latest === token }
         return Open(Runnable {
             relay.stop()
             bars?.run()

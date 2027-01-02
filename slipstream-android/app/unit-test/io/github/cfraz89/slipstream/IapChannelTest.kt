@@ -239,6 +239,37 @@ class IapChannelTest {
     }
 
     @Test
+    fun manualSelectionRevokesOtherReservationEvenBeforeSocketCreation() {
+        val slot = IapDialSlot<Any>()
+        val old = Any()
+        val next = Any()
+        assertTrue(slot.reserve(old, "AA"))
+        assertNotNull(slot.revokeOther("BB"))
+        assertTrue(slot.reserve(next, "BB"))
+        assertFalse(slot.attach(old, Any()))
+        assertFalse(slot.release(old))
+        assertNull(slot.expire(old) { true })
+        val socket = Any()
+        assertTrue(slot.attach(next, socket))
+        assertTrue(slot.owns(next, socket))
+        assertNull(slot.revokeOther("bb"))
+        assertTrue(slot.owns(next, socket))
+        assertNull(slot.revokeAddress("AA"))
+        assertTrue(slot.owns(next, socket))
+        assertSame(socket, slot.revokeOther("CC")?.socket)
+        assertFalse(slot.owns(next, socket))
+    }
+
+    @Test
+    fun manualTargetDisallowsCompetitorsOnlyForOneElapsedWindow() {
+        val target = ManualIapTarget("AA", 60_000L)
+        assertTrue(target.permits("aa", 1L))
+        assertFalse(target.permits("BB", 59_999L))
+        assertTrue(target.permits("BB", 60_000L))
+        assertFalse(target.active(60_001L))
+    }
+
+    @Test
     fun attachedTimeoutExpiresHandshakeAndLateConnectCannotClaimAnotherDial() {
         val slot = IapDialSlot<IapHandshake>()
         val old = Any()

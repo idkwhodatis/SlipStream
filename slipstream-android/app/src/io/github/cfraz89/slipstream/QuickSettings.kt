@@ -43,14 +43,14 @@ object QuickSettings {
     )
 
     /** Has the dash work them. */
-    fun connect(context: Context) {
-        HomeDash.changeTheme = { PhoneTheme.choose(context, Profiles.currentId(context), it) }
+    internal fun connect(context: Context, owner: Dash.Run) {
+        HomeDash.changeTheme = { if (Dash.owns(owner)) PhoneTheme.choose(context, Profiles.currentId(context), it) }
         HomeDash.changeSound = { output ->
-            device(context)?.let { device -> Devices.edit(context, device.address, device.name) { it.picking(output) } }
+            if (Dash.owns(owner)) device(context)?.let { device -> Devices.edit(context, device.address, device.name) { it.picking(output) } }
         }
-        HomeDash.changeScale = { change -> Dash.front?.let { changeScale(context, it, change) } }
+        HomeDash.changeScale = { change -> if (Dash.owns(owner)) Dash.front?.let { changeScale(context, it, change) } }
         HomeDash.disconnect = {
-            context.startService(Intent(context, SlipstreamService::class.java).setAction(SlipstreamService.ACTION_DISCONNECT))
+            if (Dash.owns(owner)) context.startService(Intent(context, SlipstreamService::class.java).setAction(SlipstreamService.ACTION_DISCONNECT).putExtra(Dash.EXTRA_OWNER, owner.id))
         }
     }
 

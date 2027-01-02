@@ -198,6 +198,17 @@ interface IDisplayService {
     /** The packages with densities besides the display's, kept between sessions. */
     void setAppDensities(in String[] apps, in int[] densities) = 72;
 
+    /** Opens and identifies the exact display attachment, atomically. */
+    long[] openOwned(in Surface surface, int width, int height, int density, String home, boolean preview) = 77;
+    void closeOwned(long epoch, boolean preview) = 78;
+    void watchSeenOwned(long epoch, ISeenListener listener) = 79;
+    void keyOwned(long epoch, int code, boolean down, int meta) = 80;
+    void setAppDensitiesOwned(long epoch, in String[] apps, in int[] densities) = 81;
+    void launchOwned(long epoch, String component, boolean bring) = 82;
+    void voiceOwned(long epoch) = 83;
+    HardwareBuffer snapshotOwned(long epoch, String pkg) = 84;
+    void touchOwned(long epoch, int action, int pointer, float x, float y) = 85;
+
     /** Shizuku's teardown call. */
     void destroy() = 16777114;
 }

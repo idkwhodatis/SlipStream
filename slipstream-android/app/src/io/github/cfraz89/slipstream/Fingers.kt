@@ -11,6 +11,21 @@ class Fingers {
     private val down = SparseArray<FloatArray>()
     private var downTime = 0L
 
+    /** The kept display loses all pointers when its attachment ends. */
+    fun cancel(): MotionEvent? {
+        val count = down.size()
+        if (count == 0) return null
+        val props = Array(count) { i ->
+            MotionEvent.PointerProperties().apply { id = down.keyAt(i); toolType = MotionEvent.TOOL_TYPE_FINGER }
+        }
+        val coords = Array(count) { i ->
+            MotionEvent.PointerCoords().apply { x = down.valueAt(i)[0]; y = down.valueAt(i)[1]; pressure = 0f; size = 1f }
+        }
+        down.clear()
+        return MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, count, props, coords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+    }
+
     /** Null if nothing changes. The caller sets the display, injects and recycles it. */
     fun event(action: Int, pointer: Int, x: Float, y: Float): MotionEvent? {
         val now = SystemClock.uptimeMillis()

@@ -44,7 +44,8 @@ class AppTasks(private val worker: Executor, private val displayId: () -> Int?) 
     private var watch: TaskWatch? = null
 
     /** In place of the last, by package. */
-    fun setDensities(densities: Map<String, Int>) = worker.execute {
+    fun setDensities(densities: Map<String, Int>, current: () -> Boolean = { true }) = worker.execute {
+        if (!current()) return@execute
         this.densities = densities
         look()
     }

@@ -76,8 +76,13 @@ sealed class DashScreen(start: DashState, val keyed: Boolean) {
         lastUse = SystemClock.uptimeMillis()
         show(out.state)
         val (section, name) = out.choice ?: return
-        if (section == Section.MEDIA) worked = Worked(name) else main.post { HomeDash.chosen() }
-        items(section).flatMap { it.inside + it }.firstOrNull { it.key.name == name }?.let { main.post(it.run) }
+        val owner = HomeDash.actionOwner
+        if (section == Section.MEDIA) worked = Worked(name) else main.post {
+            if (owner != null && HomeDash.actionOwner === owner) HomeDash.chosen()
+        }
+        items(section).flatMap { it.inside + it }.firstOrNull { it.key.name == name }?.let { item ->
+            main.post { if (owner != null && HomeDash.actionOwner === owner) item.run() }
+        }
     }
 
     /** The phone's or the navbar's, as the device's. */
@@ -86,11 +91,13 @@ sealed class DashScreen(start: DashState, val keyed: Boolean) {
     @Synchronized
     internal fun touch(section: Section) =show(DashState.Open(Place.Start(section)))
 
-    @Synchronized
     internal fun touch(section: Section, item: DashItem) {
-        val from = place?.takeIf { it.section == section } ?: Place.Start(section)
-        show(DashNavigation.choose(from,item.key.name, keys(), SystemClock.uptimeMillis()).state)
-        item.run()
+        val owner = synchronized(this) {
+            val from = place?.takeIf { it.section == section } ?: Place.Start(section)
+            show(DashNavigation.choose(from,item.key.name, keys(), SystemClock.uptimeMillis()).state)
+            HomeDash.actionOwner
+        }
+        if (owner != null && HomeDash.actionOwner === owner) item.run()
     }
 
     fun keys() = DashKeys(

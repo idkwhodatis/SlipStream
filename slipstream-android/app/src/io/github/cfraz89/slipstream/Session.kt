@@ -428,7 +428,7 @@ class Session internal constructor(
 
     private fun touchFor(layout: Navbar.Layout): Touch {
         val d = layout.display
-        val display = DeviceDisplay.touch(d.left, d.top, d.width(), d.height())
+        val display = DeviceDisplay.touch(d.left, d.top, d.width(), d.height()) { current === this && projection.active }
         if (DeviceDisplay.barsInDisplay || layout.bars.isEmpty()) return display
         val strips = layout.bars.associate { it.kind to Navbar.strip(context, it) }
         // A pointer stays with whichever it went down on, null for the display.
@@ -522,14 +522,14 @@ class Session internal constructor(
     }
 
     override fun touch(action: Int, pointer: Int, x: Float, y: Float) {
-        if (!projection.active) return
+        if (current !== this || !projection.active) return
         val from = SystemClock.uptimeMillis()
         val delivered = touch?.touch(action, pointer, x, y) == true
         stream?.stats?.touch(action, delivered, from, SystemClock.uptimeMillis())
     }
 
     override fun key(code: Int, down: Boolean) {
-        if (projection.active) DeviceDisplay.switchgear(context, code, down)
+        if (current === this && projection.active) DeviceDisplay.switchgear(context, code, down) { current === this && projection.active }
     }
 
     override fun authenticationFailed() {

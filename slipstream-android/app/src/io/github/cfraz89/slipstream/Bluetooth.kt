@@ -183,6 +183,7 @@ class Bluetooth(
     private val channelLock = Any()
     /** One at a time. Scans and probes wait for it, as they'd hold up its page. */
     private val dialSlot = IapDialSlot<BluetoothSocket>()
+    private var manualTarget: ManualIapTarget? = null
     private val dialling get() = dialSlot.busy
     /**
      * iAP channels open or being dialled. A spare one is left open, as the CFMOTO seems to drop its
@@ -361,6 +362,7 @@ class Bluetooth(
     fun stop() {
         synchronized(channelLock) {
             running = false
+            manualTarget = null
             dialSlot.clear()
             closeChannels()
         }
@@ -444,8 +446,41 @@ class Bluetooth(
         thread.start()
     }
 
+    fun manualAllows(address: String): Boolean = synchronized(channelLock) {
+        manualTarget?.permits(address, SystemClock.elapsedRealtime()) != false
+    }
+
+    fun manualAddress(): String? = synchronized(channelLock) {
+        manualTarget?.takeIf { it.active(SystemClock.elapsedRealtime()) }?.address
+    }
+
+    fun manualWaitMs(): Long? = synchronized(channelLock) {
+        manualTarget?.let { (it.deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L) }
+    }
+
+    fun clearManualTarget(cancel: Boolean = false) {
+        val previous = synchronized(channelLock) { manualTarget.also { manualTarget = null } }
+        if (cancel && previous != null) renewals.filter { it.device.address.equals(previous.address, ignoreCase = true) }.forEach(Renewal::cancel)
+    }
+
+    /** The handler calls this only without a session. Preserve the new target's inbound
+     * and revoke all other sockets (including queued SPOKEN dispatches) atomically. */
+    fun selectManualTarget(address: String, deadline: Long) {
+        val closing = synchronized(channelLock) {
+            if (inSession()) return
+            manualTarget = ManualIapTarget(address, deadline)
+            val oldDial = dialSlot.revokeOther(address)?.socket
+            val others = channels.keys.filter { !it.remoteDevice.address.equals(address, ignoreCase = true) }
+            others.forEach(channels::remove)
+            (others + listOfNotNull(oldDial)).distinct()
+        }
+        closing.forEach(::closeQuietly)
+        renewals.filter { !it.device.address.equals(address, ignoreCase = true) }.forEach(Renewal::cancel)
+    }
+
     fun candidate(): BluetoothDevice? {
         if (!adapter.isEnabled) return null
+        manualAddress()?.let { return adapter.getRemoteDevice(it).takeIf(::accepted) }
         // The last to link is the one in range.
         lastLinked?.takeIf(::accepted)?.let { return it }
         val bonded = adapter.bondedDevices.filter(::accepted)
@@ -577,10 +612,15 @@ class Bluetooth(
             finish(false)
         }
         private var down = false
+        @Volatile private var cancelled = false
+
+        fun cancel() {
+            cancelled = true
+        }
 
         // A queued reset must not pull the ACL out from under a newly accepted socket.
         // An OS disconnect already issued before accept cannot be recalled.
-        fun drop() = shell({ !dialledIn(device) && Shell.disconnectDevice(device.address) }) { asked ->
+        fun drop() = shell({ !cancelled && manualAllows(device.address) && !dialledIn(device) && Shell.disconnectDevice(device.address) }) { asked ->
             when {
                 down -> {}
                 !asked -> finish(false)
@@ -595,7 +635,7 @@ class Bluetooth(
             handler.removeCallbacks(stuck)
             Log.i(TAG, "${device.address}'s link is down; reconnecting")
             handler.postDelayed({
-                if (wanted()) shell({ Shell.connectDevice(device.address) }, ::finish) else finish(false)
+                if (!cancelled && wanted()) shell({ !cancelled && manualAllows(device.address) && Shell.connectDevice(device.address) }, ::finish) else finish(false)
             }, SETTLE_MS)
         }
 
@@ -630,7 +670,7 @@ class Bluetooth(
     fun tryDial(device: BluetoothDevice, onSilent: () -> Unit = {}): Boolean {
         val owner = Any()
         synchronized(channelLock) {
-            if (!running || dialledIn(device) || !dialSlot.reserve(owner)) return false
+            if (!running || !manualAllows(device.address) || dialledIn(device) || !dialSlot.reserve(owner, device.address)) return false
         }
         val connectTimeout = Runnable {
             val expired = synchronized(channelLock) {
@@ -659,13 +699,13 @@ class Bluetooth(
                 val channel = synchronized(channelLock) {
                     // Socket creation may block after reserving the dial slot. A newly
                     // accepted inbound owns this device before we initiate a fresh OS dial.
-                    if (!running || dialledIn(device) || !dialSlot.attach(owner, created)) null else {
+                    if (!running || !manualAllows(device.address) || dialledIn(device) || !dialSlot.attach(owner, created)) null else {
                         track(created, IapHandshake.Phase.CONNECTING)
                     }
                 }
                 if (channel != null) {
                     val admitted = synchronized(channelLock) {
-                        running && dialSlot.owns(owner, created) && channels[created] === channel &&
+                        running && manualAllows(device.address) && dialSlot.owns(owner, created) && channels[created] === channel &&
                             !dialledIn(device)
                     }
                     if (!admitted) {
@@ -738,7 +778,7 @@ class Bluetooth(
      */
     private fun accepted(socket: BluetoothSocket, acceptedAt: Long) {
         val (owner, closing) = synchronized(channelLock) {
-            if (!running) null to emptyList() else {
+            if (!running || !manualAllows(socket.remoteDevice.address)) null to emptyList() else {
                 val closing = reclaimInboundSlots(channels, SystemClock.elapsedRealtime(), sessionOwns(socket.remoteDevice),
                     { it.remoteDevice == socket.remoteDevice }, Channel::inbound)
                 val owner = if (channels.keys.count { it.remoteDevice == socket.remoteDevice } >= 2) null
@@ -839,6 +879,19 @@ class Bluetooth(
         closing.forEach(::closeQuietly)
     }
 
+    /** Forgetting a device revokes that device's work, not another device's inbound. */
+    fun closeForgotten(device: BluetoothDevice) {
+        val closing = synchronized(channelLock) {
+            if (inSession()) return
+            val dial = dialSlot.revokeAddress(device.address)?.socket
+            val sockets = channels.keys.filter { it.remoteDevice == device }
+            sockets.forEach(channels::remove)
+            (sockets + listOfNotNull(dial)).distinct()
+        }
+        closing.forEach(::closeQuietly)
+        renewals.filter { it.device == device }.forEach(Renewal::cancel)
+    }
+
     /** Only revoke idle sockets when no live inbound owns this device. */
     fun closeIdle(device: BluetoothDevice): Boolean {
         val closing = synchronized(channelLock) {
@@ -867,7 +920,7 @@ class Bluetooth(
         val now = SystemClock.elapsedRealtime()
         synchronized(channelLock) {
             val owner = channels[socket]
-            if (input != null && owner != null) {
+            if (input != null && owner != null && manualAllows(socket.remoteDevice.address)) {
                 val inbound = owner.inbound
                 val timing = inbound?.spoke(now)
                 val spoken = if (inbound == null) owner.handshake.spoke() else timing != null
@@ -904,7 +957,7 @@ class Bluetooth(
         Profiles.global(context).edit().putBoolean("linked", device != null).apply()
     }
 
-    fun isLinked(device: BluetoothDevice) = device == lastLinked
+    fun isLinked(device: BluetoothDevice) = device == lastLinked || device.address == manualAddress() && hasLink(device.address)
 
     /** Whether or not another linked since. */
     fun hasLink(address: String) = address in links

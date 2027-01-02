@@ -23,68 +23,112 @@ object Switchgear {
 
     /** Serialises keys from the core's threads. */
     private val handler = Handler(HandlerThread("slipstream-switchgear").apply { start() }.looper)
-    /** For [presses]; set before each press. */
-    private var context: Context? = null
-    private val presses = Presses(handler) { action, down -> context?.let { perform(it, action, down) } }
-    private val remotePresses = Presses(handler) { action, down ->
-        if (action != Action.DASH) context?.let { perform(it, action, down) } else if (down) PhoneDash.open()
+    /** One handler-owned set of gestures per display, including independent remote inputs. */
+    private class Inputs(val run: Dash.Run, val context: Context) {
+        val keys = Presses(handler) { action, down -> perform(this, action, down) }
+        val copied = Presses(handler) { action, down -> perform(this, action, down) }
+        val remote = Presses(handler) { action, down ->
+            if (Dash.owns(run)) {
+                if (action != Action.DASH) perform(this, action, down) else if (down) PhoneDash.open()
+            }
+        }
+        var selectRelease: Runnable? = null
+
+        fun reset() {
+            keys.reset()
+            copied.reset()
+            remote.reset()
+            selectRelease?.let(handler::removeCallbacks)
+            selectRelease = null
+            // The server releases already-injected keys when it retires this attachment.
+        }
     }
 
-    fun key(context: Context, code: Int, down: Boolean) = onInput(context, code, down) { input ->
+    private var inputs: Inputs? = null
+
+    internal fun retired(run: Dash.Run) {
+        handler.post {
+            if (inputs?.run === run) {
+                inputs?.reset()
+                inputs = null
+                pressed = null
+            }
+        }
+    }
+
+    fun key(context: Context, code: Int, down: Boolean, current: () -> Boolean = { true }) = onInput(context, code, down, current) { state, input ->
         if (down) pressed = Pressed(input)
-        press(context, input, down)
+        press(state, state.keys, input, down)
     }
 
     /** The phone remote's copy of the device's, a tap where that's all the device sends. */
-    fun copied(context: Context, code: Int, down: Boolean) = onInput(context, code, down) { input ->
-        if (Schemes.active(context).type.canHold(input)) press(context, input, down)
-        else if (down) for (tap in listOf(true, false)) press(context, input, tap)
+    fun copied(context: Context, code: Int, down: Boolean) = onInput(context, code, down) { state, input ->
+        if (Schemes.active(state.context).type.canHold(input)) press(state, state.copied, input, down)
+        else if (down) for (tap in listOf(true, false)) press(state, state.copied, input, tap)
     }
 
-    private fun press(context: Context, input: Input, down: Boolean) {
-        val controls = Schemes.active(context)
-        presses.press(if (Dash.isOpen) controls.dash else Modes.current(context, controls, Dash.front), input, down)
+    private fun press(state: Inputs, presses: Presses, input: Input, down: Boolean) {
+        val controls = Schemes.active(state.context)
+        presses.press(if (Dash.isOpen) controls.dash else Modes.current(state.context, controls, Dash.front), input, down)
     }
 
     private val remoteControls get() = Controls(SwitchgearType.any, listOf(Scheme.DPAD), sideMenus = HomeDash.landscape)
 
     /** The phone remote's, always [Scheme.DPAD]. */
-    fun remote(context: Context, code: Int, down: Boolean) = onInput(context, code, down) { input ->
+    fun remote(context: Context, code: Int, down: Boolean) = onInput(context, code, down) { state, input ->
         val controls = remoteControls
         val mode = controls.default
-        // What opens the dash opens the phone's, with the device's open too.
-        remotePresses.press(if (Dash.isOpen && !mode.opensDash(input)) controls.dash else mode, input, down)
+        state.remote.press(if (Dash.isOpen && !mode.opensDash(input)) controls.dash else mode, input, down)
     }
 
-    private fun onInput(context: Context, code: Int, down: Boolean, use: (Input) -> Unit) {
+    private fun onInput(context: Context, code: Int, down: Boolean, current: () -> Boolean = { true }, use: (Inputs, Input) -> Unit) {
+        if (!current()) return
+        val run = Dash.owner ?: return
         handler.post {
-            this.context = context.applicationContext
-            Input.of(code)?.let(use) ?: DeviceDisplay.key(context, code, down)
+            if (!current() || !Dash.owns(run)) return@post
+            val state = inputs?.takeIf { it.run === run } ?: Inputs(run, context.applicationContext).also {
+                inputs?.reset()
+                inputs = it
+                pressed = null
+            }
+            Input.of(code)?.let { use(state, it) } ?: DeviceDisplay.key(state.context, code, down, run.display)
         }
     }
 
-    private fun perform(context: Context, action: Action, down: Boolean) {
-        if (Dash.claims(context, if (action == Action.LEGACY_NAVBAR) Action.DASH else action, down)) return
+    private fun perform(state: Inputs, action: Action, down: Boolean) {
+        val run = state.run
+        if (!Dash.owns(run)) return
+        val context = state.context
+        val display = run.display
+        if (Dash.claims(context, if (action == Action.LEGACY_NAVBAR) Action.DASH else action, down, run)) return
         when (action) {
             // Tab reaches everything in order, wrapping; arrows only reach neighbours.
-            Action.NEXT -> DeviceDisplay.inject(KeyEvent.KEYCODE_TAB, down, 0)
+            Action.NEXT -> DeviceDisplay.inject(KeyEvent.KEYCODE_TAB, down, 0, display)
             Action.PREVIOUS -> DeviceDisplay.inject(
-                KeyEvent.KEYCODE_TAB, down, KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON,
+                KeyEvent.KEYCODE_TAB, down, KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON, display,
             )
-            Action.SELECT -> select(context, down)
+            Action.SELECT -> select(state, down)
             Action.BACK -> {
                 if (down) ScreenStream.current?.cue(true)
-                DeviceDisplay.key(context, KeyEvent.KEYCODE_BACK, down)
+                DeviceDisplay.key(context, KeyEvent.KEYCODE_BACK, down, display)
             }
-            else -> action.key?.let { DeviceDisplay.key(context, it, down) }
+            else -> action.key?.let { DeviceDisplay.key(context, it, down, display) }
         }
     }
 
     /** Sent on release, held [SELECT_HOLD_MS]. */
-    private fun select(context: Context, down: Boolean) {
-        if (down) return
+    private fun select(state: Inputs, down: Boolean) {
+        if (down || !Dash.owns(state.run)) return
         ScreenStream.current?.cue(false)
-        DeviceDisplay.key(context, KeyEvent.KEYCODE_DPAD_CENTER, true)
-        handler.postDelayed({ DeviceDisplay.key(context, KeyEvent.KEYCODE_DPAD_CENTER, false) }, SELECT_HOLD_MS)
+        val display = state.run.display
+        state.selectRelease?.let { old ->
+            handler.removeCallbacks(old)
+            old.run()
+        }
+        DeviceDisplay.key(state.context, KeyEvent.KEYCODE_DPAD_CENTER, true, display)
+        state.selectRelease = Runnable {
+            state.selectRelease = null
+            if (Dash.owns(state.run)) DeviceDisplay.key(state.context, KeyEvent.KEYCODE_DPAD_CENTER, false, display)
+        }.also { handler.postDelayed(it, SELECT_HOLD_MS) }
     }
 }

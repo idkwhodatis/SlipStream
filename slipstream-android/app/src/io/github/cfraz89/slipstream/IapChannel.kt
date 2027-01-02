@@ -146,16 +146,16 @@ internal class EarlyWifiWindow(startedAt: Long, waitMs: Long, graceMs: Long) {
 
 /** A timed-out dial loses ownership even if socket creation has not returned yet. */
 internal class IapDialSlot<T : Any> {
-    private data class Attempt<T>(val owner: Any, val socket: T?)
+    private data class Attempt<T>(val owner: Any, val socket: T?, val address: String?)
     data class Expired<T>(val socket: T?)
 
     @Volatile private var active: Attempt<T>? = null
     val busy get() = active != null
 
     @Synchronized
-    fun reserve(owner: Any): Boolean {
+    fun reserve(owner: Any, address: String? = null): Boolean {
         if (active != null) return false
-        active = Attempt(owner, null)
+        active = Attempt(owner, null, address)
         return true
     }
 
@@ -163,7 +163,7 @@ internal class IapDialSlot<T : Any> {
     fun attach(owner: Any, socket: T): Boolean {
         val attempt = active ?: return false
         if (attempt.owner !== owner || attempt.socket != null) return false
-        active = Attempt(owner, socket)
+        active = attempt.copy(socket = socket)
         return true
     }
 
@@ -189,6 +189,29 @@ internal class IapDialSlot<T : Any> {
         return true
     }
 
+    /** Superseding a target revokes even a reservation still waiting for socket creation. */
+    @Synchronized
+    fun revokeOther(address: String): Expired<T>? {
+        val attempt = active ?: return null
+        if (attempt.address.equals(address, ignoreCase = true)) return null
+        active = null
+        return Expired(attempt.socket)
+    }
+
+    @Synchronized
+    fun revokeAddress(address: String): Expired<T>? {
+        val attempt = active ?: return null
+        if (!attempt.address.equals(address, ignoreCase = true)) return null
+        active = null
+        return Expired(attempt.socket)
+    }
+
     @Synchronized
     fun clear() { active = null }
+}
+
+/** Selection priority is bounded in elapsed time even when the service handler sleeps. */
+internal data class ManualIapTarget(val address: String, val deadline: Long) {
+    fun active(now: Long) = now < deadline
+    fun permits(other: String, now: Long) = !active(now) || address.equals(other, ignoreCase = true)
 }

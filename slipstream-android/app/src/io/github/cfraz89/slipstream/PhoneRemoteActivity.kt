@@ -351,7 +351,7 @@ open class PhoneRemoteActivity : ComponentActivity(), ProfileEditor {
 
     private fun send(code: Int, down: Boolean) {
         if (preview) return
-        background.execute { DeviceDisplay.remote(this, code, down) }
+        DeviceDisplay.remote(this, code, down)
     }
 
     private fun sendSwitchgear(code: Int, down: Boolean) = Switchgear.copied(this, code, down)
